@@ -1,0 +1,337 @@
+"""The install sequence, as a flat list of labelled, runnable steps.
+
+Order matters, and most of it is forced rather than chosen:
+
+* the exe is patched first, from `BeachLife-backup.exe`, because everything
+  downstream assumes the patched binary's geometry
+* fonts and cursors are GENERATED from the player's own game files, so they
+  need the originals still in place
+* the island sprites are re-cut from art that has to be on disk first, and
+  `make_islands.py` reads the ORIGINAL frames as reference masks -- so the
+  export has to happen before any sprite import changes the archive
+* every sprite import goes last, because `--import` appends to the 467 MB
+  `.dat` and rewrites the header; anything that reads the archive afterwards
+  sees the new art
+
+`make_scenario_pics.py`, `make_camera_frame.py` and `make_fe_buttons.py`
+export their own source frames -- the latter two prefer the pristine backup
+archive specifically so re-running cannot compound a scale -- so they need no
+separate export step. `make_islands.py` does not, and says so, which is why
+there is one export step and not four.
+
+WHAT IS *NOT* HERE
+------------------
+`make_loading_screens.py` is not run. The extra `LoadingScreen3..6` dialogs
+already arrive with the `MainMenu.ble` patch, so cloning them again would
+duplicate them. All six `loading_*.tga` files ship as finished art instead.
+
+`screens_tool.py --normalise/--import` is not run either. Finished TGAs are
+25 MB against 42 MB of source PNGs, and `--import` writes into an EXISTING
+file -- it reads the target's header first -- so `loading_3..6.tga` would
+have to be seeded before it could work at all. Copying finished files is
+smaller, faster and has fewer ways to go wrong. The two `scenarioscreen`
+PNGs still ship, because `make_islands.py` cuts the island frames from them.
+"""
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from installer import ble_diff
+
+SLOTS = ["1280x720", "1366x768", "1920x1080", "2560x1440"]
+FRONTEND = "1920x1080"
+CURSOR_SIZE = 48
+LOADING_SCREENS = 6
+CREDITS_FONT = "5,6,21"
+FONT_SCALE = "1.5"
+REMASTER_VERSION = "1.0"
+
+ISLAND_SPRITES = [f"ui3_fe_ss_island{i}" for i in range(1, 13)]
+CAMERA_SPRITES = ["ui3_cam_c_top", "ui3_cam_c_bottom", "ui3_cam_c_left",
+                  "ui3_cam_c_right", "ui3_cam_c_filmstrip"]
+BUTTON_SPRITES = ["ui3_fe_ss_back_e", "ui3_fe_ss_letsgo_e", "ui3_fe_ex_back_e"]
+PHOTO_SPRITE = "ui3_fe_is_pics_large"
+
+# make_islands.py cuts every island frame out of these two, and requires them
+# to be pixel-registered to each other.
+ISLAND_ART = ["scenarioscreen_lit.png", "scenarioscreen_faded.png"]
+ISLAND_ART_DIR = Path("modding") / "screens_1080p_final"
+
+
+@dataclass
+class Options:
+    resolution: str = "1920x1080"
+    controls: bool = True
+    cursors: bool = True
+    wrapper: bool = True
+
+
+@dataclass
+class Step:
+    label: str
+    run: Callable[[], None]
+    # The tool this step invokes, when it invokes one. Recorded rather than
+    # discovered: tools/build_payload.py needs the list of scripts the
+    # sequence depends on, and used to get it by RUNNING every step with
+    # exceptions swallowed. Several steps create directories before they
+    # fail, so that probe quietly left empty Data/ and modding/ trees in the
+    # repository. Naming the tool costs one field and executes nothing.
+    tool: str | None = None
+
+
+def build(game_dir, payload_dir, options, log=None) -> list[Step]:
+    """The whole install, as steps that can be run and counted."""
+    from installer.runner import run_tool
+
+    game_dir, payload_dir = Path(game_dir), Path(payload_dir)
+    scripts_dir = payload_dir / "scripts"
+    plan: list[Step] = []
+
+    def tool(label, script, argv):
+        plan.append(Step(label, lambda: run_tool(
+            script, argv, game_dir, scripts_dir, log), tool=script))
+
+    def action(label, fn):
+        plan.append(Step(label, fn))
+
+    # --- 1. the executable -------------------------------------------------
+    patch_argv = [
+        "--src", "BeachLife-backup.exe", "--dst", "BeachLife.exe",
+        "--slot0", SLOTS[0], "--slot1", SLOTS[1],
+        "--slot2", SLOTS[2], "--slot3", SLOTS[3],
+        "--zoom-fix", "--camera-fix",
+        "--frontend", FRONTEND,
+        "--loading-bar", FRONTEND,
+        "--loading-screens", str(LOADING_SCREENS),
+        "--photo-mode", "--credits-font", CREDITS_FONT,
+    ]
+    if options.cursors:
+        patch_argv += ["--cursors", str(CURSOR_SIZE)]
+    if options.controls:
+        patch_argv += ["--controls"]
+    tool("Patching the game executable", "patch_beachlife.py", patch_argv)
+
+    # The binary slots, these labels and DDrawCompat's SupportedResolutions
+    # must all agree or a mode is listed but dead.
+    tool("Updating the resolution list", "relabel_resolutions.py",
+         ["--slot0", SLOTS[0], "--slot1", SLOTS[1],
+          "--slot2", SLOTS[2], "--slot3", SLOTS[3]])
+    # --- 2. generated from the player's own files --------------------------
+    action("Preparing the toolchain's reference copies",
+           _seed_tool_backups(game_dir))
+    if options.cursors:
+        tool(f"Generating {CURSOR_SIZE}px mouse cursors",
+             "make_cursors.py", ["--size", str(CURSOR_SIZE)])
+    tool("Generating the front-end font", "gen_fonts.py",
+         ["--only", "GuiFont8", "--scale", FONT_SCALE, "--as", "FeFont16"])
+    tool("Generating the front-end font (bold)", "gen_fonts.py",
+         ["--only", "GuiFont8b", "--scale", FONT_SCALE, "--as", "FeFont16b"])
+
+    # --- 3. the script changes --------------------------------------------
+    for name in sorted(_ble_patches(payload_dir)):
+        action(f"Updating {name}", _ble_applier(game_dir, payload_dir, name))
+
+    # AFTER the patches and the fonts, both of which it checks against:
+    # set_version_text.py measures the rendered badge against the widget box
+    # in MainMenu.ble and refuses to write a string that would not fit. Run
+    # earlier, it sees the stock 95x15 box built for 800x600 and fails.
+    tool("Setting the version badge", "set_version_text.py",
+         ["--remaster", REMASTER_VERSION])
+
+    # --- 4. the screens ----------------------------------------------------
+    action("Installing the remastered screens",
+           _screen_copier(game_dir, payload_dir))
+    action("Unpacking the island source art",
+           _island_art_copier(game_dir, payload_dir))
+
+    # --- 5. the sprites ----------------------------------------------------
+    # Must come before any import: make_islands.py reads the ORIGINAL frames.
+    tool("Exporting the original island frames", "blsprite.py",
+         ["--export-all", "--filter", "ui3_fe_ss_island",
+          "--outdir", "modding/islands"])
+
+    tool("Re-cutting the island sprites", "make_islands.py", [])
+    tool("Enlarging the scenario photos", "make_scenario_pics.py", [])
+    tool("Resizing the photo-mode camera frame", "make_camera_frame.py",
+         ["--res", FRONTEND])
+    tool("Scaling the front-end buttons", "make_fe_buttons.py", [])
+
+    # The first import copies the 467 MB archive to modding/backup/Sprites/,
+    # which is why this is the slow part of the install.
+    for name in ISLAND_SPRITES:
+        tool(f"Installing island sprite {name}", "blsprite.py",
+             ["--import", name, "--indir", "modding/islands/new", "--resize"])
+    tool("Installing the scenario photos", "blsprite.py",
+         ["--import", PHOTO_SPRITE, "--indir", "modding/scenario_pics_big",
+          "--resize"])
+    for name in CAMERA_SPRITES:
+        tool(f"Installing camera sprite {name}", "blsprite.py",
+             ["--import", name, "--indir", "modding/camera_frame/new",
+              "--resize"])
+    for name in BUTTON_SPRITES:
+        tool(f"Installing button sprite {name}", "blsprite.py",
+             ["--import", name, "--indir", "modding/fe_buttons/new",
+              "--resize"])
+
+    # --- 6. configuration --------------------------------------------------
+    action("Writing the configuration",
+           _config_writer(game_dir, payload_dir, options))
+
+    # --- 7. verification ---------------------------------------------------
+    tool("Verifying the GUI scripts", "check_gui.py", [])
+    tool("Verifying the sprite archive", "blsprite.py", ["--check"])
+
+    return plan
+
+
+# --- the steps that are not tool calls -------------------------------------
+
+def ble_dir(payload_dir) -> Path:
+    return Path(payload_dir) / "ble"
+
+
+def _ble_patches(payload_dir) -> list[str]:
+    """The scripts to patch, taken from the payload rather than hardcoded.
+
+    Missing patches are a hard error, not a skip. Without them the front end
+    keeps its 800x600 dialogs while the exe has been told the screen is
+    1920x1080, and `MainMenu.ble` is parsed the moment the intro hands off to
+    the menu -- so the failure is a crash on startup, not a cosmetic fault.
+    """
+    directory = ble_dir(payload_dir)
+    patches = sorted(p.name[:-len(".diff")] for p in directory.glob("*.diff")) \
+        if directory.is_dir() else []
+    if not patches:
+        raise FileNotFoundError(
+            f"no .ble patches in {directory}; the payload is incomplete and "
+            f"installing without them would leave the front end broken")
+    return patches
+
+
+def _ble_applier(game_dir, payload_dir, name):
+    def run():
+        target = Path(game_dir) / "Data" / "Script" / "GUI" / name
+        patch = ble_dir(payload_dir) / (name + ".diff")
+        with open(patch, encoding="latin-1", newline="") as f:
+            text = f.read()
+        # Binary throughout: .ble files are CRLF and text mode rewrites them.
+        target.write_bytes(ble_diff.apply_diff(target.read_bytes(), text))
+    return run
+
+
+def _seed_tool_backups(game_dir):
+    """Give the tools the pristine reference they expect at modding/backup/.
+
+    `gen_fonts.discover()` only offers fonts that have an entry there -- that
+    is how a font it generated with `--as` can never be picked up as a source
+    and scaled twice. On a fresh game the folder does not exist, so `--only
+    GuiFont8` matches nothing and the step fails with "no font matched".
+
+    Seeding it from the game's own `Data/Fonts` is exactly what the tool's
+    `backup_font()` does on its non-`--as` path, so this adds no new
+    assumption -- it just does it before the first `--as` run rather than
+    never. `make_camera_frame.py` and `make_fe_buttons.py` prefer the same
+    tree for the sprite archive, and fall back cleanly when it is absent.
+    """
+    def run():
+        src = Path(game_dir) / "Data" / "Fonts"
+        dst = Path(game_dir) / "modding" / "backup" / "Fonts"
+        dst.mkdir(parents=True, exist_ok=True)
+        for font in sorted(src.iterdir()):
+            if font.is_file() and not (dst / font.name).exists():
+                shutil.copy2(font, dst / font.name)
+    return run
+
+
+def _screen_copier(game_dir, payload_dir):
+    def run():
+        src = Path(payload_dir) / "screens"
+        dst = Path(game_dir) / "Data" / "Screens"
+        dst.mkdir(parents=True, exist_ok=True)
+        found = sorted(src.glob("*.tga"))
+        if not found:
+            raise FileNotFoundError(f"no screens in {src}")
+        for tga in found:
+            shutil.copy2(tga, dst / tga.name)
+    return run
+
+
+def _island_art_copier(game_dir, payload_dir):
+    """The lit/faded chart pair make_islands.py cuts the twelve frames from."""
+    def run():
+        src = Path(payload_dir) / "islands"
+        dst = Path(game_dir) / ISLAND_ART_DIR
+        dst.mkdir(parents=True, exist_ok=True)
+        for name in ISLAND_ART:
+            source = src / name
+            if not source.is_file():
+                raise FileNotFoundError(f"missing island art: {source}")
+            shutil.copy2(source, dst / name)
+    return run
+
+
+def _config_writer(game_dir, payload_dir, options):
+    def run():
+        game_dir_p, payload = Path(game_dir), Path(payload_dir)
+        config = payload / "config"
+        shutil.copy2(config / "DDrawCompat-BeachLife.ini",
+                     game_dir_p / "DDrawCompat-BeachLife.ini")
+        if options.wrapper:
+            wrapper = payload / "wrapper"
+            shutil.copy2(wrapper / "ddraw.dll", game_dir_p / "ddraw.dll")
+            licence = wrapper / "LICENSE.txt"
+            if licence.is_file():
+                shutil.copy2(licence, game_dir_p / "DDrawCompat-LICENSE.txt")
+
+        ini = game_dir_p / "BeachLife.ini"
+        if not ini.is_file():
+            shutil.copy2(config / "BeachLife.ini", ini)
+        set_resolution(ini, options.resolution)
+    return run
+
+
+def set_resolution(ini_path, resolution) -> None:
+    """Rewrite ResWidth/ResHeight in [Video], leaving everything else alone.
+
+    The INI is what actually drives the resolution -- the loader reads it with
+    no validation and no clamp -- so this is the setting that matters, not the
+    dropdown.
+    """
+    width, height = resolution.lower().split("x")
+    path = Path(ini_path)
+    # Binary in, binary out. Text mode translates newlines on Windows, which
+    # would turn every CRLF into CRCRLF -- the same trap the .ble rule exists
+    # for, and it bites here just as easily.
+    text = path.read_bytes().decode("latin-1")
+    out, in_video, seen = [], False, {"reswidth": False, "resheight": False}
+
+    for line in text.splitlines():
+        stripped = line.strip().lower()
+        if stripped.startswith("["):
+            if in_video:
+                out.extend(_missing_keys(seen, width, height))
+                seen = {"reswidth": False, "resheight": False}
+            in_video = stripped == "[video]"
+        elif in_video and stripped.startswith("reswidth="):
+            line, seen["reswidth"] = f"ResWidth={width}", True
+        elif in_video and stripped.startswith("resheight="):
+            line, seen["resheight"] = f"ResHeight={height}", True
+        out.append(line)
+
+    if in_video:
+        out.extend(_missing_keys(seen, width, height))
+    elif not any(l.strip().lower() == "[video]" for l in out):
+        out += ["[Video]", f"ResWidth={width}", f"ResHeight={height}"]
+
+    path.write_bytes(("\r\n".join(out) + "\r\n").encode("latin-1"))
+
+
+def _missing_keys(seen, width, height) -> list[str]:
+    """A [Video] section without the keys still has to get them."""
+    extra = []
+    if not seen["reswidth"]:
+        extra.append(f"ResWidth={width}")
+    if not seen["resheight"]:
+        extra.append(f"ResHeight={height}")
+    return extra

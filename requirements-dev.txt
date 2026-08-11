@@ -1,0 +1,12 @@
+# Everything needed to work on the remaster and build the installer.
+#
+#   python -m pip install -r requirements-dev.txt
+#
+# Runtime (frozen into the installer -- keep this list short, every entry
+# lands in the shipped .exe):
+Pillow
+numpy
+
+# Development only:
+pytest
+pyinstaller

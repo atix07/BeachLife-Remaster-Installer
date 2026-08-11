@@ -1,0 +1,55 @@
+# ===========================================================================
+# Beach Life Remaster installer.
+#
+# This repository is PUBLIC, and during development it sits INSIDE a Beach
+# Life installation. Everything above this directory is the game; nothing
+# from there may ever be committed here.
+#
+# What is tracked is our own work: the installer, the toolchain, the
+# remastered screens and charts in assets/, and DDrawCompat (ISC licensed).
+# tests/test_repo_hygiene.py enforces that, and checks the rules below rather
+# than only the current tree -- a clean tree with relaxed rules is one
+# `git add` away from a permanent mistake.
+# ===========================================================================
+
+# --- build output ----------------------------------------------------------
+/payload/
+/dist/
+/build/
+*.spec.bak
+
+# --- python ----------------------------------------------------------------
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+.venv/
+venv/
+
+# --- the game, in case this is ever run from the wrong place ---------------
+# Redundant while the repo root holds none of it, and kept explicit precisely
+# because that could change.
+BeachLife.exe
+BeachLife-backup.exe
+BeachLife-old.exe
+BLSprite.dat
+BLSprite.hdr
+Mss32.dll
+ijl15.dll
+*.ble
+*.pis
+*.uni
+/Data/
+/modding/
+/[Ss]ave[Gg]ames/
+/[Pp]hotos/
+
+# --- editor / OS -----------------------------------------------------------
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.swp
+*.log

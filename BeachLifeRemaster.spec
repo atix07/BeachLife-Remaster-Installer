@@ -1,0 +1,91 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec for the Beach Life Remaster installer.
+
+    python tools/make_ble_diffs.py     # if any .ble changed
+    python tools/build_payload.py
+    pyinstaller --clean --noconfirm BeachLifeRemaster.spec
+
+ONEDIR, not onefile, and that is a deliberate anti-virus decision.
+
+A PyInstaller *onefile* build unpacks itself into a temp directory and
+executes from there, which is precisely what a dropper does. Kaspersky
+deleted the first onefile build of this installer within seconds of it being
+written, before it could be run once. Every player would hit the same thing,
+and "download this and turn off your anti-virus" is not an install
+instruction anyone should follow.
+
+A onedir build ships as a small launcher next to an `_internal/` folder with
+no self-extraction, and is flagged far less often. It is distributed as a zip,
+so it is still one download.
+
+`installer.cli.default_payload_dir()` handles both: `sys._MEIPASS` is the
+unpack directory under onefile and the program directory under onedir.
+
+`PIL._tkinter_finder` is a hidden import: Pillow reaches tkinter through it
+lazily, so the analysis does not see it and a frozen build fails at the first
+ImageTk use without it.
+
+numpy and Pillow ARE required -- they are what regenerate the fonts, cursors
+and sprite art on the player's machine. Everything excluded below is a
+development dependency that would otherwise be dragged in through them.
+"""
+
+a = Analysis(
+    ["installer/gui.py"],
+    pathex=["."],
+    binaries=[],
+    datas=[("payload", "payload")],
+    # The 12 tools in payload/scripts/ are DATA, loaded at run time with
+    # importlib. PyInstaller never analyses them, and installer/ itself
+    # imports neither Pillow nor numpy -- so without these the frozen build
+    # gets as far as "Pillow is required: pip install Pillow" and rolls back.
+    hiddenimports=[
+        "PIL._tkinter_finder",
+        "PIL.Image", "PIL.ImageFont", "PIL.ImageDraw",
+        "numpy",
+    ],
+    hookspath=[],
+    runtime_hooks=[],
+    excludes=[
+        "matplotlib", "scipy", "pandas", "pytest", "IPython", "notebook",
+        "PyQt5", "PyQt6", "PySide2", "PySide6", "wx",
+        "numpy.distutils", "setuptools", "pip",
+    ],
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure, a.zipped_data)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,     # onedir: the rest goes in COLLECT below
+    name="BeachLifeRemaster",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,                 # UPX-packed executables trip AV heuristics hard
+    console=False,             # a GUI app; pass arguments for the headless path
+    disable_windowed_traceback=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    # Embed a UAC manifest requesting administrator. The game usually lives in
+    # Program Files -- that is where its 2002 installer puts it -- and writing
+    # there needs elevation. Without this the install got as far as creating
+    # .remaster, failed with WinError 5, and told the player to re-run as
+    # admin AFTER wasting their time. Asking up front is the whole point of an
+    # installer.
+    uac_admin=True,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="BeachLifeRemaster",
+)

@@ -1,0 +1,50 @@
+"""Shared test fixtures.
+
+`scripts/` is a flat directory of tools, not a package. Putting it on
+`sys.path` here is the same thing Python does for the tools themselves --
+they cross-import each other (`loading_frame` -> `patch_beachlife`) because
+the interpreter puts a script's own directory first.
+"""
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from paths import GAME_BACKUP, PRISTINE_EXE, ROOT, have_game   # noqa: E402
+
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+
+@pytest.fixture
+def pristine_game(tmp_path):
+    """A minimal, genuinely pristine Beach Life install.
+
+    Only what the installer touches: the exe, the four GUI scripts,
+    text_uk.ble, Screens, Fonts and the sprite archive. Built from a
+    development install's `modding/backup/`, so it is the real original data
+    rather than a stub -- which is the only way an install into it can be
+    compared against a known-good build.
+    """
+    if not have_game():
+        pytest.skip("no development Beach Life install (set BEACHLIFE_DIR)")
+
+    game = tmp_path / "game"
+    (game / "Data" / "Script").mkdir(parents=True)
+    shutil.copy2(PRISTINE_EXE, game / "BeachLife.exe")
+    shutil.copy2(GAME_BACKUP / "text_uk.ble", game / "Data" / "text_uk.ble")
+    shutil.copytree(GAME_BACKUP / "Screens", game / "Data" / "Screens")
+    shutil.copytree(GAME_BACKUP / "Fonts", game / "Data" / "Fonts")
+    shutil.copytree(GAME_BACKUP / "Script" / "GUI",
+                    game / "Data" / "Script" / "GUI")
+    sprites = game / "Data" / "Sprites"
+    sprites.mkdir()
+    shutil.copy2(GAME_BACKUP / "Sprites" / "BLSprite.hdr",
+                 sprites / "BLSprite.hdr")
+    shutil.copy2(GAME_BACKUP / "Sprites" / "BLSprite.dat",
+                 sprites / "BLSprite.dat")
+    return game

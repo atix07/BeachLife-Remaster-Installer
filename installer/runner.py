@@ -1,0 +1,215 @@
+"""Drive the toolchain, in order, with rollback on any failure.
+
+Tools are invoked by setting `sys.argv` and calling their `main()`. Not
+subprocess: a frozen app has no `python.exe` to spawn. Every tool resolves its
+paths against the current working directory rather than its own location, so
+the runner `chdir`s to the game folder around each call -- that is the whole
+reason the tools can be used unmodified.
+
+EVERY INSTALL STARTS FROM PRISTINE
+----------------------------------
+`patch_beachlife.py` always rebuilds the exe from `BeachLife-backup.exe` and
+refuses any other input. The same rule is applied here to everything else: if
+a backup already exists, the install restores from it *first*, then proceeds.
+Without that, a re-install would compound its own work -- islands re-cut from
+already-re-cut art, photos enlarged from 346x200, camera strips extended
+twice. Some tools guard against this individually by preferring the pristine
+archive; relying on each of them to do so is not a design.
+"""
+import contextlib
+import datetime
+import importlib.util
+import io
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from installer import backup, manifest, preflight, steps
+
+REMASTER_VERSION = "1.0"
+PRISTINE_EXE = "BeachLife-backup.exe"
+
+_loaded: dict[str, object] = {}
+
+
+def _load_tool(script_name: str, scripts_dir: Path):
+    """Import scripts/<name>.py once, with scripts/ on sys.path.
+
+    The tools cross-import each other (`loading_frame` -> `patch_beachlife`,
+    `make_islands` -> `blsprite`), which works because Python puts a script's
+    own directory first on sys.path. Loading them this way has to reproduce
+    that by hand.
+    """
+    key = str(scripts_dir / script_name)
+    if key in _loaded:
+        return _loaded[key]
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    path = scripts_dir / script_name
+    if not path.is_file():
+        raise FileNotFoundError(f"tool not found: {path}")
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    # Register before exec so a tool that imports itself by name resolves.
+    sys.modules[path.stem] = module
+    spec.loader.exec_module(module)
+    _loaded[key] = module
+    return module
+
+
+@contextlib.contextmanager
+def _in_dir(path):
+    prev = os.getcwd()
+    os.chdir(str(path))
+    try:
+        yield
+    finally:
+        os.chdir(prev)
+
+
+class _LineLog(io.TextIOBase):
+    """Forward a tool's stdout to the log, a line at a time.
+
+    The log callback usually prints, and stdout is redirected here while a
+    tool runs -- so calling it naively recurses until the stack blows. Real
+    stdout is restored around each call for exactly that reason.
+    """
+
+    def __init__(self, log, real_stdout):
+        self._log = log
+        self._real = real_stdout
+        self._buf = ""
+
+    def _emit(self, line):
+        saved = sys.stdout
+        sys.stdout = self._real
+        try:
+            self._log("    " + line.rstrip())
+        finally:
+            sys.stdout = saved
+
+    def write(self, text):
+        self._buf += text
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            if line.strip():
+                self._emit(line)
+        return len(text)
+
+    def flush(self):
+        if self._buf.strip():
+            self._emit(self._buf)
+        self._buf = ""
+
+
+def run_tool(script_name, argv, game_dir, scripts_dir, log=None):
+    """Call a tool's main() as if it had been run from the game folder."""
+    module = _load_tool(script_name, Path(scripts_dir))
+    prev_argv = sys.argv
+    sys.argv = [script_name] + [str(a) for a in argv]
+    sink = _LineLog(log, sys.stdout) if log else io.StringIO()
+    try:
+        with _in_dir(game_dir), contextlib.redirect_stdout(sink):
+            try:
+                rc = module.main()
+            except SystemExit as exc:
+                # argparse and sys.exit("message") both land here. A string
+                # code is a message, and always means failure.
+                code = exc.code
+                if code in (0, None):
+                    rc = 0
+                else:
+                    raise RuntimeError(f"{script_name}: {code}") from exc
+    finally:
+        sys.argv = prev_argv
+        with contextlib.suppress(Exception):
+            sink.flush()
+    if rc not in (0, None):
+        raise RuntimeError(f"{script_name} returned {rc}")
+
+
+def install(game_dir, payload_dir, options, log, progress) -> bool:
+    """Install the remaster. Returns False and rolls back on any failure."""
+    game_dir, payload_dir = Path(game_dir), Path(payload_dir)
+
+    report = preflight.check(game_dir)
+    for message in report.messages:
+        log(message)
+    if not report.ok:
+        return False
+
+    # Everything before the step loop can fail too -- creating .remaster in a
+    # read-only folder raises WinError 5 -- and an exception here used to
+    # escape as a bare "Unexpected error" after preflight had already
+    # explained the problem.
+    try:
+        if backup.exists(game_dir):
+            # Start from a known state; see the module docstring.
+            log("Found a previous install; restoring the original files first...")
+            backup.restore(game_dir, log)
+        else:
+            log("Backing up the files this will change...")
+            backup.create(game_dir, log)
+
+        pristine = game_dir / PRISTINE_EXE
+        if not pristine.is_file():
+            shutil.copy2(game_dir / preflight.EXE_NAME, pristine)
+            log(f"  saved your original exe as {PRISTINE_EXE}")
+    except PermissionError as exc:
+        log(f"Could not write to the game folder: {exc}")
+        log("Nothing has been changed. Start the installer again with "
+            "'Run as administrator', or move the game out of Program Files.")
+        return False
+    except OSError as exc:
+        log(f"Could not prepare the backup: {exc}")
+        log("Nothing has been changed.")
+        return False
+
+    plan = steps.build(game_dir, payload_dir, options, log=log)
+    total = len(plan)
+    for i, step in enumerate(plan, 1):
+        progress(i, total, step.label)
+        log(f"[{i}/{total}] {step.label}")
+        try:
+            step.run()
+        except Exception as exc:                       # noqa: BLE001
+            log(f"FAILED at step {i}: {step.label}")
+            log(f"  {exc}")
+            log("Rolling back; your game is being restored...")
+            try:
+                backup.restore(game_dir, log)
+                log("Rolled back. Your game is as it was.")
+            except Exception as rollback_error:        # noqa: BLE001
+                log(f"ROLLBACK FAILED: {rollback_error}")
+                log(f"Restore by hand from {backup.backup_root(game_dir)}, "
+                    f"or reinstall the game.")
+            return False
+
+    manifest.write(game_dir, manifest.Manifest(
+        version=REMASTER_VERSION,
+        installed_at=datetime.datetime.now().isoformat(timespec="seconds"),
+        source_md5=report.md5,
+        options={"resolution": options.resolution,
+                 "controls": options.controls,
+                 "cursors": options.cursors,
+                 "wrapper": options.wrapper},
+        dat_appended=True,
+        files=list(backup.BACKED_UP)))
+    log("Done.")
+    return True
+
+
+def restore(game_dir, log) -> bool:
+    """Put the game back as it was before the install."""
+    game_dir = Path(game_dir)
+    if not backup.exists(game_dir):
+        log(f"No backup in {backup.backup_root(game_dir)} -- nothing to undo.")
+        return False
+    backup.restore(game_dir, log)
+    path = manifest.path_for(game_dir)
+    if path.is_file():
+        path.unlink()
+    log("Restored. BLSprite.dat keeps a few MB of unused space, which the "
+        "game ignores.")
+    return True

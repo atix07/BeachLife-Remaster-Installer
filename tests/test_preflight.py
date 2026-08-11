@@ -1,0 +1,226 @@
+"""Preflight must recognise every state without writing anything.
+
+The installer patches a 2002 binary by absolute file offset. Those offsets
+are valid for exactly one image, so applying them to anything else produces a
+corrupt exe that *looks* installed. Preflight is what stops that, and it has
+to reach its verdict before a single byte is written -- a player is told their
+build is unsupported instead of discovering it when the game will not start.
+"""
+import hashlib
+import shutil
+from pathlib import Path
+
+import pytest
+
+from installer import preflight
+
+from paths import GAME_ROOT   # noqa: E402
+
+REAL_PRISTINE = GAME_ROOT / "BeachLife-backup.exe"
+
+pytestmark = pytest.mark.skipif(
+    not REAL_PRISTINE.is_file(),
+    reason=f"no {REAL_PRISTINE.name} to build fixtures from")
+
+
+def make_game_dir(tmp_path, exe_bytes, exe_name="BeachLife.exe", name="game"):
+    """A folder shaped like a Beach Life install, with the given exe."""
+    game = tmp_path / name
+    for sub in ("Screens", "Fonts", "Sprites", "Script/GUI"):
+        (game / "Data" / sub).mkdir(parents=True, exist_ok=True)
+    (game / "Data" / "text_uk.ble").write_bytes(b"\x00")
+    (game / "Data" / "Sprites" / "BLSprite.hdr").write_bytes(b"\x00" * 64)
+    (game / "Data" / "Sprites" / "BLSprite.dat").write_bytes(b"\x00" * 4096)
+    (game / exe_name).write_bytes(exe_bytes)
+    return game
+
+
+@pytest.fixture(scope="module")
+def pristine_bytes():
+    return REAL_PRISTINE.read_bytes()
+
+
+# --- not a game folder -----------------------------------------------------
+
+def test_missing_folder_is_not_a_game_folder(tmp_path):
+    r = preflight.check(tmp_path / "nope")
+    assert r.state is preflight.State.NOT_A_GAME_FOLDER
+    assert not r.ok
+
+
+def test_folder_without_the_exe_is_not_a_game_folder(tmp_path, pristine_bytes):
+    game = make_game_dir(tmp_path, pristine_bytes)
+    (game / "BeachLife.exe").unlink()
+    r = preflight.check(game)
+    assert r.state is preflight.State.NOT_A_GAME_FOLDER
+    assert "BeachLife.exe" in r.messages[0]
+
+
+def test_incomplete_install_is_reported_with_what_is_missing(tmp_path, pristine_bytes):
+    game = make_game_dir(tmp_path, pristine_bytes)
+    shutil.rmtree(game / "Data" / "Screens")
+    (game / "Data" / "Sprites" / "BLSprite.dat").unlink()
+    r = preflight.check(game)
+    assert r.state is preflight.State.NOT_A_GAME_FOLDER
+    joined = " ".join(r.messages)
+    assert "Screens" in joined and "BLSprite.dat" in joined
+
+
+# --- the good states -------------------------------------------------------
+
+def test_pristine_exe_is_a_fresh_install(tmp_path, pristine_bytes):
+    game = make_game_dir(tmp_path, pristine_bytes)
+    r = preflight.check(game)
+    assert r.state is preflight.State.FRESH
+    assert r.ok
+    assert r.md5 == preflight.PRISTINE_EXE_MD5
+    assert r.size == preflight.PRISTINE_EXE_SIZE
+    assert Path(r.source_exe).name == "BeachLife.exe"
+
+
+def test_existing_backup_is_a_reinstall(tmp_path, pristine_bytes):
+    game = make_game_dir(tmp_path, b"already patched, not pristine")
+    shutil.copy2(REAL_PRISTINE, game / "BeachLife-backup.exe")
+    r = preflight.check(game)
+    assert r.state is preflight.State.REINSTALL
+    assert r.ok
+    assert Path(r.source_exe).name == "BeachLife-backup.exe"
+
+
+def test_the_legacy_backup_name_still_works(tmp_path):
+    """Folders that predate the BeachLife-old.exe rename must still install."""
+    game = make_game_dir(tmp_path, b"already patched, not pristine")
+    shutil.copy2(REAL_PRISTINE, game / "BeachLife-old.exe")
+    r = preflight.check(game)
+    assert r.state is preflight.State.REINSTALL
+    assert r.ok
+    assert Path(r.source_exe).name == "BeachLife-old.exe"
+
+
+def test_reinstall_is_preferred_over_a_pristine_live_exe(tmp_path, pristine_bytes):
+    """A backup is the source of truth even when the live exe is also pristine."""
+    game = make_game_dir(tmp_path, pristine_bytes)
+    shutil.copy2(REAL_PRISTINE, game / "BeachLife-backup.exe")
+    r = preflight.check(game)
+    assert r.state is preflight.State.REINSTALL
+    assert Path(r.source_exe).name == "BeachLife-backup.exe"
+
+
+# --- the refusals ----------------------------------------------------------
+
+def test_patched_without_backup_refuses(tmp_path):
+    game = make_game_dir(tmp_path, b"patched already" * 100)
+    (game / ".remaster").mkdir()
+    r = preflight.check(game)
+    assert r.state is preflight.State.PATCHED_NO_BACKUP
+    assert not r.ok
+    assert any("reinstall" in m.lower() for m in r.messages)
+
+
+def test_unknown_build_reports_md5_and_size(tmp_path):
+    payload = b"x" * 1000
+    game = make_game_dir(tmp_path, payload)
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNKNOWN_BUILD
+    assert not r.ok
+    assert r.md5 == hashlib.md5(payload).hexdigest()
+    assert r.size == len(payload)
+    assert any(r.md5 in m for m in r.messages)
+
+
+def test_a_corrupt_backup_is_refused_rather_than_used(tmp_path, pristine_bytes):
+    """Rebuilding from a non-pristine 'backup' would patch the wrong bytes."""
+    game = make_game_dir(tmp_path, pristine_bytes)
+    (game / "BeachLife-backup.exe").write_bytes(b"not the original")
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNKNOWN_BUILD
+    assert not r.ok
+    assert any("BeachLife-backup.exe" in m for m in r.messages)
+
+
+def test_a_truncated_exe_does_not_raise(tmp_path):
+    """version_hint reads a fixed offset; a short file must not crash it."""
+    game = make_game_dir(tmp_path, b"tiny")
+    r = preflight.check(game)
+    assert not r.ok
+    assert r.version_hint is None
+
+
+# --- read-only -------------------------------------------------------------
+
+def test_preflight_writes_nothing(tmp_path, pristine_bytes):
+    game = make_game_dir(tmp_path, pristine_bytes)
+    before = {p: (p.stat().st_mtime_ns, p.stat().st_size)
+              for p in game.rglob("*") if p.is_file()}
+    preflight.check(game)
+    after = {p: (p.stat().st_mtime_ns, p.stat().st_size)
+             for p in game.rglob("*") if p.is_file()}
+    assert before == after
+    assert not (game / ".remaster").exists()
+
+
+def test_the_write_probe_leaves_nothing_behind(tmp_path, pristine_bytes):
+    game = make_game_dir(tmp_path, pristine_bytes)
+    listing_before = sorted(p.name for p in game.iterdir())
+    preflight.check(game)
+    assert sorted(p.name for p in game.iterdir()) == listing_before
+
+
+# --- advisories ------------------------------------------------------------
+
+def test_disk_space_requirement_scales_with_the_archive(tmp_path, pristine_bytes):
+    """The dominant cost is blsprite.py's own 467 MB backup of BLSprite.dat."""
+    game = make_game_dir(tmp_path, pristine_bytes)
+    small = preflight.space_needed(game)
+    (game / "Data" / "Sprites" / "BLSprite.dat").write_bytes(b"\x00" * (50 << 20))
+    big = preflight.space_needed(game)
+    assert big > small
+    assert big >= 50 << 20
+
+
+def test_program_files_is_flagged(tmp_path, pristine_bytes):
+    game = make_game_dir(tmp_path, pristine_bytes, name="Program Files")
+    r = preflight.check(game)
+    assert r.ok, "it is a warning, not a refusal"
+    assert any("VirtualStore" in m for m in r.messages)
+
+
+def test_a_read_only_folder_is_reported(tmp_path, pristine_bytes, monkeypatch):
+    game = make_game_dir(tmp_path, pristine_bytes)
+
+    def deny(*args, **kwargs):
+        raise PermissionError("access is denied")
+
+    monkeypatch.setattr(preflight.Path, "write_bytes", deny)
+    r = preflight.check(game)
+    assert any("administrator" in m.lower() for m in r.messages)
+
+
+def test_a_recognised_build_reports_its_version(tmp_path, pristine_bytes):
+    """The GUI shows this, so it must be populated on the good paths too."""
+    game = make_game_dir(tmp_path, pristine_bytes)
+    assert preflight.check(game).version_hint == pytest.approx(1.1, abs=1e-4)
+
+    shutil.copy2(REAL_PRISTINE, game / "BeachLife-backup.exe")
+    assert preflight.check(game).version_hint == pytest.approx(1.1, abs=1e-4)
+
+
+def test_an_unwritable_folder_blocks_the_install(tmp_path, pristine_bytes, monkeypatch):
+    """It used to be a warning, and the install started anyway.
+
+    The real report: preflight printed "This folder is not writable", the
+    install began, and backup.create() died with [WinError 5] Access denied
+    as a bare "Unexpected error". If we know it cannot work, do not offer it.
+    """
+    game = make_game_dir(tmp_path, pristine_bytes)
+
+    def deny(*args, **kwargs):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(preflight.Path, "write_bytes", deny)
+    r = preflight.check(game)
+    assert r.state is preflight.State.NOT_WRITABLE
+    assert not r.ok, "an unwritable folder must not be installable"
+    assert any("administrator" in m.lower() for m in r.messages)
+    assert any("v1.1" in m for m in r.messages), (
+        "it should still say the build was recognised")

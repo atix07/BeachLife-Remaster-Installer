@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Assemble `payload/` — everything the frozen installer carries.
+
+Run from the installer root (the folder this repo's `.git` lives in):
+
+    python tools/make_ble_diffs.py      # dev only, if a .ble changed
+    python tools/build_payload.py
+
+`payload/` is what gets bundled into the exe:
+
+    scripts/        the toolchain, copied verbatim
+    ble/            the forward-only script patches (installer/data/ble)
+    screens/        the finished 1920x1080 TGAs
+    islands/        scenarioscreen_lit.png and _faded.png, which
+                    make_islands.py cuts the twelve island frames out of
+    wrapper/        ddraw.dll and DDrawCompat's ISC licence
+    config/         both .ini files
+
+Everything comes from `assets/` and `installer/data/`, both committed, so
+this repo builds a release **without a copy of the game present**. That is
+what makes it publishable on its own.
+
+NOTHING GAME-DERIVED SHIPS HERE, and that is the point:
+
+* the screens are our own remasters, not the game's art
+* the island PNGs are the two source charts we produced
+* the `.ble` patches carry only our own lines (see installer/ble_diff.py)
+* fonts, cursors, sprites and the exe are all GENERATED on the player's
+  machine from their own copy of the game
+
+`--refresh-assets DIR` re-copies `assets/` from a development install before
+building, so the art cannot drift from what the game folder actually has.
+`--check` reports what is missing and writes nothing.
+"""
+import argparse
+import os
+import re
+import shutil
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+PAYLOAD = "payload"
+SCRIPTS_SRC = "scripts"
+BLE_SRC = os.path.join("installer", "data", "ble")
+LICENCE_SRC = os.path.join("installer", "data", "wrapper", "LICENSE.txt")
+
+ASSETS = "assets"
+SCREEN_SRC = os.path.join(ASSETS, "screens")
+ISLAND_SRC = os.path.join(ASSETS, "islands")
+CONFIG_SRC = os.path.join(ASSETS, "config")
+WRAPPER_DLL = os.path.join(ASSETS, "ddraw.dll")
+
+ISLAND_ART = ["scenarioscreen_lit.png", "scenarioscreen_faded.png"]
+CONFIG_FILES = ["DDrawCompat-BeachLife.ini", "BeachLife.ini"]
+
+# Tools the installer never calls. Development aids; a smaller payload is a
+# smaller thing to audit.
+#
+# NOTE sim_text.py is NOT here. set_version_text.py imports it to measure the
+# version badge against its widget box, inside a try/except ImportError that
+# returns None -- so leaving it out does not fail, it silently SKIPS the
+# check. That check caught a step-ordering bug during development; shipping
+# it disabled would be worse than not having it.
+SKIP_SCRIPTS = {"scale_hud.py", "test_blsprite.py", "make_loading_screens.py",
+                "align_menu.py", "loading_frame.py", "screens_tool.py"}
+
+ALL_TOOL_NAMES = ({f[:-3] for f in os.listdir(os.path.join(ROOT, SCRIPTS_SRC))
+                   if f.endswith(".py")}
+                  if os.path.isdir(os.path.join(ROOT, SCRIPTS_SRC)) else set())
+
+
+def die(msg):
+    sys.exit(msg)
+
+
+def copy_tree_files(src, dst, suffix, skip=()):
+    os.makedirs(dst, exist_ok=True)
+    n = 0
+    for name in sorted(os.listdir(src)):
+        if not name.lower().endswith(suffix) or name in skip:
+            continue
+        shutil.copy2(os.path.join(src, name), os.path.join(dst, name))
+        n += 1
+    return n
+
+
+def refresh_assets(game_dir):
+    """Re-copy the art from a development game install.
+
+    The screens live in the game folder because that is where they are
+    installed, and the island charts live in modding/ because that is where
+    they are authored. `assets/` is the committed copy the build reads, so it
+    has to be refreshed deliberately rather than assumed current.
+    """
+    game_dir = os.path.abspath(game_dir)
+    screens = os.path.join(game_dir, "Data", "Screens")
+    islands = os.path.join(game_dir, "modding", "screens_1080p_final")
+    if not os.path.isdir(screens):
+        die(f"{screens} not found -- is {game_dir} a Beach Life install?")
+
+    n = copy_tree_files(screens, SCREEN_SRC, ".tga")
+    print(f"  refreshed {n} screens from {screens}")
+    for name in ISLAND_ART:
+        src = os.path.join(islands, name)
+        if not os.path.isfile(src):
+            die(f"missing island art: {src}")
+        shutil.copy2(src, os.path.join(ISLAND_SRC, name))
+    print(f"  refreshed {len(ISLAND_ART)} island charts")
+    for name, src in (("DDrawCompat-BeachLife.ini",
+                       os.path.join(game_dir, "DDrawCompat-BeachLife.ini")),
+                      ("BeachLife.ini",
+                       os.path.join(game_dir, "modding", "dist",
+                                    "BeachLife.ini"))):
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(CONFIG_SRC, name))
+    dll = os.path.join(game_dir, "ddraw.dll")
+    if os.path.isfile(dll):
+        shutil.copy2(dll, WRAPPER_DLL)
+    print("  refreshed config and ddraw.dll")
+
+
+def required_scripts():
+    """Every tool installer/steps.py names, so the payload cannot lose one.
+
+    Reads `Step.tool`; it does not run anything. An earlier version executed
+    every step with exceptions swallowed, which was fine for the tool calls
+    but not for the steps that copy files -- they create their destination
+    before they fail, and left empty Data/ and modding/ trees behind in this
+    repository every time a payload was built.
+    """
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from installer import steps
+
+    return {step.tool for step in steps.build(".", PAYLOAD, steps.Options())
+            if step.tool}
+
+
+def check_cross_imports(shipped):
+    """No shipped tool may import one that was left out.
+
+    Several tools import each other inside a try/except ImportError that
+    degrades quietly, so a missing module turns a check off rather than
+    failing -- the worst of both.
+    """
+    names = {f[:-3] for f in shipped if f.endswith(".py")}
+    missing = []
+    for name in sorted(names):
+        with open(os.path.join(PAYLOAD, "scripts", name + ".py"),
+                  encoding="utf-8") as f:
+            source = f.read()
+        for imported in re.findall(r"^\s*import\s+(\w+)", source, re.M):
+            if imported in ALL_TOOL_NAMES and imported not in names:
+                missing.append(f"{name}.py imports {imported}")
+    if missing:
+        die("the payload is missing tools that shipped tools import:\n  "
+            + "\n  ".join(missing))
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--check", action="store_true",
+                    help="report what is missing, write nothing")
+    ap.add_argument("--refresh-assets", metavar="GAME_DIR", default=None,
+                    help="re-copy assets/ from a development game install "
+                         "first (default: the parent folder, if it is one)")
+    a = ap.parse_args()
+
+    os.chdir(ROOT)
+
+    if a.refresh_assets:
+        refresh_assets(a.refresh_assets)
+
+    if not os.path.isdir(BLE_SRC) or not os.listdir(BLE_SRC):
+        die(f"{BLE_SRC} is empty -- run tools/make_ble_diffs.py first")
+
+    missing = [p for p in (SCREEN_SRC, ISLAND_SRC, CONFIG_SRC, WRAPPER_DLL,
+                           LICENCE_SRC) if not os.path.exists(p)]
+    missing += [os.path.join(ISLAND_SRC, n) for n in ISLAND_ART
+                if not os.path.isfile(os.path.join(ISLAND_SRC, n))]
+    missing += [os.path.join(CONFIG_SRC, n) for n in CONFIG_FILES
+                if not os.path.isfile(os.path.join(CONFIG_SRC, n))]
+    if missing:
+        die("missing inputs:\n  " + "\n  ".join(missing))
+
+    if a.check:
+        print("all inputs present")
+        return 0
+
+    if os.path.isdir(PAYLOAD):
+        shutil.rmtree(PAYLOAD)          # stale files would ship silently
+
+    # The patches go first: steps.build() reads them to decide its plan, and
+    # the scripts check below builds that plan.
+    n = copy_tree_files(BLE_SRC, os.path.join(PAYLOAD, "ble"), ".diff")
+    shutil.copy2(os.path.join(BLE_SRC, "index.json"),
+                 os.path.join(PAYLOAD, "ble", "index.json"))
+    print(f"  ble       {n} patches")
+
+    n = copy_tree_files(SCRIPTS_SRC, os.path.join(PAYLOAD, "scripts"),
+                        ".py", SKIP_SCRIPTS)
+    print(f"  scripts   {n} tools")
+    shipped = set(os.listdir(os.path.join(PAYLOAD, "scripts")))
+    needed = required_scripts()
+    if not needed <= shipped:
+        die(f"steps.py calls tools the payload does not carry: "
+            f"{sorted(needed - shipped)}")
+    check_cross_imports(shipped)
+
+    n = copy_tree_files(SCREEN_SRC, os.path.join(PAYLOAD, "screens"), ".tga")
+    print(f"  screens   {n} tga")
+
+    os.makedirs(os.path.join(PAYLOAD, "islands"), exist_ok=True)
+    for name in ISLAND_ART:
+        shutil.copy2(os.path.join(ISLAND_SRC, name),
+                     os.path.join(PAYLOAD, "islands", name))
+    print(f"  islands   {len(ISLAND_ART)} png")
+
+    os.makedirs(os.path.join(PAYLOAD, "wrapper"), exist_ok=True)
+    shutil.copy2(WRAPPER_DLL, os.path.join(PAYLOAD, "wrapper", "ddraw.dll"))
+    shutil.copy2(LICENCE_SRC, os.path.join(PAYLOAD, "wrapper", "LICENSE.txt"))
+    print("  wrapper   ddraw.dll + ISC licence")
+
+    os.makedirs(os.path.join(PAYLOAD, "config"), exist_ok=True)
+    for name in CONFIG_FILES:
+        shutil.copy2(os.path.join(CONFIG_SRC, name),
+                     os.path.join(PAYLOAD, "config", name))
+    print(f"  config    {len(CONFIG_FILES)} ini")
+
+    total = sum(os.path.getsize(os.path.join(root, f))
+                for root, _, files in os.walk(PAYLOAD) for f in files)
+    print(f"\npayload assembled in {PAYLOAD}/  ({total / 1e6:.1f} MB)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

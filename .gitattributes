@@ -1,0 +1,25 @@
+# Line endings are pinned here because this project cares about them at the
+# byte level, and `core.autocrlf` is on by default on Windows.
+#
+# The .diff files are the load-bearing case. They are the game-script patches,
+# written with LF endings and latin-1 text; `ble_diff.apply_diff` splits them
+# on "\n" and verifies the result against a sha256. If git rewrote them to
+# CRLF on checkout, every one would fail to parse and the installer would
+# refuse to run -- for every person who cloned this on Windows.
+
+* text=auto eol=lf
+
+# Never touched, never rewritten.
+*.diff      -text
+*.patch     -text
+*.ble       -text
+*.pis       -text
+
+# Binary assets.
+*.png       binary
+*.tga       binary
+*.tiff      binary
+*.cur       binary
+*.dll       binary
+*.exe       binary
+*.ico       binary

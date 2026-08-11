@@ -1,0 +1,20 @@
+{
+  "Intro.ble": {
+    "pristine_md5": "b99c29152b9b509294effe7cc670225f",
+    "pristine_size": 192,
+    "result_md5": "6dec354eb81b8ef6df2ebe5f1be76ee6",
+    "result_size": 200
+  },
+  "MainMenu.ble": {
+    "pristine_md5": "f2dc6629ddf59a1d670321a7985b7392",
+    "pristine_size": 8204,
+    "result_md5": "e6f417b4b4856a00587268dfbcdf9503",
+    "result_size": 12047
+  },
+  "gamewon.ble": {
+    "pristine_md5": "8cbdaa9b5f7d9614872c56e42355d77a",
+    "pristine_size": 1079,
+    "result_md5": "54497b7c36eb67cd8bb4d437f97b4238",
+    "result_size": 1115
+  }
+}

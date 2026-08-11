@@ -1,0 +1,13 @@
+# beachlife-remaster ble-patch v1
+# file: Intro.ble
+# original-lines: 9
+# original-sha256: 5c8b9c9f4cc99436ca329c9f96789308c6f9bc58c6512eecf58907bcf62b9ea1
+# result-sha256: 054c7e279af5e77898bfbb12809d8616a6c47a9d3cb5f2c7b8e81f591849de00
+@ 0 1 ba19783f6fb4
++DialogItem DeepRedLogo(0, 0, 1920, 1080, NONE, 0, 0)
+@ 2 1 3a75cdf200a8
++	TGA(0, 0, 1920, 1080, Deepred.tga)
+@ 5 1 9b169cdd7b0c
++DialogItem FrontScreen(0, 0, 1920, 1080, NONE, 0, 0)
+@ 7 1 f8ee1ace37e0
++	TGA(0, 0, 1920, 1080, FrontScreen.tga)
