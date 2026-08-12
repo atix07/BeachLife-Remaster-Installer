@@ -1,116 +1,112 @@
 # Beach Life Remaster
 
-### ▶ **[beachlife-remaster.netlify.app](https://beachlife-remaster.netlify.app/)** — screenshots, before/after and the install guide
+**Beach Life** (2002) was built for 800x600 screens. This makes it run properly
+on a modern one — real widescreen, remastered menus, bigger cursors, modern
+keys, and a couple of old crashes fixed.
 
-**Beach Life** (2002) was built for 800x600. This makes it run properly on a
-modern screen — real widescreen, a remastered front end, and a few crashes
-fixed along the way.
+### ▶ **[beachlife-remaster.netlify.app](https://beachlife-remaster.netlify.app/)** — screenshots and before/after pictures
 
-It patches **your own copy** of the game. Nothing from the game is
-redistributed here; the installer works on the files you already have, and
-backs them up first.
-
-**[Download the latest release](https://github.com/atix07/BeachLife-Remaster-Installer/releases/tag/Download)**
-· everything below is also on the site, with pictures.
+### ⬇ **[Download the installer](https://github.com/atix07/BeachLife-Remaster-Installer/releases/tag/Download)**
 
 ---
 
-## What changes
+## What you need
 
-**Widescreen that actually works.** 1280x720, 1366x768, 1920x1080 or
-2560x1440, with a genuine 16:9 view rather than a stretched 4:3 one.
+**1. The game, installed.** _Beach Life_ — also sold as _Virtual Resort: Spring
+Break_ — **version 1.1**.
 
-**The menus, remastered.** All 17 screens redrawn at 1080p, every button and
-label re-placed, and larger text generated from the game's own fonts.
+> **Don't have it?** It's abandonware. The r/abandonware community wiki lists
+> places to find old games like this one:
+> **https://www.reddit.com/r/a:t5_7070cu/wiki/index/**
 
-**Bigger mouse cursors** — 48 px instead of 32, redrawn from the originals.
+**2. Windows.** That's it. No Python, no extra downloads — everything the
+installer needs is inside the zip.
 
-**Modern controls.** WASD scrolls, Q/E zoom, 1/2/3 set the speed, and the key
-left of `1` pauses. Every original key still works; only the scenery hotkey
-moves, from S to V.
+**3. Five minutes.**
 
-**Two crashes fixed.** The camera used to escape the map at high resolutions,
-and photo mode crashed outright at any widescreen size. Both were real bugs.
+### Is my copy the right version?
 
-**A smooth framerate**, via DDrawCompat, installed and configured for you.
+The installer checks this for you and stops if it's wrong. If you want to check
+first, right-click `BeachLife.exe` → Properties. It should be exactly
+**1,617,920 bytes** (md5 `e1ba27d63a379b83093abc1c67a31bea`).
 
-The in-game HUD is left alone on purpose. At 1080p it is already the right
-size, and making it bigger without making its text bigger just makes it
-bigger.
+If the installer says your version is wrong, that's on purpose — the patches go
+into exact spots in that exact file, so using them on a different version would
+give you a broken game that _looks_ installed.
 
-## Before you start
+## How to install
 
-You need **Beach Life** (or *Virtual Resort: Spring Break*) **version 1.1**
-installed. The installer checks your exe and refuses anything else:
+1. **Close the game** if it's open.
+2. Unzip the download anywhere and run **`BeachLifeRemaster.exe`**.
+3. Click **Yes** on the "do you want to allow this app to make changes" prompt.
+   The game usually sits in `C:\Program Files (x86)`, and nothing can write
+   there without it.
+4. Point it at the folder that contains **`BeachLife.exe`**.
+5. Pick your options and press **Install**.
 
-```
-md5   e1ba27d63a379b83093abc1c67a31bea
-size  1,617,920 bytes
-```
+That's it. Launch the game and it's done.
 
-That refusal is deliberate. Every patch is applied at a fixed offset in that
-exact binary, so running them against a different build would produce a
-broken game that looks installed.
+**Your files are safe.** Everything gets copied to a backup folder before a
+single change is made, and if anything goes wrong it all gets put back
+automatically. You can run the installer as many times as you like — it always
+starts from your original files.
 
-## Installing
+## What you get
 
-1. Unzip the release and run `BeachLifeRemaster.exe`.
-2. **Say yes to the administrator prompt.** The game usually lives in
-   `C:\Program Files (x86)`, and nothing can write there without it.
-3. Point it at the folder containing `BeachLife.exe`.
-4. Pick your options and press **Install**.
+|                          |                                                                                                                                                         |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Real widescreen**      | 1280x720, 1366x768, 1920x1080 or 2560x1440 — a proper 16:9 view, not a stretched 4:3 one                                                                |
+| **Remastered menus**     | All 17 screens redrawn at 1080p, with larger, cleaner text                                                                                              |
+| **Bigger mouse cursors** | 48 px instead of 32, redrawn from the originals                                                                                                         |
+| **Modern controls**      | WASD to scroll, Q/E to zoom, 1/2/3 for speed, the key left of `1` to pause. Every original key still works — only the scenery hotkey moves, from S to V |
+| **Two crashes fixed**    | The camera used to run off the edge of the map at high resolutions, and photo mode crashed outright on any widescreen size                              |
+| **Smooth framerate**     | DDrawCompat is installed and configured for you                                                                                                         |
 
-Close the game first if it is running — Windows will not let files be replaced
-while they are open.
+The in-game HUD (the bar at the bottom during play) is deliberately left alone.
+At 1080p it's already the right size.
 
-Your originals are copied to `.remaster\backup\` inside the game folder before
-anything is written, and your untouched exe is kept beside it as
-`BeachLife-backup.exe`. If a step fails, everything is put back automatically.
+## How to uninstall
 
-Running the installer again is safe: it restores the originals first, so a
-second install gives exactly the same result as the first.
+Run the installer again and press **Restore original**. Everything goes back the
+way it was, including removing `ddraw.dll` and the folder the install created.
 
-## Uninstalling
+One tiny thing stays behind: the game's sprite file keeps a few unused MB at the
+end. The game ignores it completely.
 
-Run it again and press **Restore original**. Everything goes back, including
-removing `ddraw.dll` and the working folder the install created.
+## Common problems
 
-One thing stays: `BLSprite.dat` keeps a few MB of unused space at the end.
-The game ignores it.
+**"Windows protected your PC"** — this appears because the installer isn't
+code-signed (that costs money). Click **More info** → **Run anyway**.
 
-## About the security warnings
+**My anti-virus flagged it.** Some scanners flag _any_ app packaged with
+PyInstaller, because a lot of malware happens to be packaged the same way. Two
+things you can do instead of just trusting me:
 
-This is unsigned software and some anti-virus products will complain. Rather
-than telling you to ignore that, here is exactly what is going on.
+- **Read the code.** All of it is right here in this repository, MIT licensed,
+  unobfuscated. The installer also prints every single thing it does as it runs.
 
-**SmartScreen** ("Windows protected your PC") appears because the installer is
-not code-signed. *More info* → *Run anyway*. Asking for administrator rights
-makes this more likely, not less; only a signing certificate removes it.
+The installer never uses the internet. Everything it needs is in the download.
 
-**Some scanners flag PyInstaller applications generically**, because enough
-malware is packaged the same way that the shape itself looks suspicious.
+**"Files are in use" / the install fails.** The game (or its launcher) is still
+running. Close it and try again.
 
-Two things you can check instead of taking it on trust:
+**Nothing happens when I run it.** Try the command line version below with
+`--log-file`, and attach that log to a bug report.
 
-* **Verify what you downloaded.** Each release publishes the md5 of
-  `BeachLifeRemaster.exe`:
+**Where's my game folder?** It's the folder containing `BeachLife.exe`. Usually
+`C:\Program Files (x86)\Beach Life\` or wherever you unpacked it.
 
-  ```
-  1.0   42b374bb04badc663ff0327464a302ce
-  ```
+---
 
-* **Read the source.** All of it is in this repository under the MIT licence —
-  the installer, the toolchain that does the patching, and the tests. Nothing
-  is obfuscated or packed beyond PyInstaller, and the installer prints every
-  step it takes as it runs.
+# Advanced
 
-The installer never touches the network. Everything it needs is in the
-download, DDrawCompat included.
+Everything below is for people who want to script the install, build it
+themselves, or understand how it works. **You do not need any of it to play the
+game.**
 
 ## Command line
 
-The window is a shell over a headless entry point — useful for scripting, or
-if the window will not open:
+The window is just a shell over a headless entry point:
 
 ```
 BeachLifeRemaster.exe --game-dir "C:\Games\Beach Life"
@@ -120,8 +116,30 @@ BeachLifeRemaster.exe --game-dir "..." --res 2560x1440 --no-wrapper
 BeachLifeRemaster.exe --game-dir "..." --log-file install.log
 ```
 
-A windowed build has no console, so `--log-file` is how you see the output. It
-is also the right thing to attach to a bug report.
+| flag            | what it does                                                                                            |
+| --------------- | ------------------------------------------------------------------------------------------------------- |
+| `--game-dir`    | the folder `BeachLife.exe` is in (required)                                                             |
+| `--res`         | in-game resolution: `1280x720`, `1366x768`, `1920x1080`, `2560x1440`. The front end is always 1920x1080 |
+| `--no-controls` | keep the original keys only — no WASD/QE/123                                                            |
+| `--no-cursors`  | keep the original 32 px mouse cursors                                                                   |
+| `--no-wrapper`  | don't install `ddraw.dll` (DDrawCompat)                                                                 |
+| `--restore`     | undo a previous install and exit                                                                        |
+| `--check`       | report what would happen, writing nothing                                                               |
+| `--log-file`    | also write the log to a file                                                                            |
+| `--payload-dir` | override the bundled payload (development)                                                              |
+
+A windowed build has no console, so `--log-file` is the only way to see the
+output — and the right thing to attach to a bug report.
+
+## What the backup actually is
+
+Before anything is written, your originals go to `.remaster\backup\` inside the
+game folder, and your untouched exe is kept beside it as `BeachLife-backup.exe`.
+Every patch is applied from _that_ pristine copy, never from the current file,
+which is why re-running the installer always produces an identical result rather
+than stacking changes on top of each other.
+
+If any step fails, the whole install rolls back automatically.
 
 ## Building it yourself
 
@@ -133,14 +151,13 @@ python -m PyInstaller --clean --noconfirm BeachLifeRemaster.spec
 python tools/build_release.py                       # prints the md5 to publish
 ```
 
-**No copy of the game is needed.** Everything that ships is committed here —
-the remastered screens in `assets/`, the script patches in
-`installer/data/ble/`, DDrawCompat and its licence. Tests that do need a game
-look for one at `..` (or `BEACHLIFE_DIR`) and skip without it, so a clean
-clone runs green.
+**No copy of the game is needed.** Everything that ships is committed here — the
+remastered screens in `assets/`, the script patches in `installer/data/ble/`,
+DDrawCompat and its licence. Tests that do need a game look for one at `..` (or
+`BEACHLIFE_DIR`) and skip without it, so a clean clone runs green.
 
 ```
-installer/   preflight, backup, the 41-step sequence, the GUI
+installer/   preflight, backup, the step sequence, the GUI
 scripts/     the toolchain — these do the actual work, driven unmodified
 tools/       build the payload, author the script patches, cut a release
 assets/      what ships: 21 screens, 2 charts, ddraw.dll, 2 ini files
@@ -149,12 +166,11 @@ tests/       177 fast, 5 slow (`-m slow`)
 
 Three things in this build are load-bearing and should not be tidied away:
 
-* **PyInstaller is onedir, not onefile.** A onefile build unpacks itself into
-  a temp directory and runs from there, which is what a dropper does —
-  Kaspersky deleted the first onefile build of this seconds after it was
-  written.
-* **`uac_admin=True`**, because the game lives in Program Files.
-* **`.gitattributes` marks `*.diff` as `-text`.** Those patches are parsed
+- **PyInstaller is onedir, not onefile.** A onefile build unpacks itself into a
+  temp directory and runs from there, which is what a dropper does — Kaspersky
+  deleted the first onefile build of this seconds after it was written.
+- **`uac_admin=True`**, because the game lives in Program Files.
+- **`.gitattributes` marks `*.diff` as `-text`.** Those patches are parsed
   byte-exactly; if git rewrote them to CRLF on checkout they would all fail.
 
 `tools/make_ble_diffs.py` is the one thing that needs a development install —
@@ -166,18 +182,20 @@ matters if the front-end scripts change.
 
 Worth stating plainly, since it shaped most of the design:
 
-* the exe is **patched**, never distributed
-* fonts, cursors and sprite art are **regenerated** on your machine from your
+- the exe is **patched**, never distributed
+- fonts, cursors and sprite art are **regenerated** on your machine from your
   own files
-* the three changed game scripts ship as **forward-only patches** that carry
-  our new lines and a digest of the originals — never the originals
-* the screens and charts in `assets/` are **our own remasters**
+- the three changed game scripts ship as **forward-only patches** that carry our
+  new lines and a digest of the originals — never the originals themselves
+- the screens and charts in `assets/` are **our own remasters**
+
+---
 
 ## Credits and licences
 
-**Beach Life** is by Deep Red Games, published by Eidos Interactive. This
-project is not affiliated with either, distributes none of their work, and
-needs you to own the game.
+**Beach Life** is by Deep Red Games, published by Eidos Interactive. This project
+is not affiliated with either and distributes none of their work — it patches a
+copy you supply yourself.
 
 **DDrawCompat** is by [narzoul](https://github.com/narzoul/DDrawCompat), under
 the ISC licence, shipped here with its text as `DDrawCompat-LICENSE.txt`.
