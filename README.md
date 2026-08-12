@@ -1,5 +1,7 @@
 # Beach Life Remaster
 
+### ▶ **[beachlife-remaster.netlify.app](https://beachlife-remaster.netlify.app/)** — screenshots, before/after and the install guide
+
 **Beach Life** (2002) was built for 800x600. This makes it run properly on a
 modern screen — real widescreen, a remastered front end, and a few crashes
 fixed along the way.
@@ -7,6 +9,9 @@ fixed along the way.
 It patches **your own copy** of the game. Nothing from the game is
 redistributed here; the installer works on the files you already have, and
 backs them up first.
+
+**[Download the latest release](https://github.com/atix07/BeachLife-Remaster-Installer/releases/tag/Download)**
+· everything below is also on the site, with pictures.
 
 ---
 
@@ -94,8 +99,10 @@ Two things you can check instead of taking it on trust:
   1.0   42b374bb04badc663ff0327464a302ce
   ```
 
-* **Read the source.** It is all here, and the installer prints every step it
-  takes as it runs.
+* **Read the source.** All of it is in this repository under the MIT licence —
+  the installer, the toolchain that does the patching, and the tests. Nothing
+  is obfuscated or packed beyond PyInstaller, and the installer prints every
+  step it takes as it runs.
 
 The installer never touches the network. Everything it needs is in the
 download, DDrawCompat included.
@@ -175,7 +182,8 @@ needs you to own the game.
 **DDrawCompat** is by [narzoul](https://github.com/narzoul/DDrawCompat), under
 the ISC licence, shipped here with its text as `DDrawCompat-LICENSE.txt`.
 
-The remaster's own code is MIT licensed — see `LICENSE.txt`.
+The remaster's own code is **MIT licensed** and fully open source — see
+`LICENSE.txt`. Read it, build it, fork it, or open an issue.
 
 Arial is used to generate the menu fonts. It is not distributed; the installer
 uses the copy already on your system.
