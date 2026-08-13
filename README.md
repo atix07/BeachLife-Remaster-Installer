@@ -1,8 +1,12 @@
 # Beach Life Remaster
 
-**Beach Life** (2002) was built for 800x600 screens. This makes it run properly
-on a modern one — real widescreen, remastered menus, bigger cursors, modern
-keys, and a couple of old crashes fixed.
+A **widescreen patch and remaster for Beach Life (2002)** — the Deep Red Games
+beach resort sim, also released as ***Virtual Resort: Spring Break***.
+
+The game was built for 800x600 screens. This makes it run properly on a modern
+Windows PC: true widescreen up to 2560x1440, remastered menus, bigger cursors,
+WASD controls, and two long-standing crashes fixed. It patches the copy you
+already own — download it below and point it at your install.
 
 ### ▶ **[beachlife-remaster.netlify.app](https://beachlife-remaster.netlify.app/)** — screenshots and before/after pictures
 
