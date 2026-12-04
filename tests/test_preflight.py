@@ -128,6 +128,109 @@ def test_unknown_build_reports_md5_and_size(tmp_path):
     assert any(r.md5 in m for m in r.messages)
 
 
+def make_localised(game, text_name, language=None):
+    """Turn a fixture into a localised edition: its text file, its INI."""
+    (game / "Data" / "text_uk.ble").unlink()
+    (game / "Data" / text_name).write_bytes(b"\x00")
+    if language is not None:
+        (game / "BeachLife.ini").write_bytes(
+            f"[Video]\r\nResWidth=800\r\n[Language]\r\nLanguage={language}\r\n"
+            .encode("latin-1"))
+    return game
+
+
+def test_the_polish_edition_is_named_not_called_incomplete(tmp_path, pristine_bytes):
+    """GitHub issue #2: the Polish v1.1 release was told it was incomplete.
+
+    It has no text_uk.ble because it loads data/text_polish -- the exe picks
+    the text file, MainMenu script and GUI script from [Language] Language=N.
+    "Missing: Data\\text_uk.ble" sent the player looking for a broken install.
+
+    This fixture has no MainMenu_pol.ble, so it is still refused -- but by
+    name, and for the right reason. A Polish game whose scripts DO match is
+    accepted; see tests/test_editions.py.
+    """
+    game = make_localised(make_game_dir(tmp_path, pristine_bytes),
+                          "text_polish.ble", language=5)
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNSUPPORTED_EDITION
+    assert not r.ok
+    assert r.edition == "Polish"
+    joined = " ".join(r.messages)
+    assert "text_uk" not in joined
+    assert "Polish" in r.messages[0], "the GUI's status line is messages[0]"
+    assert "MainMenu_pol.ble" in joined, "say WHY it is not supported"
+
+
+def test_a_localised_edition_reports_whether_its_exe_is_the_supported_one(
+        tmp_path, pristine_bytes):
+    """The fact that decides whether supporting it is a script job or not."""
+    game = make_localised(make_game_dir(tmp_path, pristine_bytes),
+                          "text_polish.ble", language=5)
+    r = preflight.check(game)
+    assert r.md5 == preflight.PRISTINE_EXE_MD5
+    assert any("identical" in m for m in r.messages)
+
+    other = make_localised(make_game_dir(tmp_path, b"y" * 1000, name="other"),
+                           "text_german.ble", language=3)
+    r = preflight.check(other)
+    assert r.state is preflight.State.UNSUPPORTED_EDITION
+    assert r.edition == "German"
+    assert r.md5 == hashlib.md5(b"y" * 1000).hexdigest()
+    assert any(r.md5 in m for m in r.messages)
+
+
+def test_the_edition_is_inferred_from_the_text_file_without_an_ini(
+        tmp_path, pristine_bytes):
+    game = make_localised(make_game_dir(tmp_path, pristine_bytes),
+                          "text_french.ble")
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNSUPPORTED_EDITION
+    assert r.edition == "French"
+
+
+@pytest.mark.parametrize("value", ["0", "9", "-1", "garbage", ""])
+def test_english_is_what_the_exe_falls_back_to(tmp_path, pristine_bytes, value):
+    """The exe's three language switches all send anything but 1..5 to English.
+
+    Text at 0x004E261F (`ja` -> text_uk), MainMenu at 0x004E8F4E (`ja` ->
+    MainMenu.PIS) and GUI at 0x004E9CE8 (`== 5` or GUI.PIS). `ja` is
+    unsigned, so a negative value is huge and lands on English too.
+    """
+    game = make_game_dir(tmp_path, pristine_bytes)
+    (game / "BeachLife.ini").write_bytes(
+        f"[Language]\r\nLanguage={value}\r\n".encode("latin-1"))
+    r = preflight.check(game)
+    assert r.state is preflight.State.FRESH
+    assert r.edition == "English"
+
+
+def test_a_multi_language_folder_set_to_english_installs(tmp_path, pristine_bytes):
+    """Having other languages' files present is fine; the INI decides."""
+    game = make_game_dir(tmp_path, pristine_bytes)
+    (game / "Data" / "text_polish.ble").write_bytes(b"\x00")
+    (game / "BeachLife.ini").write_bytes(b"[Language]\r\nLanguage=0\r\n")
+    assert preflight.check(game).state is preflight.State.FRESH
+
+
+def test_english_selected_but_its_text_missing_is_incomplete(tmp_path, pristine_bytes):
+    game = make_game_dir(tmp_path, pristine_bytes)
+    (game / "Data" / "text_uk.ble").unlink()
+    r = preflight.check(game)
+    assert r.state is preflight.State.NOT_A_GAME_FOLDER
+    assert any("text_uk.ble" in m for m in r.messages)
+
+
+def test_a_selected_language_whose_text_is_missing_is_incomplete(
+        tmp_path, pristine_bytes):
+    """Language=5 with no text_polish.ble: the game itself would fail."""
+    game = make_game_dir(tmp_path, pristine_bytes)
+    (game / "BeachLife.ini").write_bytes(b"[Language]\r\nLanguage=5\r\n")
+    r = preflight.check(game)
+    assert r.state is preflight.State.NOT_A_GAME_FOLDER
+    assert any("text_polish.ble" in m for m in r.messages)
+
+
 def test_a_corrupt_backup_is_refused_rather_than_used(tmp_path, pristine_bytes):
     """Rebuilding from a non-pristine 'backup' would patch the wrong bytes."""
     game = make_game_dir(tmp_path, pristine_bytes)

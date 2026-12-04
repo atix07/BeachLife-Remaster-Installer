@@ -186,13 +186,29 @@ def _parse(patch_text: str):
     return headers, hunks
 
 
-def apply_diff(original: bytes, diff_text: str) -> bytes:
+def matches_exactly(original: bytes, diff_text: str) -> bool:
+    """True when `original` is byte-for-byte the file the patch was built on."""
+    if not diff_text.strip():
+        return True
+    headers, _ = _parse(diff_text)
+    want = headers.get("original-sha256")
+    return not want or _sha(decode(original)) == want
+
+
+def apply_diff(original: bytes, diff_text: str, strict: bool = True) -> bytes:
     """Apply a patch, verifying the file and every hunk before changing it.
 
     Nothing is written speculatively: the whole file is checked against the
     patch's `original-sha256` first, so a wrong input fails with one clear
     message instead of a mismatch halfway through. Raises `DiffError` on any
     disagreement -- a hunk is never applied "near" where it was meant to go.
+
+    `strict=False` drops the two WHOLE-FILE hashes and keeps everything else:
+    the line count, and the digest of every line a hunk replaces. It exists
+    for the localised menu scripts (see `editions.py`), which can differ from
+    the English one in lines the remaster never touches -- a translated
+    comment, say. Every line we *replace* is still verified exactly; the lines
+    we keep are the player's own, which is what keeping them means.
     """
     if not diff_text.strip():
         return original
@@ -202,7 +218,7 @@ def apply_diff(original: bytes, diff_text: str) -> bytes:
     headers, hunks = _parse(diff_text)
 
     want = headers.get("original-sha256")
-    if want and _sha(text) != want:
+    if strict and want and _sha(text) != want:
         raise DiffError(
             f"this is not the file the patch was built against "
             f"(expected sha256 {want[:12]}..., got {_sha(text)[:12]}...). "
@@ -234,7 +250,7 @@ def apply_diff(original: bytes, diff_text: str) -> bytes:
 
     result = _join(out)
     want_result = headers.get("result-sha256")
-    if want_result and _sha(result) != want_result:
+    if strict and want_result and _sha(result) != want_result:
         raise DiffError("the patched file does not match the expected result "
                         "hash; the patch is corrupt")
     return encode(result)

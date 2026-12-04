@@ -205,7 +205,7 @@ def test_failure_rolls_back(tmp_path, monkeypatch):
     original = marker.read_bytes()
     calls = []
 
-    def fake_build(game_dir, payload_dir, options, log=None):
+    def fake_build(game_dir, payload_dir, options, log=None, **_):
         def good():
             marker.write_bytes(b"changed by the install")
             calls.append("good")

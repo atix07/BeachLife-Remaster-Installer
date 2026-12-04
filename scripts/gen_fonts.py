@@ -17,7 +17,8 @@ is tiny at 1440p. Each font is three files in Data/Fonts:
                          GuiFont12b.dat ships as ALL ZEROS, so an empty
                          kerning table is valid data, not a broken file.
 
-Codepoints are CP1252; the shipped atlases cover 32..255 (223 glyphs).
+Codepoints are CP1252 -- except the GuiFontPol* set, which is CP1250 -- and
+the shipped atlases cover 32..255 (223 glyphs).
 
 --------------------------------------------------------------------------
 How the engine lays out text -- READ FROM THE BINARY, NOT INFERRED
@@ -487,7 +488,7 @@ def px_for_cap(ttf_path, target_cap):
     return best
 
 
-def build_atlas(ttf_path, px, codepoints):
+def build_atlas(ttf_path, px, codepoints, codepage="cp1252"):
     font = ImageFont.truetype(ttf_path, px)
     asc, desc = font.getmetrics()
     row_h = asc + desc + 2          # +2 so the outline is not clipped
@@ -495,7 +496,10 @@ def build_atlas(ttf_path, px, codepoints):
 
     cells = {}
     for cp in codepoints:
-        ch = bytes([cp]).decode("cp1252", errors="replace")
+        # The atlas slot is a BYTE; which character it holds depends on the
+        # font family. GuiFont* are CP1252, GuiFontPol* are CP1250 (slot 0xB3
+        # is `ł` there, `³` here), so a Polish font must be rendered as such.
+        ch = bytes([cp]).decode(codepage, errors="replace")
         cells[cp] = render_cell(font, ch, row_h, margin)
 
     for side in (256, 512, 1024, 2048):
@@ -598,7 +602,7 @@ def source_atlas(name):
 
 
 def generate(name, point_size, bold, covered, scale, ttf, keep_kerning, dry_run,
-             max_atlas=512, emit_as=None, outdir=None):
+             max_atlas=512, emit_as=None, outdir=None, codepage="cp1252"):
     """Rebuild font `name`, or emit it under a NEW name with --as.
 
     `emit_as` writes to Data/Fonts/<emit_as>.* and leaves <name> untouched. It
@@ -632,7 +636,7 @@ def generate(name, point_size, bold, covered, scale, ttf, keep_kerning, dry_run,
         # a PIXEL em size (the first attempt) under-scales by ~4/3.
         new_pt = max(1, int(round(point_size * attempt)))
         px = px_for_cap(ttf_path, new_pt)
-        pixels, rects, side, row_h, ink_h = build_atlas(ttf_path, px, covered)
+        pixels, rects, side, row_h, ink_h = build_atlas(ttf_path, px, covered, codepage)
         if side <= limit or attempt <= 1.0:
             if attempt < scale:
                 note = f"  [scale {scale:g} -> {attempt:.2f} to fit {limit}px]"
@@ -743,6 +747,9 @@ def main():
                          "changing the HUD -- see CLAUDE.md section 3.")
     ap.add_argument("--keep-kerning", action="store_true")
     ap.add_argument("--include-polish", action="store_true")
+    ap.add_argument("--codepage", default=None,
+                    help="what the atlas slots mean (default: cp1250 for "
+                         "GuiFontPol* sources, cp1252 for everything else)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--restore", action="store_true")
@@ -798,8 +805,10 @@ def main():
         sys.exit("--as renames a single output; pair it with exactly one --only")
 
     for name, ps, bold, covered in fonts:
+        codepage = a.codepage or (
+            "cp1250" if name.lower().startswith("guifontpol") else "cp1252")
         generate(name, ps, bold, covered, a.scale, a.font, a.keep_kerning,
-                 a.dry_run, a.max_atlas, a.emit_as, a.outdir)
+                 a.dry_run, a.max_atlas, a.emit_as, a.outdir, codepage)
 
     if not a.dry_run:
         if a.outdir:

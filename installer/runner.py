@@ -25,9 +25,11 @@ import shutil
 import sys
 from pathlib import Path
 
-from installer import backup, manifest, preflight, steps
+from installer import backup, editions, manifest, preflight, steps
 
-REMASTER_VERSION = "1.0"
+# One constant, owned by steps.py: the manifest records the same version the
+# main-menu badge shows. Two copies used to be kept in step by hand.
+REMASTER_VERSION = steps.REMASTER_VERSION
 PRISTINE_EXE = "BeachLife-backup.exe"
 
 _loaded: dict[str, object] = {}
@@ -133,7 +135,7 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
     """Install the remaster. Returns False and rolls back on any failure."""
     game_dir, payload_dir = Path(game_dir), Path(payload_dir)
 
-    report = preflight.check(game_dir)
+    report = preflight.check(game_dir, steps.ble_dir(payload_dir))
     for message in report.messages:
         log(message)
     if not report.ok:
@@ -166,7 +168,8 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
         log("Nothing has been changed.")
         return False
 
-    plan = steps.build(game_dir, payload_dir, options, log=log)
+    plan = steps.build(game_dir, payload_dir, options, log=log,
+                       edition=editions.by_name(report.edition))
     total = len(plan)
     for i, step in enumerate(plan, 1):
         progress(i, total, step.label)
@@ -190,6 +193,7 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
         version=REMASTER_VERSION,
         installed_at=datetime.datetime.now().isoformat(timespec="seconds"),
         source_md5=report.md5,
+        edition=report.edition or editions.ENGLISH.name,
         options={"resolution": options.resolution,
                  "controls": options.controls,
                  "cursors": options.cursors,

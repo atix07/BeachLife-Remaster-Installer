@@ -15,6 +15,8 @@ The five states, and what each means for the player:
     PATCHED_NO_BACKUP   modified, and the original is gone. Nothing here can
                         recover it; the game has to be reinstalled.
     UNKNOWN_BUILD       not the build this remaster supports
+    UNSUPPORTED_EDITION a localised edition whose menu scripts do not match
+                        the layout the remaster patches. See editions.py.
     NOT_A_GAME_FOLDER   wrong folder, or an incomplete install
 
 Only FRESH and REINSTALL are installable.
@@ -24,9 +26,14 @@ import hashlib
 import os
 import shutil
 import struct
+import sys
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+
+from installer import editions
+# The language table lives in editions.py; re-exported for callers here.
+from installer.editions import EDITIONS, ENGLISH, Edition  # noqa: F401
 
 PRISTINE_EXE_MD5 = "e1ba27d63a379b83093abc1c67a31bea"
 PRISTINE_EXE_SIZE = 1_617_920
@@ -43,10 +50,19 @@ REQUIRED_DIRS = [
     os.path.join("Data", "Script", "GUI"),
 ]
 REQUIRED_FILES = [
-    os.path.join("Data", "text_uk.ble"),
     os.path.join("Data", "Sprites", "BLSprite.hdr"),
     os.path.join("Data", "Sprites", "BLSprite.dat"),
 ]
+# The text file is required too, but WHICH one depends on the edition.
+
+ISSUES_URL = "https://github.com/atix07/BeachLife-Remaster-Installer/issues"
+
+def default_patch_dir() -> Path:
+    """Where the `.ble` patches are: the frozen payload, or the source tree."""
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS) / "payload" / "ble"   # noqa: SLF001
+    return Path(__file__).resolve().parent / "data" / "ble"
+
 
 SPRITE_DAT = os.path.join("Data", "Sprites", "BLSprite.dat")
 
@@ -66,6 +82,7 @@ class State(Enum):
     REINSTALL = "reinstall"
     PATCHED_NO_BACKUP = "patched-no-backup"
     UNKNOWN_BUILD = "unknown-build"
+    UNSUPPORTED_EDITION = "unsupported-edition"
     NOT_A_GAME_FOLDER = "not-a-game-folder"
     NOT_WRITABLE = "not-writable"
 
@@ -78,6 +95,7 @@ class Report:
     md5: str = ""
     size: int = 0
     version_hint: float | None = None
+    edition: str | None = None
     messages: list[str] = field(default_factory=list)
 
     @property
@@ -106,6 +124,89 @@ def version_hint(path) -> float | None:
         return None
     value = round(struct.unpack("<f", raw)[0], 4)
     return value if 0.5 <= value <= 9.0 else None
+
+
+def _atoi(text: str) -> int:
+    """C `atoi`, which is what the INI loader at 0x004E7C40 calls."""
+    text = text.lstrip()
+    sign, i = 1, 0
+    if text[:1] in ("+", "-"):
+        sign, i = (-1 if text[0] == "-" else 1), 1
+    digits = ""
+    while i < len(text) and text[i].isdigit():
+        digits += text[i]
+        i += 1
+    return sign * int(digits) if digits else 0
+
+
+def ini_language(game_dir) -> int | None:
+    """`[Language] Language=` from BeachLife.ini, or None if it is not set.
+
+    Read the way GetPrivateProfileString reads it: section and key names are
+    case-insensitive, whitespace around them is ignored.
+    """
+    try:
+        raw = (Path(game_dir) / "BeachLife.ini").read_bytes()
+    except OSError:
+        return None
+    section = None
+    for line in raw.decode("latin-1").splitlines():
+        line = line.strip()
+        if line.startswith("[") and "]" in line:
+            section = line[1:line.index("]")].strip().lower()
+        elif section == "language" and "=" in line:
+            key, value = line.split("=", 1)
+            if key.strip().lower() == "language":
+                return _atoi(value)
+    return None
+
+
+def detect_edition(game_dir) -> tuple[Edition, str]:
+    """Which language the game will load, and how we know.
+
+    The INI is what the exe reads, so it decides when it is set. Without
+    it, the text file on disk is the only evidence: English if text_uk.ble
+    is there, otherwise whichever localised text file is.
+    """
+    value = ini_language(game_dir)
+    if value is not None:
+        edition = EDITIONS[value] if 0 <= value < len(EDITIONS) else ENGLISH
+        return edition, f"BeachLife.ini sets Language={value}"
+    data = Path(game_dir) / "Data"
+    if (data / ENGLISH.text).is_file():
+        return ENGLISH, f"Data\\{ENGLISH.text} is present"
+    for edition in EDITIONS[1:]:
+        if (data / edition.text).is_file():
+            return edition, f"Data\\{edition.text} is present"
+    return ENGLISH, "no language is set"
+
+
+def _unsupported_edition(game_dir, edition, evidence, problems) -> Report:
+    """A localised edition whose scripts the remaster cannot patch safely."""
+    exe = Path(game_dir) / EXE_NAME
+    digest, size = md5_of(exe), exe.stat().st_size
+    r = Report(State.UNSUPPORTED_EDITION, str(game_dir), str(exe), digest,
+               size, version_hint(exe), edition.name)
+    r.messages.append(
+        f"This is the {edition.name} edition of Beach Life ({evidence}), and "
+        f"its menu scripts are not laid out the way the remaster expects.")
+    r.messages.append(
+        f"The remaster rebuilds the menus by patching them line by line, and "
+        f"would rather stop than guess: installing anyway could leave the "
+        f"menus laid out for 800x600 and crash at the first loading screen. "
+        f"Nothing has been changed.")
+    r.messages.extend("  " + p for p in problems)
+    if digest == PRISTINE_EXE_MD5:
+        r.messages.append(
+            f"Its {EXE_NAME} is identical to the supported one (md5 {digest}).")
+    else:
+        r.messages.append(
+            f"Its {EXE_NAME} also differs from the supported one "
+            f"(md5 {digest}, {size:,} bytes).")
+    r.messages.append(
+        f"Please open an issue at {ISSUES_URL} and include the lines above, "
+        f"so this edition can be supported.")
+    return r
 
 
 def space_needed(game_dir) -> int:
@@ -175,8 +276,13 @@ def _advisories(game_dir: Path, r: Report) -> None:
             "worked when it did not. Moving the game elsewhere avoids this.")
 
 
-def check(game_dir) -> Report:
-    """Classify a folder. Reads only; writes nothing that survives the call."""
+def check(game_dir, patch_dir=None) -> Report:
+    """Classify a folder. Reads only; writes nothing that survives the call.
+
+    `patch_dir` holds the `.ble` patches; a localised edition is only
+    installable if every one of them applies to its own scripts, and the only
+    way to know is to try (in memory). Defaults to the bundled payload.
+    """
     game_dir = Path(game_dir)
     exe = game_dir / EXE_NAME
 
@@ -187,15 +293,43 @@ def check(game_dir) -> Report:
             f"installed in.")
         return r
 
+    edition, evidence = detect_edition(game_dir)
+    text = os.path.join("Data", edition.text)
+
     missing = [d for d in REQUIRED_DIRS if not (game_dir / d).is_dir()]
-    missing += [f for f in REQUIRED_FILES if not (game_dir / f).is_file()]
+    missing += [f for f in REQUIRED_FILES + [text]
+                if not (game_dir / f).is_file()]
     if missing:
-        r = Report(State.NOT_A_GAME_FOLDER, str(game_dir))
+        r = Report(State.NOT_A_GAME_FOLDER, str(game_dir), edition=edition.name)
         r.messages.append(
             "This does not look like a complete Beach Life install. Missing: "
             + ", ".join(missing))
+        if text in missing and not edition.is_english:
+            r.messages.append(
+                f"{evidence}, which selects the {edition.name} text.")
         return r
 
+    notes = []
+    if not edition.is_english:
+        problems, notes = editions.check_scripts(
+            game_dir, edition,
+            patch_dir if patch_dir is not None else default_patch_dir())
+        if problems:
+            return _unsupported_edition(game_dir, edition, evidence, problems)
+
+    r = _classify_exe(game_dir)
+    r.edition = edition.name
+    if not edition.is_english and r.ok:
+        r.messages.insert(1, (
+            f"{edition.name} edition ({evidence}): its menu scripts match, so "
+            f"the remastered menus keep the {edition.name} buttons and text."))
+        r.messages[2:2] = notes
+    return r
+
+
+def _classify_exe(game_dir) -> Report:
+    """FRESH, REINSTALL, or one of the exe refusals, for a supported edition."""
+    exe = game_dir / EXE_NAME
     backup = game_dir / BACKUP_NAME
     if not backup.is_file() and (game_dir / LEGACY_BACKUP_NAME).is_file():
         backup = game_dir / LEGACY_BACKUP_NAME

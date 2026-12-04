@@ -45,7 +45,14 @@ BACKED_UP = [
     "DDrawCompat-BeachLife.ini",
     "DDrawCompat-LICENSE.txt",
     "ddraw.dll",
+    # Every edition's text file: only the one the game loads is ever
+    # written, and one that is absent just lands in the "absent" list.
     "Data/text_uk.ble",
+    "Data/text_french.ble",
+    "Data/text_italian.ble",
+    "Data/text_german.ble",
+    "Data/text_spanish.ble",
+    "Data/text_polish.ble",
     "Data/Screens",
     "Data/Fonts",
     "Data/Script/GUI",

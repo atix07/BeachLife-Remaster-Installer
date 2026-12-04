@@ -105,6 +105,10 @@ def main():
     ap.add_argument("--check", action="store_true",
                     help="report current sizes and the resulting rects only")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--lang", default="e", choices=list("efgips"),
+                    help="language letter of the button variants to scale "
+                         "(default e). Every language's buttons are the same "
+                         "size, so the anchors are identical")
     a = ap.parse_args()
 
     if not os.path.exists(blsprite.HDR):
@@ -136,6 +140,7 @@ def main():
 
     plan = []
     for name, (corner, desc) in BUTTONS.items():
+        name = name[:-1] + a.lang          # the regression test above stays _e
         sp = ar.find(name)
         if sp is None:
             sys.exit(f"{name}: not in the archive")

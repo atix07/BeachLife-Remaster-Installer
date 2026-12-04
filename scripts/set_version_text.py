@@ -33,6 +33,10 @@ i.e. RIGHT-aligned. So the badge hangs off `x2`; widening the box means moving
     python scripts/set_version_text.py --show
     python scripts/set_version_text.py --remaster 1.0
     python scripts/set_version_text.py --restore
+    python scripts/set_version_text.py --text Data/text_polish.ble                                        --menu Data/Script/GUI/MainMenu_pol.ble ...
+
+`--text` / `--menu` point it at another edition's files. MAINMENU_VERSION is
+the exe's key, so it exists in every language's text.
 
 WARNING -- `--restore` restores the WHOLE file from modding/backup/text_uk.ble,
 which is pristine. Two tools write into text_uk (this one and
@@ -72,6 +76,13 @@ def load(path, encoding="utf-16-le"):
     """Decode a .ble. text_uk is UTF-16LE; the GUI scripts are plain 8-bit."""
     with open(path, "rb") as f:
         return bytes(b ^ 0xFF for b in f.read()).decode(encoding)
+
+
+def use_files(text_path, menu_path):
+    """Retarget the tool at another edition's files, with its own backup."""
+    global TEXT_BLE, BACKUP, MENU_BLE
+    TEXT_BLE, MENU_BLE = text_path, menu_path
+    BACKUP = os.path.join("modding", "backup", os.path.basename(text_path))
 
 
 def save(path, text):
@@ -151,7 +162,12 @@ def main():
     ap.add_argument("--show", action="store_true", help="print the current value and exit")
     ap.add_argument("--restore", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--text", default=TEXT_BLE,
+                    help=f"the edition's text file (default {TEXT_BLE})")
+    ap.add_argument("--menu", default=MENU_BLE,
+                    help=f"the edition's main-menu script (default {MENU_BLE})")
     a = ap.parse_args()
+    use_files(a.text, a.menu)
 
     if not os.path.exists(TEXT_BLE):
         sys.exit(f"run this from the game root; {TEXT_BLE} not found")

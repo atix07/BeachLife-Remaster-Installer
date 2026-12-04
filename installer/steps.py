@@ -37,7 +37,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from installer import ble_diff
+from installer import editions
+from installer.editions import ENGLISH
 
 SLOTS = ["1280x720", "1366x768", "1920x1080", "2560x1440"]
 FRONTEND = "1920x1080"
@@ -80,8 +81,14 @@ class Step:
     tool: str | None = None
 
 
-def build(game_dir, payload_dir, options, log=None) -> list[Step]:
-    """The whole install, as steps that can be run and counted."""
+def build(game_dir, payload_dir, options, log=None,
+          edition=ENGLISH) -> list[Step]:
+    """The whole install, as steps that can be run and counted.
+
+    `edition` is the language the game loads (preflight detects it). It
+    decides which text file, which menu scripts and which button sprites are
+    touched, and which stock font the front-end fonts are generated from.
+    """
     from installer.runner import run_tool
 
     game_dir, payload_dir = Path(game_dir), Path(payload_dir)
@@ -114,30 +121,36 @@ def build(game_dir, payload_dir, options, log=None) -> list[Step]:
 
     # The binary slots, these labels and DDrawCompat's SupportedResolutions
     # must all agree or a mode is listed but dead.
+    text_file = f"Data/{edition.text}"
     tool("Updating the resolution list", "relabel_resolutions.py",
          ["--slot0", SLOTS[0], "--slot1", SLOTS[1],
-          "--slot2", SLOTS[2], "--slot3", SLOTS[3]])
+          "--slot2", SLOTS[2], "--slot3", SLOTS[3], "--text", text_file])
     # --- 2. generated from the player's own files --------------------------
     action("Preparing the toolchain's reference copies",
            _seed_tool_backups(game_dir))
     if options.cursors:
         tool(f"Generating {CURSOR_SIZE}px mouse cursors",
              "make_cursors.py", ["--size", str(CURSOR_SIZE)])
+    # Polish text needs the GuiFontPol* atlases, which are CP1250; gen_fonts
+    # picks the codepage from the source font's family.
+    family = edition.font_family
     tool("Generating the front-end font", "gen_fonts.py",
-         ["--only", "GuiFont8", "--scale", FONT_SCALE, "--as", "FeFont16"])
+         ["--only", f"{family}8", "--scale", FONT_SCALE, "--as", "FeFont16"])
     tool("Generating the front-end font (bold)", "gen_fonts.py",
-         ["--only", "GuiFont8b", "--scale", FONT_SCALE, "--as", "FeFont16b"])
+         ["--only", f"{family}8b", "--scale", FONT_SCALE, "--as", "FeFont16b"])
 
     # --- 3. the script changes --------------------------------------------
     for name in sorted(_ble_patches(payload_dir)):
-        action(f"Updating {name}", _ble_applier(game_dir, payload_dir, name))
+        action(f"Updating {edition.script_for(name)}",
+               _ble_applier(game_dir, payload_dir, name, edition))
 
     # AFTER the patches and the fonts, both of which it checks against:
     # set_version_text.py measures the rendered badge against the widget box
     # in MainMenu.ble and refuses to write a string that would not fit. Run
     # earlier, it sees the stock 95x15 box built for 800x600 and fails.
     tool("Setting the version badge", "set_version_text.py",
-         ["--remaster", REMASTER_VERSION])
+         ["--remaster", REMASTER_VERSION, "--text", text_file,
+          "--menu", f"Data/Script/GUI/{edition.main_menu}"])
 
     # --- 4. the screens ----------------------------------------------------
     action("Installing the remastered screens",
@@ -155,7 +168,8 @@ def build(game_dir, payload_dir, options, log=None) -> list[Step]:
     tool("Enlarging the scenario photos", "make_scenario_pics.py", [])
     tool("Resizing the photo-mode camera frame", "make_camera_frame.py",
          ["--res", FRONTEND])
-    tool("Scaling the front-end buttons", "make_fe_buttons.py", [])
+    tool("Scaling the front-end buttons", "make_fe_buttons.py",
+         ["--lang", edition.suffix])
 
     # The first import copies the 467 MB archive to modding/backup/Sprites/,
     # which is why this is the slow part of the install.
@@ -169,14 +183,14 @@ def build(game_dir, payload_dir, options, log=None) -> list[Step]:
         tool(f"Installing camera sprite {name}", "blsprite.py",
              ["--import", name, "--indir", "modding/camera_frame/new",
               "--resize"])
-    for name in BUTTON_SPRITES:
+    for name in (edition.sprite(n) for n in BUTTON_SPRITES):
         tool(f"Installing button sprite {name}", "blsprite.py",
              ["--import", name, "--indir", "modding/fe_buttons/new",
               "--resize"])
 
     # --- 6. configuration --------------------------------------------------
     action("Writing the configuration",
-           _config_writer(game_dir, payload_dir, options))
+           _config_writer(game_dir, payload_dir, options, edition))
 
     # --- 7. verification ---------------------------------------------------
     tool("Verifying the GUI scripts", "check_gui.py", [])
@@ -209,14 +223,22 @@ def _ble_patches(payload_dir) -> list[str]:
     return patches
 
 
-def _ble_applier(game_dir, payload_dir, name):
+def _ble_applier(game_dir, payload_dir, name, edition=ENGLISH):
+    """Apply the patch for English script `name` to the edition's own copy.
+
+    For English this is exactly `ble_diff.apply_diff`. For a localised
+    edition the script's language-specific names are mapped to English and
+    back around it; see editions.py.
+    """
     def run():
-        target = Path(game_dir) / "Data" / "Script" / "GUI" / name
+        target = (Path(game_dir) / "Data" / "Script" / "GUI"
+                  / edition.script_for(name))
         patch = ble_dir(payload_dir) / (name + ".diff")
         with open(patch, encoding="latin-1", newline="") as f:
             text = f.read()
         # Binary throughout: .ble files are CRLF and text mode rewrites them.
-        target.write_bytes(ble_diff.apply_diff(target.read_bytes(), text))
+        result, _ = editions.apply_patch(target.read_bytes(), text, edition)
+        target.write_bytes(result)
     return run
 
 
@@ -271,7 +293,7 @@ def _island_art_copier(game_dir, payload_dir):
     return run
 
 
-def _config_writer(game_dir, payload_dir, options):
+def _config_writer(game_dir, payload_dir, options, edition=ENGLISH):
     def run():
         game_dir_p, payload = Path(game_dir), Path(payload_dir)
         config = payload / "config"
@@ -287,6 +309,10 @@ def _config_writer(game_dir, payload_dir, options):
         ini = game_dir_p / "BeachLife.ini"
         if not ini.is_file():
             shutil.copy2(config / "BeachLife.ini", ini)
+            # The shipped default says Language=0. A localised game with no
+            # INI of its own was detected from its text file, and Language=0
+            # would point it at a text_uk.ble it does not have.
+            set_language(ini, edition.index)
         set_resolution(ini, options.resolution)
     return run
 
@@ -325,6 +351,20 @@ def set_resolution(ini_path, resolution) -> None:
         out += ["[Video]", f"ResWidth={width}", f"ResHeight={height}"]
 
     path.write_bytes(("\r\n".join(out) + "\r\n").encode("latin-1"))
+
+
+def set_language(ini_path, index) -> None:
+    """Set `[Language] Language=` in an INI that already has the key."""
+    path = Path(ini_path)
+    lines = path.read_bytes().decode("latin-1").splitlines()
+    section = None
+    for i, line in enumerate(lines):
+        stripped = line.strip().lower()
+        if stripped.startswith("["):
+            section = stripped
+        elif section == "[language]" and stripped.startswith("language="):
+            lines[i] = f"Language={index}"
+    path.write_bytes(("\r\n".join(lines) + "\r\n").encode("latin-1"))
 
 
 def _missing_keys(seen, width, height) -> list[str]:

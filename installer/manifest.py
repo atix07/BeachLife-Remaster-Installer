@@ -27,6 +27,7 @@ class Manifest:
     options: dict = field(default_factory=dict)
     dat_appended: bool = False
     files: list = field(default_factory=list)
+    edition: str = "English"
 
 
 def path_for(game_dir) -> Path:

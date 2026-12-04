@@ -17,7 +17,8 @@ already own — download it below and point it at your install.
 ## What you need
 
 **1. The game, installed.** _Beach Life_ — also sold as _Virtual Resort: Spring
-Break_ — **version 1.1**.
+Break_ — **version 1.1**, in any of its languages: English, French, Italian,
+German, Spanish or Polish. Your menus keep their own language.
 
 > **Don't have it?** It's abandonware. The r/abandonware community wiki lists
 > places to find old games like this one:
@@ -83,13 +84,23 @@ end. The game ignores it completely.
 code-signed (that costs money). Click **More info** → **Run anyway**.
 
 **My anti-virus flagged it.** Some scanners flag _any_ app packaged with
-PyInstaller, because a lot of malware happens to be packaged the same way. Two
-things you can do instead of just trusting me:
+PyInstaller, because a lot of malware happens to be packaged the same way. You
+don't have to just trust me:
 
 - **Read the code.** All of it is right here in this repository, MIT licensed,
   unobfuscated. The installer also prints every single thing it does as it runs.
 
 The installer never uses the internet. Everything it needs is in the download.
+
+**"…its menu scripts are not laid out the way the remaster expects".** Each language has its own menu script
+(`MainMenu_pol.ble`, `MainMenu_ger.ble` and so on). Before changing anything,
+the installer test-patches yours in memory and checks every line it would
+change. If any of them isn't what it expects, it stops rather than guess,
+because a half-patched menu crashes the game. Nothing has been changed when you
+see this. [Open an issue](https://github.com/atix07/BeachLife-Remaster-Installer/issues)
+and paste what the installer printed. Support for the other languages was built
+without a copy of those editions to test on, so this is where a problem would
+show up.
 
 **"Files are in use" / the install fails.** The game (or its launcher) is still
 running. Close it and try again.
@@ -149,7 +160,7 @@ If any step fails, the whole install rolls back automatically.
 
 ```
 pip install -r requirements-dev.txt
-python -m pytest                                    # 177 tests
+python -m pytest                                    # 214 tests
 python tools/build_payload.py
 python -m PyInstaller --clean --noconfirm BeachLifeRemaster.spec
 python tools/build_release.py                       # prints the md5 to publish
@@ -165,7 +176,7 @@ installer/   preflight, backup, the step sequence, the GUI
 scripts/     the toolchain — these do the actual work, driven unmodified
 tools/       build the payload, author the script patches, cut a release
 assets/      what ships: 21 screens, 2 charts, ddraw.dll, 2 ini files
-tests/       177 fast, 5 slow (`-m slow`)
+tests/       214 fast, 7 slow (`-m slow`)
 ```
 
 Three things in this build are load-bearing and should not be tidied away:

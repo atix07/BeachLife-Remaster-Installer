@@ -14,6 +14,10 @@ Only the second line, the displayed string, is rewritten.
 
     python scripts/relabel_resolutions.py --slot2 1920x1080 --slot3 2560x1440
     python scripts/relabel_resolutions.py --restore
+    python scripts/relabel_resolutions.py --text Data/text_german.ble ...
+
+`--text` points it at another edition's text file. The keys are the exe's, so
+they are the same in every language; each file gets its own backup.
 """
 import argparse
 import os
@@ -26,6 +30,13 @@ BACKUP = os.path.join("modding", "backup", "text_uk.ble")
 # slot -> the lookup key the engine asks for. These keys are baked into the
 # combobox table in the exe and must never change; only the value line does.
 KEYS = {0: "640_480", 1: "800_600", 2: "1024_768", 3: "1280_960"}
+
+
+def use_text_file(path):
+    """Retarget the tool at another edition's text file, with its own backup."""
+    global TEXT_BLE, BACKUP
+    TEXT_BLE = path
+    BACKUP = os.path.join("modding", "backup", os.path.basename(path))
 
 
 def load():
@@ -61,8 +72,11 @@ def main():
     ap.add_argument("--slot2", help="new label for the old 1024x768 entry")
     ap.add_argument("--slot3", help="new label for the old 1280x960 entry")
     ap.add_argument("--restore", action="store_true")
+    ap.add_argument("--text", default=TEXT_BLE,
+                    help=f"the edition's text file (default {TEXT_BLE})")
     ap.add_argument("--show", action="store_true", help="print current labels and exit")
     a = ap.parse_args()
+    use_text_file(a.text)
 
     if not os.path.exists(TEXT_BLE):
         sys.exit(f"run this from the game root; {TEXT_BLE} not found")
