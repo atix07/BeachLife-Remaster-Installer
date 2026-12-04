@@ -38,7 +38,7 @@ NEAREST_FRAME = 0
 
 # Mean per-pixel RGB error through the sprite palette, over opaque pixels.
 # Measured at 0.57-0.67 for every good frame; the palette's own quantisation
-# error on this art is ~1.7 (CLAUDE.md, Phase 2 section 8), so this is well
+# error on this art is ~1.7 (docs/reference/scenario-select.md), so this is well
 # inside the noise the import introduces regardless.
 MAX_MEAN_DRGB = 1.0
 MAX_ALPHA_PIXELS_DIFFERING = 8

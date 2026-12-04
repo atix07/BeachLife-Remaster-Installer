@@ -114,7 +114,7 @@ def test_outdir_does_not_touch_the_install(two_runs):
 def test_structural_rules_are_enforced_on_the_output(two_runs):
     """The two container bugs that produced valid TIFFs the game drew as garbage.
 
-    Both are documented in CLAUDE.md section 3. gen_fonts.py aborts on either,
+    Both are documented in docs/reference/fonts.md. gen_fonts.py aborts on either,
     so reaching this point already implies they held -- this asserts it against
     the file rather than trusting the exit code.
     """

@@ -46,7 +46,7 @@ CURSOR_SIZE = 48
 LOADING_SCREENS = 6
 CREDITS_FONT = "5,6,21"
 FONT_SCALE = "1.5"
-REMASTER_VERSION = "1.1"
+REMASTER_VERSION = "1.2"
 
 ISLAND_SPRITES = [f"ui3_fe_ss_island{i}" for i in range(1, 13)]
 CAMERA_SPRITES = ["ui3_cam_c_top", "ui3_cam_c_bottom", "ui3_cam_c_left",
@@ -112,6 +112,9 @@ def build(game_dir, payload_dir, options, log=None,
         "--loading-bar", FRONTEND,
         "--loading-screens", str(LOADING_SCREENS),
         "--photo-mode", "--credits-font", CREDITS_FONT,
+        # zoom level 2 on screens wider than the map: centred, sea past the
+        # sides. Reads the twelve maps beside --src to choose the sea blocks.
+        "--wide-zoom",
     ]
     if options.cursors:
         patch_argv += ["--cursors", str(CURSOR_SIZE)]

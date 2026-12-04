@@ -59,7 +59,7 @@ SRC_SIZE = (206, 119)
 FRAMES = 12
 
 # The scenario-select screen was rebuilt at 1920x1080 from 1672x941 source art,
-# a combined 1.6814x (see CLAUDE.md, Phase 2 section 8). The photo is part of
+# a combined 1.6814x (see docs/reference/scenario-select.md). The photo is part of
 # that screen, so its size follows from the same factor rather than being a
 # number chosen here. check() asserts this still lands on the shipped 346x200.
 SCALE = 1.6814

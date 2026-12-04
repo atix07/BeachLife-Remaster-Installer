@@ -13,8 +13,8 @@ encodes the actual requirement.
 
 Correctness is load-bearing here in a way an ordinary patch is not. A hunk
 that lands in the wrong place corrupts a script the game parses at startup,
-and a bad `MainMenu.ble` is a crash, not a cosmetic fault (CLAUDE.md,
-"Working conventions").
+and a bad `MainMenu.ble` is a crash, not a cosmetic fault (docs/reference/
+working-rules.md).
 """
 import pytest
 

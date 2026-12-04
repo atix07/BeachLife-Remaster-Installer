@@ -2,7 +2,7 @@
 """Scale the front-end corner buttons (back / play) and print their new rects.
 
 `Button(x, y, 0, 0, SPRITE, ...)` uses **x2 = y2 = 0 as markers meaning "use the
-sprite's own size"** (see CLAUDE.md 4c), so these buttons cannot be resized from
+sprite's own size"** (see docs/reference/front-end.md 4c), so these buttons cannot be resized from
 the script at all -- the sprite IS the size. Growing them means rewriting the
 sprite and then moving the anchor so the margin is preserved.
 

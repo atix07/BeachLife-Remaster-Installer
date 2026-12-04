@@ -609,7 +609,7 @@ def generate(name, point_size, bold, covered, scale, ttf, keep_kerning, dry_run,
     exists so the FRONT END can be given larger fonts while the HUD keeps the
     stock ones: the engine's font table is a single global array indexed by the
     position of the Font() line in each script, so a new file name is the only
-    way for two scripts to draw at different sizes. See CLAUDE.md section 3.
+    way for two scripts to draw at different sizes. See docs/reference/fonts.md.
 
     `outdir` sends the three output files somewhere other than Data/Fonts,
     which is how a test can generate a font without touching the install. The
@@ -744,7 +744,7 @@ def main():
                     help="write the result as Data/Fonts/NAME.* and leave the "
                          "source font untouched. Use with a single --only. "
                          "This is how the front end gets larger fonts without "
-                         "changing the HUD -- see CLAUDE.md section 3.")
+                         "changing the HUD -- see docs/reference/fonts.md.")
     ap.add_argument("--keep-kerning", action="store_true")
     ap.add_argument("--include-polish", action="store_true")
     ap.add_argument("--codepage", default=None,
@@ -817,7 +817,7 @@ def main():
             print(f"\nWrote {a.emit_as}.* -- the stock fonts are untouched, so "
                   f"--verify and --restore do not apply to it.")
             print("Declare it with a Font() line and reference it by that "
-                  "line's 0-based index. See CLAUDE.md section 3.")
+                  "line's 0-based index. See docs/reference/fonts.md.")
         else:
             print("\nRun  python scripts/gen_fonts.py --verify  before launching the game.")
             print("Revert with:  python scripts/gen_fonts.py --restore")

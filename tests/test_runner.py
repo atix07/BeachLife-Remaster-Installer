@@ -103,6 +103,27 @@ def test_the_patch_command_matches_the_documented_rebuild(tmp_path):
     assert argv[argv.index("--src") + 1] == "BeachLife-backup.exe"
 
 
+def test_patch_step_passes_wide_zoom(tmp_path):
+    """Zoom level 2 at 2560x1440 ships on: centred map, sea past the sides.
+    It needs the two flags whose code it builds on."""
+    game = tmp_path / "game"
+    game.mkdir()
+    recorded = []
+
+    import installer.runner as runner_mod
+    real = runner_mod.run_tool
+    runner_mod.run_tool = lambda s, argv, *a, **k: recorded.append((s, argv))
+    try:
+        steps.build(game, make_payload(tmp_path), steps.Options())[0].run()
+    finally:
+        runner_mod.run_tool = real
+
+    script, argv = recorded[0]
+    assert script == "patch_beachlife.py"
+    assert "--wide-zoom" in argv
+    assert "--zoom-fix" in argv and "--camera-fix" in argv
+
+
 # --- running tools ---------------------------------------------------------
 
 def test_run_tool_calls_main_from_the_game_folder(tmp_path):

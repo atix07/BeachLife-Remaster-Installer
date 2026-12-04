@@ -17,7 +17,7 @@ screens_tool.py --import reads. The usual order is
 NOTHING IN THE EXE DRAWS THE TROUGH. This was checked, because it is the
 natural thing to assume once the bar itself moves correctly:
 
-  * DrawProgressBar (0x0040C2B0, see CLAUDE.md Phase 2 section 6) only FILLS
+  * DrawProgressBar (0x0040C2B0, see docs/reference/loading-screens.md) only FILLS
     `n` columns x `barH` rows with a per-column gradient. There is no outline
     anywhere in it, and the function ends at 0x0040C41F.
   * FillRect (0x0040C0F0) has 26 callers and its thin wrapper 0x0040C240 has

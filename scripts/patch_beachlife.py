@@ -61,6 +61,7 @@ bytes where 3 exist, i.e. a code cave; not done here.
 import argparse
 import ctypes
 import hashlib
+import os
 import struct
 import sys
 
@@ -142,7 +143,7 @@ DELTA_SITE = (0x0A4A5F, 120, "dispatcher: slot1-slot0 height delta (imm8)")
 # then crashes. Capping ZoomOut at level 1 avoids the broken state.
 #
 # This is a WORKAROUND, not a fix: it removes the furthest zoom level rather
-# than clamping the renderer. See CLAUDE.md "Zoom-out crash".
+# than clamping the renderer. See docs/reference/zoom-and-camera.md.
 ZOOM_CAP_SITE = (0x0A1F4A, 2, 1, "ZoomOut: push 2 -> push 1 (cap at level 1)")
 
 # --------------------------------------------------------------------------
@@ -194,17 +195,21 @@ WORLD_OBJ = 0x005A8958              # confirmed: has m_MapX +0xC4, gridW +0xD4
 ZOOM_CAVE_SLOT = 160                # bytes into the cave; camera stubs use 154
 
 
-def build_zoom_out_body(va, max_width=None):
+def build_zoom_out_body(va, max_width=None, wide=False):
     """Assemble the replacement ZoomOut, to be placed at `va`.
 
         level = GetZoom()
         if level == 0:                    -> SetZoom(1)
         if level != 1:                    -> return   (already 2, or unknown)
         if world is missing or viewW <= 0 -> SetZoom(1)
-        if 2*viewW > mapW - 128           -> SetZoom(1)
+        if 2*viewW > mapW - 128           -> SetZoom(1)   (not with `wide`)
         if 2*viewH > mapH - 64            -> SetZoom(1)
         if max_width and viewW > max_width-> SetZoom(1)
         else                              -> SetZoom(2)
+
+    `wide` (--wide-zoom) drops only the width test: a view wider than the map
+    is centred and drawn with sea past its sides. Height is still gated --
+    nothing fills above or below the map.
     """
     b = bytearray()
     fixups = []                       # (offset_of_rel8, label)
@@ -230,11 +235,12 @@ def build_zoom_out_body(va, max_width=None):
     if max_width is not None:
         b += b"\x81\xf8" + struct.pack("<I", max_width)   # cmp eax, max_width
         jmp8(b"\x7f", "L1")                               # jg  L1
-    b += b"\x03\xc0"                                  # add eax, eax        *2
-    b += b"\x8b\x91\xcc\x00\x00\x00"                  # mov edx, [ecx+0xCC] mapW
-    b += b"\x81\xea\x80\x00\x00\x00"                  # sub edx, 128
-    b += b"\x3b\xc2"                                  # cmp eax, edx
-    jmp8(b"\x7f", "L1")                               # jg  L1
+    if not wide:
+        b += b"\x03\xc0"                              # add eax, eax        *2
+        b += b"\x8b\x91\xcc\x00\x00\x00"              # mov edx, [ecx+0xCC] mapW
+        b += b"\x81\xea\x80\x00\x00\x00"              # sub edx, 128
+        b += b"\x3b\xc2"                              # cmp eax, edx
+        jmp8(b"\x7f", "L1")                           # jg  L1
 
     b += b"\x8b\x81\xb8\x00\x00\x00"                  # mov eax, [ecx+0xB8] viewH
     b += b"\x03\xc0"                                  # add eax, eax        *2
@@ -349,6 +355,693 @@ def text_tail_padding(data):
             return None
         return rp + vs, base + va + vs, rs - vs
     return None
+
+
+# A FIFTH SECTION, for code that does not fit the .text tail (--wide-zoom).
+#
+# Measured on the pristine image: the section table ends at 0x2C0 and
+# SizeOfHeaders is 0x1000, so a fifth 40-byte header fits with no shifting;
+# the file ends exactly at the last section's raw end (0x18B000), and
+# SizeOfImage is 0x20E000. So the new section goes at file 0x18B000, VA
+# 0x0060E000, and nothing that exists moves. add_section() re-derives all of
+# this from the headers and refuses anything that does not match that shape.
+WIDE_SECTION = (b".wzoom", 0x18B000, 0x0060E000, 0x1000)   # name, file, VA, raw
+SECTION_CODE_RX = 0x60000020                                 # CODE|EXECUTE|READ
+
+
+def add_section(data, name, size):
+    """Append an executable section of `size` zero bytes; return (file_off, va)."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    optsz = struct.unpack_from("<H", data, pe + 20)[0]
+    opt = pe + 24
+    base = struct.unpack_from("<I", data, opt + 28)[0]
+    sect_align = struct.unpack_from("<I", data, opt + 32)[0]
+    file_align = struct.unpack_from("<I", data, opt + 36)[0]
+    size_of_image = struct.unpack_from("<I", data, opt + 56)[0]
+    size_of_headers = struct.unpack_from("<I", data, opt + 60)[0]
+
+    table = opt + optsz
+    slot = table + nsec * 40
+    if slot + 40 > size_of_headers:
+        raise ValueError("no room for another section header")
+    if any(data[slot:slot + 40]):
+        raise ValueError(f"section header slot 0x{slot:X} is not empty")
+    last = table + (nsec - 1) * 40
+    _, last_va, last_rs, last_rp = struct.unpack_from("<4I", data, last + 8)
+    if data[last:last + 8].rstrip(b"\0") != b".rsrc" or len(data) != last_rp + last_rs:
+        raise ValueError("file does not end at the last pristine section "
+                         "(already patched with a new section?)")
+    if len(name) > 8:
+        raise ValueError("section name longer than 8 bytes")
+
+    def up(v, a):
+        return (v + a - 1) // a * a
+
+    raw = up(size, file_align)
+    rva = up(last_va + struct.unpack_from("<I", data, last + 8)[0], sect_align)
+    if rva != size_of_image:
+        raise ValueError(f"new section RVA 0x{rva:X} != SizeOfImage 0x{size_of_image:X}")
+    file_off = len(data)
+
+    hdr = bytearray(40)
+    hdr[:len(name)] = name
+    struct.pack_into("<4I", hdr, 8, size, rva, raw, file_off)
+    struct.pack_into("<I", hdr, 36, SECTION_CODE_RX)
+    data[slot:slot + 40] = hdr
+    struct.pack_into("<H", data, pe + 6, nsec + 1)
+    struct.pack_into("<I", data, opt + 56, up(rva + size, sect_align))
+    data.extend(b"\0" * raw)
+    return file_off, base + rva
+
+
+# --------------------------------------------------------------------------
+# Zoom 2 on wide screens  (--wide-zoom) -- the sites, found and pinned.
+#
+# Spec: docs/superpowers/specs/2026-12-04-zoom2-wide-sea-fill-design.md.
+# The evidence for each is in docs/reference/zoom-and-camera.md, "Zoom 2 on wide screens — the sites".
+# (file_off, original_bytes, kind, description)
+WIDE_ZOOM_SITES = [
+    # ClampMapPosition's INT clamps: `if pos < min: pos = min; elif pos > max:
+    # pos = max`. Low bound first, so a negative centre snaps back to min.
+    (0x01AD77, bytes.fromhex("8b81c400000083f8407d0cc781c400000040000000eb19"
+                             "8b91cc0000002b91b400000083c2c03bc27e068991c4000000"),
+     "cam_int", "zoom1 m_MapX [+0xC4] to [64, mapW - viewW - 64]"),
+    (0x01ADA7, bytes.fromhex("8b81c800000083f8207d0cc781c800000020000000eb19"
+                             "8b91d00000002b91b800000083c2e03bc27e068991c8000000"),
+     "cam_int", "zoom1 m_MapY [+0xC8] to [32, mapH - viewH - 32]"),
+    (0x01AE76, bytes.fromhex("8b91c400000083fa407d0cc781c400000040000000eb1c8b81b4"
+                             "0000008d7400408b81cc0000002bc63bd07e068981c4000000"),
+     "cam_int", "zoom2 m_MapX to [64, mapW - 2*viewW - 64] (clobbers esi)"),
+    (0x01AEA9, bytes.fromhex("8b91c800000083fa207d0cc781c800000020000000eb1c8b81b8"
+                             "0000008d7400208b81d00000002bc63bd07e068981c8000000"),
+     "cam_int", "zoom2 m_MapY to [32, mapH - 2*viewH - 32] (clobbers esi)"),
+    (0x01AF92, bytes.fromhex("8b81c400000083f8407d0cc781c400000040000000eb1d8b91b4"
+                             "0000008bb9cc000000d1ea2bfa8d57c03bc27e068991c4000000"),
+     "cam_int", "zoom0 m_MapX to [64, mapW - viewW/2 - 64] (clobbers edi)"),
+    (0x01AFC6, bytes.fromhex("8b81c800000083f8207d0cc781c800000020000000eb1d8b91b8"
+                             "0000008bb9d0000000d1ea2bfa8d57e03bc27e068991c8000000"),
+     "cam_int", "zoom0 m_MapY to [32, mapH - viewH/2 - 32] (clobbers edi)"),
+
+    # DrawMapBlocks 0x0041B1B0 (OpenBeach DrawSeaBlocks/VisibleSeaBlocks): the
+    # first column/row are `cdq; idiv` -- truncation, so a negative camera
+    # rounds TOWARD the map -- and the ends are a signed >>7 plus one.
+    (0x01B1C4, bytes.fromhex("8bc599f7f9"), "block_range", "first column = camX / 128"),
+    (0x01B1DA, bytes.fromhex("8bc799f7f9"), "block_range", "first row = camY / 128"),
+    (0x01B1FF, bytes.fromhex("03c59983e27f03c28b96b8000000c1f8074089"),
+     "block_range", "end column = (viewW/zoom + camX) >> 7, + 1"),
+    (0x01B232, bytes.fromhex("03c79983e27f03c2c1f807403be8"),
+     "block_range", "end row = (viewH/zoom + camY) >> 7, + 1"),
+    # the per-block lookup: tiles[32*row + col], skipped unless loaded; then
+    # the same index re-derived to read byte +1 (the water-shimmer flag)
+    (0x01B25C, bytes.fromhex("8b96d40000008b86e00000000fafd503d78d0cd038190f8487000000"),
+     "block_fetch", "entry = &tiles[gridW*row + col]; skip if not loaded"),
+    (0x01B2B2, bytes.fromhex("8b8ed40000008b96e00000000fafcd03cf385cca01"),
+     "block_fetch", "re-derive the entry, read its shimmer flag (+1)"),
+
+    # ScreenToWorldPoint 0x0041B360(float* out, int* screen): every hover,
+    # placement and paint path reaches the map through it (18 call sites in
+    # 14 functions). It refines against terrain height by sampling the
+    # blocks, so an off-map point would read outside them.
+    (0x01B360, bytes.fromhex("83ec08a134ac5b00"), "pick",
+     "ScreenToWorldPoint entry; clamp screen to [0,mapW-1] x [0,mapH-1]"),
+] + [
+    # DrawRadar 0x004B0640: four DrawLine(x0, y0, x1, y1, colour) calls per
+    # zoom level, from the view rect at [gui+0x108..0x114]
+    (off, bytes.fromhex("e8") + struct.pack("<i", 0x004118A0 - (0x400000 + off + 5)),
+     "radar", "DrawLine 0x004118A0 for the minimap camera rectangle")
+    for off in (0x0B0687, 0x0B06AE, 0x0B06D5, 0x0B06FC, 0x0B0733, 0x0B0768,
+                0x0B0793, 0x0B07C8, 0x0B0803, 0x0B0846, 0x0B0878, 0x0B08BB)
+]
+
+# The CLEAN map source: the .biz reader at [world+0x154] keeps a 4-slot
+# round-robin cache of decoded blocks (OpenBeach MapCache). Its getters,
+# thiscall (col, row) in SCREEN terms as the background-restore routine
+# 0x00419D50 calls them, return the 128x128 u16 plane of that block.
+# The background blocks themselves are NOT clean: gameplay bakes sprites into
+# them (scatter 0x00414470) and 0x00419D50 restores them from these.
+CLEAN_BLOCK_FN_VA = 0x004091A0      # colour plane (slot + 0x0C)
+CLEAN_DEPTH_FN_VA = 0x00409130      # depth plane  (slot + 0x800C)
+BIZ_OBJ_OFF = 0x154                 # [world+0x154] -> the .biz reader
+BIZ_SIZES_OFF = 0x41028             # reader's u32 size table; entries 0 and
+                                    # 1023 fingerprint the map (transposition-proof)
+
+# Layout of the .wzoom section.
+WIDE_TABLE_OFF = 0x000              # sea_fill.table_bytes(): 1536 bytes
+WIDE_KEYS_OFF = 0x600               # 12 x (u32 size[0], u32 size[1023])
+WIDE_CODE_OFF = 0x700               # code from here on
+
+# CAMERA. The clamp cannot be fixed from inside: both its int AND float halves
+# test the low bound first (`if pos < 64: pos = 64` jumps past the max), so a
+# negative centre is snapped back to 64 on the next frame. Instead the clamp
+# runs untouched (with --camera-fix's stubs) and a wrapper then overrides any
+# axis whose view is wider than the map:
+#
+#     span = view>>1 | view | view*2      for zoom 0 | 1 | 2
+#     if span + 2*margin > map:  pos = ((map - span) >> 1) & ~1,  float(pos)
+#
+# Every frame therefore ENDS at the centre -- a fixed point, no jitter -- and a
+# view that fits is never touched. ClampMapPosition is thiscall, no stack
+# arguments, plain `ret`; these are its five call sites.
+CLAMP_VA = 0x0041AD60
+WIDE_CLAMP_CALLERS = [0x0197EF, 0x0199BE, 0x01A7E4, 0x01A889, 0x0E9D36]
+
+
+class _Asm:
+    """Just enough of an assembler: bytes plus rel8 labels."""
+
+    def __init__(self, va):
+        self.va, self.b, self.labels, self.fix = va, bytearray(), {}, []
+
+    def emit(self, hexstr, *dwords):
+        self.b += bytes.fromhex(hexstr)
+        for d in dwords:
+            self.b += struct.pack("<i", d) if d < 0 else struct.pack("<I", d)
+
+    def jcc8(self, opcode, label):
+        self.fix.append((len(self.b) + 1, label, 1))
+        self.b += bytes([opcode, 0])
+
+    def jcc32(self, opcode8, label):
+        """The near form of a short jcc opcode (0x7x -> 0F 8x)."""
+        self.b += bytes([0x0F, opcode8 + 0x10])
+        self.fix.append((len(self.b), label, 4))
+        self.b += bytes(4)
+
+    def call(self, target):
+        self.b += b"\xe8" + struct.pack("<i", target - (self.va + len(self.b) + 5))
+
+    def label(self, name):
+        self.labels[name] = len(self.b)
+
+    def bytes(self):
+        for at, name, size in self.fix:
+            rel = self.labels[name] - (at + size)
+            if size == 1:
+                assert -128 <= rel <= 127, name
+                self.b[at] = rel & 0xFF
+            else:
+                self.b[at:at + 4] = struct.pack("<i", rel)
+        return bytes(self.b)
+
+
+def build_clamp_wrapper(va):
+    """Call ClampMapPosition, then centre any axis wider than the map."""
+    a = _Asm(va)
+    a.emit("51")                                  # push ecx        (this)
+    a.call(CLAMP_VA)
+    a.emit("59")                                  # pop  ecx
+    a.emit("50" "52" "56")                        # push eax / edx / esi
+    a.emit("8b81", 0xFC)                          # mov eax, [ecx+0xFC]
+    a.emit("8b4054")                              # mov eax, [eax+0x54]   zoom
+    a.emit("83f802")                              # cmp eax, 2
+    a.jcc32(0x77, "end")                          # ja end  (unknown level)
+    for axis, (view, mapd, ipos, fpos, margin2) in enumerate(
+            ((0xB4, 0xCC, 0xC4, 0xE4, 128), (0xB8, 0xD0, 0xC8, 0xE8, 64))):
+        a.emit("8b91", view)                      # mov edx, [ecx+view]
+        a.emit("83f801")                          # cmp eax, 1
+        a.jcc8(0x74, f"scaled{axis}")             # je  scaled (zoom 1: x1)
+        a.emit("85c0")                            # test eax, eax
+        a.jcc8(0x74, f"half{axis}")               # je  half   (zoom 0: /2)
+        a.emit("03d2")                            # add edx, edx (zoom 2: x2)
+        a.jcc8(0xEB, f"scaled{axis}")
+        a.label(f"half{axis}")
+        a.emit("d1ea")                            # shr edx, 1
+        a.label(f"scaled{axis}")
+        a.emit("8db2", margin2)                   # lea esi, [edx+2*margin]
+        a.emit("3bb1", mapd)                      # cmp esi, [ecx+map]
+        a.jcc8(0x7E, f"skip{axis}")               # jle skip (fits)
+        a.emit("8bb1", mapd)                      # mov esi, [ecx+map]
+        a.emit("2bf2")                            # sub esi, edx
+        a.emit("d1fe")                            # sar esi, 1
+        a.emit("83e6fe")                          # and esi, -2
+        a.emit("89b1", ipos)                      # mov [ecx+int], esi
+        a.emit("db81", ipos)                      # fild  dword [ecx+int]
+        a.emit("d999", fpos)                      # fstp  dword [ecx+float]
+        a.label(f"skip{axis}")
+    a.label("end")
+    a.emit("5e" "5a" "58" "c3")                   # pop esi / edx / eax; ret
+    return a.bytes()
+
+
+def apply_wide_camera(data, sec_off, sec_va, code_off):
+    """Place the clamp wrapper at sec+code_off and retarget the five callers.
+    Returns the number of section bytes used."""
+    for off in WIDE_CLAMP_CALLERS:
+        want = b"\xe8" + struct.pack("<i", CLAMP_VA - (0x400000 + off + 5))
+        if bytes(data[off:off + 5]) != want:
+            raise ValueError(f"0x{off:06X} is not `call ClampMapPosition`")
+    va = sec_va + code_off
+    body = build_clamp_wrapper(va)
+    at = sec_off + code_off
+    if any(data[at:at + len(body)]):
+        raise ValueError(f"section slot 0x{at:X} is not empty")
+    data[at:at + len(body)] = body
+    for off in WIDE_CLAMP_CALLERS:
+        data[off + 1:off + 5] = struct.pack("<i", va - (0x400000 + off + 5))
+    return len(body)
+
+
+# DRAWING. DrawMapBlocks 0x0041B1B0 walks block columns/rows over the view.
+#
+#  * Its first column/row are `cdq; idiv 128` -- truncation, so camX = -500
+#    starts at column -3 and the left 116 px are never drawn. Both become a
+#    call to floor division. (The ends are `(view/scale + cam) >> 7` + 1, and
+#    that sum is always positive once the camera is centred, so they stay.)
+#  * Its per-block lookup `tiles[32*row + col]` has no bounds check: column -1
+#    is the previous row's last block -- the wrapped island. It becomes a call
+#    to FETCH, which returns the entry in ecx, or 0 to skip:
+#
+#        row outside the grid                 -> skip
+#        column inside                        -> the stock entry (skip unless loaded)
+#        column outside (d = distance from the map, 1, 2, ...)
+#            source = the fill table's left/right block for this row and map,
+#                     or the row's own edge block for a map not in the table
+#            buffer = that block from the CLEAN .biz source, colour and depth
+#                     interleaved as the restore routine 0x00419D50 does it,
+#                     mirrored left-right when d is odd -- so column -1 is the
+#                     reflection of what lies just inside the edge
+#            entry  = {loaded 1, the source's own shimmer flag, buffer}
+#
+#    The shimmer re-read at 0x0041B2B2 re-derives the index from row/col;
+#    ecx still holds FETCH's entry there, so it becomes `cmp [ecx+1], bl`.
+#
+# Fill buffers are decoded once and cached in 128 slots (32 rows x 2 sides x
+# mirrored or not), 64 KB each from the game's own malloc, allocated on first
+# use and reused for every later map. Asking the 4-slot .biz cache for ~40
+# blocks every frame would thrash it into ~40 RefPack decodes per frame.
+#
+# The map is identified by size[0] and size[1023] of the .biz reader's size
+# table -- unique across all twelve maps, and unchanged by the reader storing
+# its tables transposed (the loader at 0x00408F40 does). A change of map
+# invalidates every slot.
+#
+# Writable state goes in .data's zero tail -- the bytes between VirtualSize
+# and the page boundary, mapped read-write and never referenced -- the same
+# idea as the .text tail the camera stubs use. The new section stays RX.
+MALLOC_IAT = 0x004F31C8             # msvcrt!malloc, cdecl
+DRAW_FETCH_OFF = 0x01B25C           # block_fetch sites (WIDE_ZOOM_SITES)
+DRAW_SHIMMER_OFF = 0x01B2B2
+DRAW_FETCH_SKIP_VA = 0x0041B2FF     # the column loop's `next column`
+DRAW_COL_OFF, DRAW_ROW_OFF = 0x01B1C4, 0x01B1DA
+FILL_SLOTS = 32 * 2 * 3            # rows x sides x {plain, mirrored, first column}
+FILL_BORDER_PX = 8                 # map px of darker band touching the map
+DISPLAY_OBJ = 0x005A88B0           # [+0x44] == 1: the 555 pixel format (0x004090C7)
+
+# state block, at the 16-aligned start of .data's tail
+ST_KEY0, ST_KEY1, ST_TABLE = 0x00, 0x04, 0x08    # current map, its table rows
+ST_FAKE = 0x10                                   # the entry FETCH hands out
+ST_PICK = 0x18                                   # the clamped point PICK hands on
+ST_SLOTS = 0x20                                  # {u32 buffer, u8 valid, u8 shimmer}
+ST_SIZE = ST_SLOTS + FILL_SLOTS * 8
+
+
+def data_tail_padding(data):
+    """(va, length) of .data's zero tail: VirtualSize up to the page boundary."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    optsz = struct.unpack_from("<H", data, pe + 20)[0]
+    base = struct.unpack_from("<I", data, pe + 24 + 28)[0]
+    for i in range(nsec):
+        o = pe + 24 + optsz + i * 40
+        if bytes(data[o:o + 8]).rstrip(b"\0") == b".data":
+            vs, rva = struct.unpack_from("<2I", data, o + 8)
+            ch = struct.unpack_from("<I", data, o + 36)[0]
+            if not ch & 0x80000000:
+                return None                          # not writable
+            end = base + rva + vs
+            return end, ((end + 0xFFF) & ~0xFFF) - end
+    return None
+
+
+def build_wide_draw(va, state_va, table_va, keys_va):
+    """The three DrawMapBlocks helpers. Returns (code, {name: va})."""
+    a = _Asm(va)
+    st = lambda off: state_va + off                  # noqa: E731
+    entry = {}
+
+    # floor(reg / ecx) into eax, for the first column (ebp) and row (edi)
+    for name, mov in (("col", "8bc5"), ("row", "8bc7")):
+        entry[name] = va + len(a.b)
+        a.emit(mov + "99" "f7f9")                    # mov eax, reg; cdq; idiv ecx
+        a.emit("85d2")                               # test edx, edx
+        a.emit("7d01" "48")                          # jge +1; dec eax
+        a.emit("c3")
+
+    # FETCH: esi = world, edi = column, ebp = row, ebx = 0 -> ecx
+    entry["fetch"] = va + len(a.b)
+    a.emit("8b86", 0xD8)                             # mov eax, [esi+0xD8]  gridH
+    a.emit("3be8")                                   # cmp ebp, eax
+    a.jcc8(0x73, "skip")                             # jae skip (negative too)
+    a.emit("8b96", 0xD4)                             # mov edx, [esi+0xD4]  gridW
+    a.emit("3bfa")                                   # cmp edi, edx
+    a.jcc8(0x73, "outside")                          # jae outside
+    a.emit("0fafd5" "03d7")                          # imul edx, ebp; add edx, edi
+    a.emit("8b86", 0xE0)                             # mov eax, [esi+0xE0]  tiles
+    a.emit("8d0cd0")                                 # lea ecx, [eax+edx*8]
+    a.emit("803900")                                 # cmp byte [ecx], 0
+    a.jcc8(0x74, "skip")                             # je skip  (not loaded)
+    a.emit("c3")
+    a.label("skip")
+    a.emit("33c9" "c3")                              # xor ecx, ecx; ret
+
+    a.label("outside")
+    a.emit("83fd20")                                 # cmp ebp, 32 (slot rows)
+    a.jcc8(0x73, "skip")
+    a.emit("53" "56" "57" "55")                      # push ebx/esi/edi/ebp
+    a.emit("83ec18")                                 # sub esp, 24: slot, idx, mask,
+                                                     #   reader, border lo, border hi
+    a.emit("33db" "85ff")                            # xor ebx, ebx; test edi, edi
+    a.jcc8(0x7C, "left")                             # jl left
+    a.emit("2bfa" "47" "43")                         # d = col - gridW + 1; side 1
+    a.jcc8(0xEB, "dist")
+    a.label("left")
+    a.emit("f7df")                                   # neg edi: d = -col; side 0
+    a.label("dist")
+    # kind: 2 = the first column (mirrored, with the border), 1 = mirrored, 0 = plain
+    a.emit("8bc7" "83e001")                          # eax = d & 1
+    a.emit("83ff01")
+    a.jcc8(0x75, "kind")                             # d != 1
+    a.emit("b8", 2)
+    a.label("kind")
+    a.emit("8bf8")                                   # edi = kind
+    a.emit("f7d8" "1bc0" "83e07f")                   # mask = kind ? 127 : 0
+    a.emit("89442408")                               # mov [esp+8], eax
+    a.emit("33c0" "33d2")                            # border [lo, hi) = empty
+    a.emit("83ff02")
+    a.jcc8(0x75, "nobord")
+    a.emit("b8", 128 - FILL_BORDER_PX)               # left side: the right edge
+    a.emit("ba", 128)
+    a.emit("85db")
+    a.jcc8(0x74, "nobord")
+    a.emit("33c0")                                   # right side: the left edge
+    a.emit("ba", FILL_BORDER_PX)
+    a.label("nobord")
+    a.emit("89442410" "89542414")                    # [esp+0x10], [esp+0x14]
+    a.emit("8d046b")                                 # eax = row*2 + side
+    a.emit("8d0440" "03c7")                          # *3 + kind
+    a.emit("8d04c5", st(ST_SLOTS))                   # lea eax, [eax*8 + slots]
+    a.emit("890424")                                 # mov [esp], eax
+    a.emit("8b8e", BIZ_OBJ_OFF)                      # mov ecx, [esi+0x154]  reader
+    a.emit("85c9")
+    a.jcc32(0x74, "fail")
+    a.emit("894c240c")                               # mov [esp+0xC], ecx
+    k1 = BIZ_SIZES_OFF + 1023 * 4
+    a.emit("8b91", BIZ_SIZES_OFF)                    # mov edx, [ecx+size[0]]
+    a.emit("3b15", st(ST_KEY0))
+    a.jcc8(0x75, "newmap")
+    a.emit("8b91", k1)                               # mov edx, [ecx+size[1023]]
+    a.emit("3b15", st(ST_KEY1))
+    a.jcc8(0x74, "keyok")
+    a.label("newmap")
+    a.emit("8b91", BIZ_SIZES_OFF)
+    a.emit("8915", st(ST_KEY0))
+    a.emit("8b91", k1)
+    a.emit("8915", st(ST_KEY1))
+    a.emit("c705", st(ST_TABLE), 0)                  # table = none (edge fallback)
+    a.emit("33c0")                                   # i = 0
+    a.label("search")
+    a.emit("8b14c5", keys_va)                        # mov edx, [i*8 + keys]
+    a.emit("3b15", st(ST_KEY0))
+    a.jcc8(0x75, "next")
+    a.emit("8b14c5", keys_va + 4)
+    a.emit("3b15", st(ST_KEY1))
+    a.jcc8(0x75, "next")
+    a.emit("c1e007")                                 # shl eax, 7: 32 rows x 4 bytes
+    a.emit("05", table_va)                           # add eax, table
+    a.emit("a3", st(ST_TABLE))
+    a.jcc8(0xEB, "clear")
+    a.label("next")
+    a.emit("40" "83f80c")                            # inc eax; cmp eax, 12
+    a.jcc8(0x7C, "search")
+    a.label("clear")
+    a.emit("b8", st(ST_SLOTS) + 4)                   # every slot's valid byte
+    a.emit("b9", FILL_SLOTS)
+    a.label("clr")
+    a.emit("c60000" "83c008" "49")                   # mov byte [eax], 0; add eax, 8; dec ecx
+    a.jcc8(0x75, "clr")
+    a.emit("8b0424")                                 # mov eax, [esp]  slot
+
+    a.label("keyok")
+    a.emit("80780400")                               # cmp byte [eax+4], 0  valid?
+    a.jcc32(0x75, "ready")
+    a.emit("8b08" "85c9")                            # buffer yet?
+    a.jcc8(0x75, "havebuf")
+    a.emit("68", 0x10000)                            # push 64 KB
+    a.emit("ff15", MALLOC_IAT)                       # call [malloc]
+    a.emit("83c404" "85c0")
+    a.jcc32(0x74, "fail")
+    a.emit("8b0c24" "8901" "8bc1")                   # slot->buffer = eax; eax = slot
+    a.label("havebuf")
+    a.emit("8b15", st(ST_TABLE))                     # source block index -> edx
+    a.emit("85d2")
+    a.jcc8(0x74, "edge")
+    a.emit("8d14aa" "0fb7145a")                      # edx = table[row*4 + side*2]
+    a.jcc8(0xEB, "idx")
+    a.label("edge")                                  # unknown map: the row's edge
+    a.emit("8b96", 0xD4)                             # mov edx, gridW
+    a.emit("4a" "0fafd3")                            # (gridW-1) * side
+    a.emit("8bcd" "c1e105" "03d1")                   # + row*32
+    a.label("idx")
+    a.emit("89542404")                               # mov [esp+4], edx
+    # the source's shimmer flag: tiles[gridW*srow + col].byte1
+    a.emit("8bca" "c1e905" "83e21f")                 # ecx = srow, edx = col
+    a.emit("0faf8e", 0xD4)                           # imul ecx, gridW
+    a.emit("03ca")
+    a.emit("8b96", 0xE0)
+    a.emit("8a4cca01" "884805")                      # slot->shimmer = byte1
+    # depth then colour, getter(col, row) on the reader -- as 0x00419D50
+    for getter in (CLEAN_DEPTH_FN_VA, CLEAN_BLOCK_FN_VA):
+        a.emit("8b542404" "8bca" "c1e905" "51")      # push srow
+        a.emit("83e21f" "52")                        # push col
+        a.emit("8b4c2414")                           # mov ecx, reader
+        a.call(getter)
+        if getter == CLEAN_DEPTH_FN_VA:
+            a.emit("8be8")                           # mov ebp, eax  depth plane
+    a.emit("8bf0")                                   # mov esi, eax  colour plane
+    a.emit("8b0424" "8b38")                          # edi = slot->buffer
+    a.emit("8b5c2408" "33c9")                        # ebx = mask; i = 0
+    a.label("px")
+    a.emit("8bc1" "33c3")                            # eax = i ^ mask (mirrors x)
+    a.emit("0fb7544500" "c1e210")                    # edx = depth << 16
+    a.emit("668b1446")                               # dx = colour
+    a.emit("89148f")                                 # buffer[i] = edx
+    a.emit("41" "81f9", 0x4000)                      # inc ecx; cmp ecx, 128*128
+    a.jcc8(0x7C, "px")
+    # Shade it, so players can see where the map ends: 3/4 brightness, and
+    # 1/2 in the border band. Per channel, in the live pixel format.
+    a.emit("a1", DISPLAY_OBJ)
+    a.emit("83784401")                               # cmp dword [eax+0x44], 1
+    a.emit("bb", 0x39E7)                             # 565: quarter mask
+    a.emit("be", 0x7BEF)                             #      half mask
+    a.jcc8(0x75, "fmt")
+    a.emit("bb", 0x1CE7)                             # 555
+    a.emit("be", 0x3DEF)
+    a.label("fmt")
+    a.emit("33c9")
+    a.label("dim")
+    a.emit("0fb7048f")                               # movzx eax, word [edi+ecx*4]
+    a.emit("8bd1" "83e27f")                          # edx = x
+    a.emit("3b542410")
+    a.jcc8(0x7C, "full")                             # x < lo
+    a.emit("3b542414")
+    a.jcc8(0x7D, "full")                             # x >= hi
+    a.emit("d1e8" "23c6")                            # border: c >> 1 & half
+    a.jcc8(0xEB, "put")
+    a.label("full")
+    a.emit("8bd0" "c1ea02" "23d3" "2bc2")            # c - (c >> 2 & quarter)
+    a.label("put")
+    a.emit("6689048f")                               # mov [edi+ecx*4], ax
+    a.emit("41" "81f9", 0x4000)
+    a.jcc8(0x7C, "dim")
+    a.emit("8b0424" "c6400401")                      # slot->valid = 1
+
+    a.label("ready")                                 # eax = slot
+    a.emit("8b08" "890d", st(ST_FAKE) + 4)           # fake.buffer = slot->buffer
+    a.emit("8a4805" "880d", st(ST_FAKE) + 1)         # fake.shimmer
+    a.emit("c605", st(ST_FAKE))
+    a.emit("01")                                     # fake.loaded = 1
+    a.emit("b9", st(ST_FAKE))
+    a.jcc8(0xEB, "out")
+    a.label("fail")
+    a.emit("33c9")
+    a.label("out")
+    a.emit("83c418" "5d" "5f" "5e" "5b" "c3")
+    return a.bytes(), entry
+
+
+def wide_state_va(data):
+    """The 16-aligned state block in .data's zero tail; raises if it won't fit."""
+    tail = data_tail_padding(data)
+    if tail is None:
+        raise ValueError("no writable .data tail for the fill state")
+    state_va = (tail[0] + 15) & ~15
+    if state_va + ST_SIZE > tail[0] + tail[1]:
+        raise ValueError(f".data tail too small: {tail[1]} bytes")
+    return state_va
+
+
+def apply_wide_zoom(data, sec_off, sec_va, code_off, fill_table, keys):
+    """Sea past the map's sides: the fill table and map keys at the section's
+    head, the DrawMapBlocks helpers at code_off, and the four sites
+    retargeted. Returns the number of code bytes used."""
+    if len(fill_table) != 0x600 or len(keys) != 12 * 8:
+        raise ValueError("fill table must be 1536 bytes and keys 96")
+    sites = {o: orig for o, orig, kind, _ in WIDE_ZOOM_SITES}
+    for off in (DRAW_COL_OFF, DRAW_ROW_OFF, DRAW_FETCH_OFF, DRAW_SHIMMER_OFF):
+        if bytes(data[off:off + len(sites[off])]) != sites[off]:
+            raise ValueError(f"0x{off:06X} does not hold its pristine bytes")
+    state_va = wide_state_va(data)
+    code, entry = build_wide_draw(sec_va + code_off, state_va,
+                                  sec_va + WIDE_TABLE_OFF, sec_va + WIDE_KEYS_OFF)
+    raw = WIDE_SECTION[3]
+    if code_off + len(code) > raw:
+        raise ValueError(f"section full: {code_off + len(code)} > {raw}")
+    for off, blob in ((WIDE_TABLE_OFF, fill_table), (WIDE_KEYS_OFF, keys),
+                      (code_off, code)):
+        at = sec_off + off
+        if any(data[at:at + len(blob)]):
+            raise ValueError(f"section slot 0x{at:X} is not empty")
+        data[at:at + len(blob)] = blob
+
+    def call(off, target):
+        return b"\xe8" + struct.pack("<i", target - (0x400000 + off + 5))
+
+    data[DRAW_COL_OFF:DRAW_COL_OFF + 5] = call(DRAW_COL_OFF, entry["col"])
+    data[DRAW_ROW_OFF:DRAW_ROW_OFF + 5] = call(DRAW_ROW_OFF, entry["row"])
+    n = len(sites[DRAW_FETCH_OFF])
+    je = DRAW_FETCH_OFF + 7                          # after call + test
+    site = (call(DRAW_FETCH_OFF, entry["fetch"]) + b"\x85\xc9"
+            + b"\x0f\x84" + struct.pack("<i", DRAW_FETCH_SKIP_VA - (0x400000 + je + 6)))
+    data[DRAW_FETCH_OFF:DRAW_FETCH_OFF + n] = site + b"\x90" * (n - len(site))
+    n = len(sites[DRAW_SHIMMER_OFF])
+    data[DRAW_SHIMMER_OFF:DRAW_SHIMMER_OFF + n] = b"\x38\x59\x01" + b"\x90" * (n - 3)
+    return len(code)
+
+
+# PICKING. Every hover, placement and paint path reaches the map through
+# ScreenToWorldPoint 0x0041B360(float* out, int* point), thiscall on the world,
+# `point` in map pixels (camera + cursor / scale). Its height sampler 0x00418D80
+# bounds-checks, but the point it returns is unclamped, and the callers index
+# the terrain grid with it -- modulo, so a cursor over the left fill would land
+# on the island's far side. The entry becomes a jmp to a stub that clamps a
+# COPY of the point to [0, mapW-1] x [0, mapH-1] (the sampler's own range) and
+# passes the copy on: the caller's point is never written. Placing and painting
+# off the map then act on the edge ring, which the game keeps unbuildable.
+PICK_OFF = 0x01B360
+PICK_RESUME_VA = 0x0041B368          # after the 8 bytes the jmp replaces
+
+
+# Cursor picks come from the game-mode methods (all 14 of them, 0x004A6EE0 ..
+# 0x004A9F1C, compute camera + cursor). Stock could never pick below the
+# camera minimum or past the far clamp, so those are kept inside the band
+# stock could reach -- the fill must not open up the map's outer 64 px, which
+# on maps 2, 3, 4, 11 and 12 is land. Every other caller (the per-frame
+# update, the shimmer survey) gets the sampler's own range, identity in-map.
+PICK_MODE_LO, PICK_MODE_HI = 0x004A6EE0, 0x004AA000
+PICK_MARGIN = (64, 32)               # the camera clamp's X and Y minimum
+
+
+def build_pick_stub(va, point_va):
+    a = _Asm(va)
+    a.emit("50" "52" "53" "56")                      # push eax / edx / ebx / esi
+    a.emit("8b542418")                               # mov edx, [esp+0x18]  point
+    a.emit("8b5c2410")                               # mov ebx, [esp+0x10]  return address
+    a.emit("81eb", PICK_MODE_LO)
+    a.emit("81fb", PICK_MODE_HI - PICK_MODE_LO)
+    a.emit("1bdb")                                   # sbb ebx, ebx: -1 for a game mode
+    for axis, (src, size, margin) in enumerate(((0, 0xCC, PICK_MARGIN[0]),
+                                                (4, 0xD0, PICK_MARGIN[1]))):
+        a.emit(f"8b42{src:02x}")                     # mov eax, [edx+src]
+        a.emit("8bf3" f"83e6{margin:02x}")           # esi = lo = margin or 0
+        a.emit("3bc6")
+        a.jcc8(0x7D, f"lo{axis}")                    # jge
+        a.emit("8bc6")
+        a.label(f"lo{axis}")
+        a.emit("f7de" "03b1", size)                  # esi = size - lo
+        a.emit("4e" "3bc6")                          # hi = size - 1 - lo
+        a.jcc8(0x7E, f"hi{axis}")                    # jle
+        a.emit("8bc6")
+        a.label(f"hi{axis}")
+        a.emit("a3", point_va + src)
+    a.emit("c7442418", point_va)                     # point = &copy
+    a.emit("5e" "5b" "5a" "58")                      # pop esi / ebx / edx / eax
+    a.emit("83ec08" "a134ac5b00")                    # the replaced instructions
+    a.emit("e9", PICK_RESUME_VA - (va + len(a.b) + 5))
+    return a.bytes()
+
+
+# MINIMAP. DrawRadar 0x004B0640 draws the camera rectangle as four
+# DrawLine(x0, y0, x1, y1, colour) calls per zoom level, from the view rect at
+# [gui+0x108..0x114] (zoom 2 doubles its width and height from the top-left).
+# With the camera centred past the map's edge that rect pokes out of the
+# minimap. All twelve calls go through a stub that clamps the four coordinates
+# to the minimap widget's own rect -- [[gui+0xFC] + 4 .. +0x10], the rect
+# 0x004B04B0 reads to scale the view -- and then jumps on to DrawLine with the
+# stack exactly as the caller built it. esi is the gui object at every call:
+# DrawLine preserves it. Inclusive bounds: a fitting view's rect reaches the
+# widget's right/bottom edge exactly, and must draw as before.
+DRAWLINE_VA = 0x004118A0
+RADAR_WIDGET_OFF = 0xFC
+
+
+def build_radar_stub(va):
+    a = _Asm(va)
+    a.emit("50" "52")                                # push eax / edx
+    a.emit("8b96", RADAR_WIDGET_OFF)                 # mov edx, [esi+0xFC]
+    a.emit("85d2")
+    a.jcc8(0x74, "go")
+    # args after the two pushes: x0 +0xC, y0 +0x10, x1 +0x14, y1 +0x18
+    for n, (arg, lo, hi) in enumerate(((0x0C, 4, 0xC), (0x10, 8, 0x10),
+                                       (0x14, 4, 0xC), (0x18, 8, 0x10))):
+        a.emit(f"8b4424{arg:02x}")                   # mov eax, [esp+arg]
+        a.emit(f"3b42{lo:02x}")                      # cmp eax, [edx+lo]
+        a.jcc8(0x7D, f"a{n}")                        # jge
+        a.emit(f"8b42{lo:02x}")
+        a.label(f"a{n}")
+        a.emit(f"3b42{hi:02x}")                      # cmp eax, [edx+hi]
+        a.jcc8(0x7E, f"b{n}")                        # jle
+        a.emit(f"8b42{hi:02x}")
+        a.label(f"b{n}")
+        a.emit(f"894424{arg:02x}")                   # mov [esp+arg], eax
+    a.label("go")
+    a.emit("5a" "58")                                # pop edx / eax
+    a.emit("e9", DRAWLINE_VA - (va + len(a.b) + 5))  # on to DrawLine
+    return a.bytes()
+
+
+def apply_wide_radar(data, sec_off, sec_va, code_off):
+    """Route the twelve radar DrawLine calls through the clamp; returns bytes used."""
+    sites = [(o, b) for o, b, kind, _ in WIDE_ZOOM_SITES if kind == "radar"]
+    for off, orig in sites:
+        if bytes(data[off:off + len(orig)]) != orig:
+            raise ValueError(f"0x{off:06X} is not `call DrawLine`")
+    va = sec_va + code_off
+    body = build_radar_stub(va)
+    at = sec_off + code_off
+    if code_off + len(body) > WIDE_SECTION[3] or any(data[at:at + len(body)]):
+        raise ValueError(f"section slot 0x{at:X} is not free")
+    data[at:at + len(body)] = body
+    for off, _ in sites:
+        data[off + 1:off + 5] = struct.pack("<i", va - (0x400000 + off + 5))
+    return len(body)
+
+
+def apply_wide_pick(data, sec_off, sec_va, code_off):
+    """Clamp the picking point; returns the number of section bytes used."""
+    orig = {o: b for o, b, _, _ in WIDE_ZOOM_SITES}[PICK_OFF]
+    if bytes(data[PICK_OFF:PICK_OFF + len(orig)]) != orig:
+        raise ValueError(f"0x{PICK_OFF:06X} does not hold its pristine bytes")
+    va = sec_va + code_off
+    body = build_pick_stub(va, wide_state_va(data) + ST_PICK)
+    at = sec_off + code_off
+    if code_off + len(body) > WIDE_SECTION[3] or any(data[at:at + len(body)]):
+        raise ValueError(f"section slot 0x{at:X} is not free")
+    data[at:at + len(body)] = body
+    data[PICK_OFF:PICK_OFF + len(orig)] = (
+        b"\xe9" + struct.pack("<i", va - (0x400000 + PICK_OFF + 5))
+        + b"\x90" * (len(orig) - 5))
+    return len(body)
 
 # THERE ARE SEVEN OF THESE SITES, NOT TWO.
 #
@@ -693,7 +1386,7 @@ def apply_gamewon_layout(data, w, h):
     return True
 
 
-def apply_zoom_fix(data, max_width):
+def apply_zoom_fix(data, max_width, wide=False):
     """Replace ZoomOut with a jmp into a cave-resident, map-aware version."""
     cur = bytes(data[ZOOM_FUNC_OFF:ZOOM_FUNC_OFF + len(ZOOM_FUNC_ORIG)])
     if cur != ZOOM_FUNC_ORIG:
@@ -708,7 +1401,7 @@ def apply_zoom_fix(data, max_width):
     cave_off, cave_va, cave_len = tail
     body_off = cave_off + ZOOM_CAVE_SLOT
     body_va = cave_va + ZOOM_CAVE_SLOT
-    body = build_zoom_out_body(body_va, max_width)
+    body = build_zoom_out_body(body_va, max_width, wide)
     if ZOOM_CAVE_SLOT + len(body) > cave_len:
         print(f"  zoom body needs {len(body)} bytes at cave+{ZOOM_CAVE_SLOT}, "
               f"cave is {cave_len}")
@@ -725,8 +1418,12 @@ def apply_zoom_fix(data, max_width):
           f"(remaining {ZOOM_FUNC_LEN - 5} bytes nopped)")
     print(f"  0x{body_off:06X}  {len(body)} bytes of ZoomOut body in .text "
           f"tail padding (VA 0x{body_va:08X})")
-    print("  level 2 allowed only when 2*viewW <= mapW-128 and "
-          "2*viewH <= mapH-64, read live from the world object")
+    if wide:
+        print("  level 2 allowed only when 2*viewH <= mapH-64, read live from "
+              "the world object (any width: --wide-zoom fills the sides)")
+    else:
+        print("  level 2 allowed only when 2*viewW <= mapW-128 and "
+              "2*viewH <= mapH-64, read live from the world object")
     if max_width is not None:
         print(f"  plus an explicit cap: viewport width <= {max_width}")
     return True
@@ -838,7 +1535,7 @@ def apply_camera_fix(data):
 # painted into it, which a previous pass discarded in favour of a frame around
 # the misplaced 800x600 bar. Scaled to 1920x1080 that trough is ~1223x37 at
 # ~(350,967), so the bar is sized to sit inside it with a 3px margin and
-# loading_frame.py repaints the frame to match. See CLAUDE.md 4c: align to
+# loading_frame.py repaints the frame to match. See docs/reference/front-end.md 4c: align to
 # features in the art, never to a remembered number.
 LOADBAR_BAR_W = 1220
 LOADBAR_BAR_H = 30
@@ -1660,7 +2357,7 @@ def check_constraints(t):
 def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
           camera_fix=False, frontend=None, loading_bar=None,
           loading_screens=None, photo_mode=False, credits_font=None,
-          cursors=None, controls=False):
+          cursors=None, controls=False, wide_zoom=False):
     data = bytearray(open(src, "rb").read())
     md5 = hashlib.md5(data).hexdigest()
     if md5 != EXPECTED_MD5:
@@ -1670,6 +2367,11 @@ def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
         return False
 
     if not check_constraints(targets):
+        return False
+
+    if wide_zoom and (zoom_fix is None or not camera_fix):
+        print("--wide-zoom needs --zoom-fix (the gate it relaxes) and "
+              "--camera-fix (the clamp it wraps)")
         return False
 
     # Verify every site still holds its pristine value before writing anything.
@@ -1720,7 +2422,7 @@ def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
 
     if zoom_fix is not None:
         print("zoom fix:")
-        if not apply_zoom_fix(data, None if zoom_fix == 0 else zoom_fix):
+        if not apply_zoom_fix(data, None if zoom_fix == 0 else zoom_fix, wide_zoom):
             return False
 
     if camera_fix:
@@ -1766,6 +2468,47 @@ def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
         print("controls:")
         if not apply_controls(data):
             return False
+
+    if wide_zoom:
+        print("wide zoom (zoom level 2 on screens wider than the map):")
+        # The sea blocks are chosen from the maps beside the pristine exe --
+        # the game root, wherever the tool is run from.
+        # A map that cannot be read must not cost the player the whole
+        # remaster: an all-zero table and keys match no map, so every map
+        # takes the exe's own fallback -- the row's edge block, mirrored.
+        root = os.path.dirname(os.path.abspath(src))
+        print(f"  choosing the sea blocks from the twelve maps under {root} "
+              f"(about 25 s)...")
+        try:
+            import sea_fill
+            table = sea_fill.build_table(root)
+            keys = sea_fill.key_bytes(root)
+        except Exception as e:                       # noqa: BLE001 -- fail soft
+            print(f"  WARNING: cannot read the maps ({type(e).__name__}: {e});")
+            print("  every map uses the edge fallback: its own edge blocks, mirrored")
+            table, keys = bytes(0x600), bytes(12 * 8)
+        try:
+            name, _, _, raw = WIDE_SECTION
+            sec_off, sec_va = add_section(data, name, raw)
+            used = apply_wide_camera(data, sec_off, sec_va, WIDE_CODE_OFF)
+            drew = apply_wide_zoom(data, sec_off, sec_va, WIDE_CODE_OFF + used,
+                                   table, keys)
+            picked = apply_wide_pick(data, sec_off, sec_va,
+                                     WIDE_CODE_OFF + used + drew)
+            radar = apply_wide_radar(data, sec_off, sec_va,
+                                     WIDE_CODE_OFF + used + drew + picked)
+        except ValueError as e:
+            print(f"  {e}")
+            return False
+        print(f"  new section {name.decode()} at file 0x{sec_off:X} / VA 0x{sec_va:08X}")
+        print(f"  {len(WIDE_CLAMP_CALLERS)} ClampMapPosition calls -> centring wrapper "
+              f"({used} bytes at VA 0x{sec_va + WIDE_CODE_OFF:08X})")
+        print(f"  DrawMapBlocks: floor-divided ranges, sea fill past the sides "
+              f"({drew} bytes; fill table and map keys at the section head)")
+        print(f"  ScreenToWorldPoint: the picked point is clamped to the map "
+              f"({picked} bytes)")
+        print(f"  minimap: the camera rectangle's 12 DrawLine calls are clamped "
+              f"to the minimap ({radar} bytes)")
 
     if dry_run:
         print("\n(dry run - nothing written)")
@@ -1847,6 +2590,12 @@ def main():
                          "keyboard zoom through the handler --zoom-fix "
                          "rewrites -- the inlined copies bypassed the map-fit "
                          "gate.")
+    ap.add_argument("--wide-zoom", action="store_true",
+                    help="zoom level 2 on screens wider than the map "
+                         "(2560x1440): centre the map and draw sea from the "
+                         "same map past its side edges. Needs --camera-fix; "
+                         "adds a fifth section, .wzoom. Run from the game "
+                         "root: the sea blocks are chosen from Data/Scenario.")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
@@ -1901,7 +2650,7 @@ def main():
     return 0 if patch(a.src, a.dst, targets, a.dry_run,
                       a.cap_zoom, a.zoom_fix, a.camera_fix, fe, lb,
                       a.loading_screens, a.photo_mode, cf, a.cursors,
-                      a.controls) else 1
+                      a.controls, a.wide_zoom) else 1
 
 
 if __name__ == "__main__":

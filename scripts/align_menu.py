@@ -19,7 +19,7 @@ left edge of the pill. Get it wrong and the line strikes the pill high or low.
 > This script exists because that is easy to forget: a restyle that "looks
 > basically the same" moved every rule 7-10px and nothing would have flagged it.
 
-Detection is the method recorded in CLAUDE.md 4c: a row's mean luminance minus
+Detection is the method recorded in docs/reference/front-end.md 4c: a row's mean luminance minus
 the mean of the rows 6px above and below, peak-picked down the left half of the
 screen where the rules run and the sprites do not. It reproduces the previous
 art's documented rules (596/666/739/813/889 for mainmenu) exactly, which is the
@@ -27,7 +27,7 @@ regression test -- --check reports it.
 
 Only the Y coordinate is touched. X is a design stagger, not derived from
 anything detectable, and the sprites' x2/y2 are the 0 markers meaning "use the
-sprite's own size" -- never scale those (CLAUDE.md 4c).
+sprite's own size" -- never scale those (docs/reference/front-end.md 4c).
 """
 
 import argparse
@@ -57,7 +57,7 @@ CENTRE_OFFSET = 22          # rule_y - button_y, from the shipped art
 
 
 def rule_rows(path, band, rows, want):
-    """The `want` strongest rule rows in `rows`, using the CLAUDE.md 4c method."""
+    """The `want` strongest rule rows in `rows`, using the docs/reference/front-end.md 4c method."""
     lum = np.array(Image.open(path).convert("RGB")
                    .resize(CANVAS, Image.LANCZOS)).astype(float).mean(axis=2)
     strip = lum[:, band[0]:band[1]]

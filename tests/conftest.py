@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from paths import GAME_BACKUP, PRISTINE_EXE, ROOT, have_game   # noqa: E402
+from paths import GAME_BACKUP, GAME_ROOT, PRISTINE_EXE, ROOT, have_game   # noqa: E402
 
 SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
@@ -25,7 +25,8 @@ def pristine_game(tmp_path):
     """A minimal, genuinely pristine Beach Life install.
 
     Only what the installer touches: the exe, the four GUI scripts,
-    text_uk.ble, Screens, Fonts and the sprite archive. Built from a
+    text_uk.ble, Screens, Fonts and the sprite archive -- plus the twelve
+    island maps, which it only READS (--wide-zoom chooses its sea from them). Built from a
     development install's `modding/backup/`, so it is the real original data
     rather than a stub -- which is the only way an install into it can be
     compared against a known-good build.
@@ -47,4 +48,8 @@ def pristine_game(tmp_path):
                  sprites / "BLSprite.hdr")
     shutil.copy2(GAME_BACKUP / "Sprites" / "BLSprite.dat",
                  sprites / "BLSprite.dat")
+    for biz in sorted((GAME_ROOT / "Data" / "Scenario").glob("Scenario*/scenario*.biz")):
+        dst = game / "Data" / "Scenario" / biz.parent.name / biz.name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(biz, dst)
     return game
