@@ -46,7 +46,7 @@ CURSOR_SIZE = 48
 LOADING_SCREENS = 6
 CREDITS_FONT = "5,6,21"
 FONT_SCALE = "1.5"
-REMASTER_VERSION = "1.0"
+REMASTER_VERSION = "1.1"
 
 ISLAND_SPRITES = [f"ui3_fe_ss_island{i}" for i in range(1, 13)]
 CAMERA_SPRITES = ["ui3_cam_c_top", "ui3_cam_c_bottom", "ui3_cam_c_left",

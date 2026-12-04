@@ -24,7 +24,12 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-VERSION = "1.0"
+# The one version constant: the same number the main-menu badge shows and the
+# install manifest records. Read as text so this needs no import of the
+# installer package.
+with open(os.path.join(ROOT, "installer", "steps.py"), encoding="utf-8") as _f:
+    VERSION = next(line.split('"')[1] for line in _f
+                   if line.startswith("REMASTER_VERSION = "))
 DIST = "dist"
 APP_DIR = os.path.join(DIST, "BeachLifeRemaster")
 APP_EXE = os.path.join(APP_DIR, "BeachLifeRemaster.exe")
