@@ -42,6 +42,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="keep the original 32px mouse cursors")
     ap.add_argument("--no-wrapper", action="store_true",
                     help="do not install ddraw.dll (DDrawCompat)")
+    ap.add_argument("--hud-scale", default=None, choices=list(steps.HUD_SCALES),
+                    help="largest in-game HUD size: auto (by resolution, the "
+                         "default for a new install), 1.25 or 1 (classic). "
+                         "Left out: the value BeachLife.ini had before the "
+                         "remaster was installed, else auto")
+    ap.add_argument("--scaling", default="smooth",
+                    choices=list(steps.DISPLAY_FILTERS),
+                    help="how DDrawCompat scales the picture to your screen: "
+                         "smooth (default), sharp or pixel (integer, with "
+                         "black borders)")
     ap.add_argument("--restore", action="store_true",
                     help="undo a previous install and exit")
     ap.add_argument("--check", action="store_true",
@@ -103,7 +113,9 @@ def _run(args, payload, log) -> int:
         resolution=args.res,
         controls=not args.no_controls,
         cursors=not args.no_cursors,
-        wrapper=not args.no_wrapper)
+        wrapper=not args.no_wrapper,
+        hud_scale=args.hud_scale,
+        display_filter=args.scaling)
 
     def progress(i, total, label):
         if args.quiet:

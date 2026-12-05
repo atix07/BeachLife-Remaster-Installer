@@ -185,22 +185,28 @@ def patch_names(patch_dir) -> list[str]:
     return sorted(p.name[:-len(".diff")] for p in directory.glob("*.diff"))
 
 
-def check_scripts(game_dir, edition: Edition, patch_dir
-                  ) -> tuple[list[str], list[str]]:
+def check_scripts(game_dir, edition: Edition, patch_dir, gui_dir=None,
+                  require=True) -> tuple[list[str], list[str]]:
     """Dry-run every script patch for this edition. Writes nothing.
 
+    `gui_dir` is the folder of scripts the install will really patch (the
+    installer backup's, on a reinstall); the game's own by default. With
+    `require=False` a missing script is left for the install to report.
+
     Returns (problems, notes). Any problem means installing would break the
-    game's menus, so the edition must be refused.
+    game's menus, so the folder must be refused.
     """
     problems, notes = [], []
     names = patch_names(patch_dir)
     if not names:
         return [f"the installer's script patches are missing from {patch_dir}"], []
+    scripts = Path(gui_dir) if gui_dir is not None else Path(game_dir) / GUI_DIR
     for name in names:
         target = edition.script_for(name)
-        path = Path(game_dir) / GUI_DIR / target
+        path = scripts / target
         if not path.is_file():
-            problems.append(f"Data\\Script\\GUI\\{target} is missing")
+            if require:
+                problems.append(f"Data\\Script\\GUI\\{target} is missing")
             continue
         diff = (Path(patch_dir) / (name + ".diff")).read_text(
             encoding="latin-1")

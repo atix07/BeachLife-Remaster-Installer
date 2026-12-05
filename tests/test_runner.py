@@ -6,6 +6,7 @@ neither the original nor the remaster -- an exe patched but scripts not, or
 sprites imported against a header that has been replaced. Restoring on any
 exception is what makes an install safe to attempt.
 """
+import shutil
 import sys
 from pathlib import Path
 
@@ -513,3 +514,121 @@ def test_backup_covers_the_tier_files():
     assert "Data/Script/GUI" in backup.BACKED_UP
     assert "Data/Fonts" in backup.BACKED_UP
     assert "Data/Sprites/BLSprite.hdr" in backup.BACKED_UP
+
+
+# --- HUD size and picture scaling (the installer's options screen) ----------
+
+def test_set_hud_scale_value_replaces_existing(tmp_path):
+    ini = tmp_path / "BeachLife.ini"
+    ini.write_bytes(b"[Video]\r\nResWidth=800\r\nHudScale=1.75\r\n[Sound]\r\nVol=1\r\n")
+    steps.set_hud_scale(ini, "1")
+    data = ini.read_bytes()
+    assert data == b"[Video]\r\nResWidth=800\r\nHudScale=1\r\n[Sound]\r\nVol=1\r\n"
+
+
+def test_set_hud_scale_value_adds_when_absent(tmp_path):
+    ini = tmp_path / "BeachLife.ini"
+    ini.write_bytes(b"[Video]\r\nResWidth=800\r\n")
+    steps.set_hud_scale(ini, "1.25")
+    assert ini.read_bytes() == b"[Video]\r\nResWidth=800\r\nHudScale=1.25\r\n"
+
+
+@pytest.mark.parametrize("raw, want", [
+    (b"auto", "auto"), (b"1", "1"), (b"1.25", "1.25"), (b" 1.25 ", "1.25"),
+    (b"1.5", "1.25"),                    # the first build's alias of tier 15
+    (b"1.75", "auto"), (b"2", "auto"),   # the top tier: the same as auto
+    (b"1.250", "auto"), (b"1.50", "auto"), (b"big", "auto"),  # matched exactly
+])
+def test_read_hud_scale_is_what_the_game_would_do(tmp_path, raw, want):
+    ini = tmp_path / "BeachLife.ini"
+    ini.write_bytes(b"[Video]\r\nHudScale=" + raw + b"\r\n")
+    assert steps.read_hud_scale(ini) == want
+
+
+def test_read_hud_scale_absent(tmp_path):
+    assert steps.read_hud_scale(tmp_path / "missing.ini") is None
+    ini = tmp_path / "BeachLife.ini"
+    ini.write_bytes(b"[Video]\r\nResWidth=800\r\n[Other]\r\nHudScale=1\r\n")
+    assert steps.read_hud_scale(ini) is None
+
+
+def test_hud_scale_labels():
+    assert list(steps.HUD_SCALES) == ["auto", "1.25", "1"]
+    assert list(steps.HUD_SCALES.values()) == ["Auto", "Up to 1.25x", "Classic (1x)"]
+
+
+def _shipped_ddraw_ini():
+    for d in (ROOT / "payload" / "config", ROOT / "assets" / "config"):
+        if (d / "DDrawCompat-BeachLife.ini").is_file():
+            return d / "DDrawCompat-BeachLife.ini"
+    pytest.skip("no shipped DDrawCompat ini")
+
+
+@pytest.mark.parametrize("key, value", [
+    ("smooth", "bilinear(50)"), ("sharp", "bicubic"), ("pixel", "integer")])
+def test_set_display_filter_each_choice(tmp_path, key, value):
+    src = _shipped_ddraw_ini()
+    ini = tmp_path / "DDrawCompat-BeachLife.ini"
+    shutil.copy2(src, ini)
+    steps.set_display_filter(ini, key)
+    before = src.read_bytes().split(b"\n")
+    after = ini.read_bytes().split(b"\n")
+    assert len(before) == len(after)
+    changed = [(a, b) for a, b in zip(before, after) if a != b]
+    assert all(a.startswith(b"DisplayFilter = ") for a, _ in changed)
+    lines = [ln for ln in after if ln.startswith(b"DisplayFilter")]
+    assert lines == [f"DisplayFilter = {value}".encode() + (b"\r" if lines[0].endswith(b"\r") else b"")]
+
+
+def test_set_display_filter_needs_the_line(tmp_path):
+    ini = tmp_path / "DDrawCompat-BeachLife.ini"
+    ini.write_bytes(b"# DisplayFilter = point\r\n")
+    with pytest.raises(ValueError):
+        steps.set_display_filter(ini, "sharp")
+
+
+def test_filter_labels():
+    assert list(steps.FILTER_LABELS) == list(steps.DISPLAY_FILTERS) == ["smooth", "sharp", "pixel"]
+    assert list(steps.FILTER_LABELS.values()) == ["Smooth", "Sharp", "Pixel-perfect"]
+
+
+def _payload_like(tmp_path):
+    payload = tmp_path / "payload"
+    (payload / "config").mkdir(parents=True)
+    shutil.copy2(_shipped_ddraw_ini(), payload / "config" / "DDrawCompat-BeachLife.ini")
+    (payload / "config" / "BeachLife.ini").write_bytes(b"[Video]\r\nResWidth=800\r\nResHeight=600\r\n")
+    game = tmp_path / "game"
+    game.mkdir()
+    return game, payload
+
+
+def test_default_options_write_the_shipped_files(tmp_path):
+    game, payload = _payload_like(tmp_path)
+    steps._config_writer(game, payload, steps.Options(wrapper=False))()
+    assert (game / "DDrawCompat-BeachLife.ini").read_bytes() == \
+        (payload / "config" / "DDrawCompat-BeachLife.ini").read_bytes()
+    assert b"HudScale=auto" in (game / "BeachLife.ini").read_bytes()
+
+
+def test_chosen_options_reach_the_files(tmp_path):
+    game, payload = _payload_like(tmp_path)
+    (game / "BeachLife.ini").write_bytes(b"[Video]\r\nHudScale=1\r\n")
+    steps._config_writer(game, payload, steps.Options(
+        wrapper=False, hud_scale="1.25", display_filter="sharp"))()
+    assert b"HudScale=1.25\r\n" in (game / "BeachLife.ini").read_bytes()
+    assert b"DisplayFilter = bicubic" in (game / "DDrawCompat-BeachLife.ini").read_bytes()
+
+
+def test_cli_passes_the_new_options(tmp_path, monkeypatch):
+    from installer import cli
+    seen = {}
+    monkeypatch.setattr(cli.runner, "install",
+                        lambda game, payload, options, log, progress:
+                        seen.setdefault("o", options) and True)
+    (tmp_path / "payload").mkdir()
+    cli.main(["--game-dir", str(tmp_path), "--payload-dir", str(tmp_path / "payload"),
+              "--hud-scale", "1.25", "--scaling", "sharp", "--quiet"])
+    assert seen["o"].hud_scale == "1.25" and seen["o"].display_filter == "sharp"
+    seen.clear()
+    cli.main(["--game-dir", str(tmp_path), "--payload-dir", str(tmp_path / "payload"), "--quiet"])
+    assert seen["o"].hud_scale is None and seen["o"].display_filter == "smooth"

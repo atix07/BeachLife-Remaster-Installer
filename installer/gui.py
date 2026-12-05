@@ -1,36 +1,151 @@
-"""tkinter shell. Widgets only -- every decision lives in installer.runner.
+"""The installer window, drawn to look like the game's own menus.
 
-Nothing here knows how to patch anything. The window collects a folder and
-four options, hands them to `runner.install`, and displays what comes back.
-That is deliberate: the install path this drives is the same one
-`tests/test_install_fidelity.py` proves byte-for-byte, and a GUI with its own
-copy of the sequence would not be covered by that proof.
+Widgets only -- every decision lives in installer.runner. Nothing here knows
+how to patch anything. The window collects a folder and the options, hands
+them to `runner.install`, and shows what comes back. That is deliberate: the
+install path this drives is the same one `tests/test_install_fidelity.py`
+proves byte-for-byte, and a GUI with its own copy of the sequence would not
+be covered by that proof.
+
+The look: one canvas, the remaster's own 1080p screens as backdrops
+(`gui_art`), menu rows set on the rules painted into `mainmenu.tga` and the
+progress bar filling the trough painted into the loading screens, at the
+positions measured on that art (`align_menu.py`, `loading_frame.py`).
 
 The work runs on a background thread so the window stays responsive, and it
 talks back through a queue rather than touching widgets from that thread --
 tkinter is not thread-safe, and a progress bar updated from a worker is a
 classic way to hang a Windows app.
 """
+import os
 import queue
+import subprocess
+import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
+from tkinter import font as tkfont
 
-from installer import backup, cli, preflight, runner, steps
+from PIL import ImageTk
 
-TITLE = "Beach Life Remaster"
-SUBTITLE = ("Installs into your own copy of the game. Your original files are "
-            "backed up first, and can be restored at any time.")
+from installer import backup, cli, finder, gui_art, preflight, runner, steps
+from installer import gui_widgets as W
 
-# Where the game usually ends up. Only used to open the folder picker
-# somewhere useful -- nothing is touched without the player choosing it.
-LIKELY_DIRS = [
-    r"C:\Program Files (x86)\Deep Red Games\Beach Life",
-    r"C:\Program Files (x86)\Eidos Interactive\Beach Life",
-    r"C:\Games\Beach Life",
-    r"C:\Beach Life",
-]
+TITLE = "Beach Life Remaster – Mod Installer"
+
+# Kept for callers; the list lives in finder.
+LIKELY_DIRS = finder.LIKELY_DIRS
+
+# Measured on the 1920x1080 art. mainmenu.tga's five lead-in rules
+# (align_menu.rule_rows) and their span; a button sits 22 px above its rule
+# (align_menu.CENTRE_OFFSET). The loading trough's bar rectangle
+# (patch_beachlife LOADBAR_BAR_W / _H / _BOTTOM_GAP, centred).
+MENU_RULES = (586, 658, 732, 806, 882)
+MENU_X = (256, 858)
+ABOVE_RULE = 22
+LOADBAR = (350, 972, 1220, 30)
+ART_W = 1920
+
+RES_NOTE = ("The game starts in this; change it any time in the game's "
+            "Options. The menus are always 1920x1080.")
+HUD_NOTE = ("Auto sizes the HUD for your resolution: 1x below 1920x1080, "
+            "1.25x at 1920x1080 and 1.75x at 2560x1440. It is the best "
+            "choice for most players. The other choices are a maximum: pick "
+            "one if you want a smaller HUD.")
+SCALING_NOTE = ("Only matters when your screen is not the game's resolution. "
+                "Smooth is the softest; Sharp is crisper with faint edges; "
+                "Pixel-perfect never blurs but leaves black borders unless "
+                "your screen is an exact multiple.")
+CONTROLS_LABEL = ("Modern controls — WASD scrolls, Q/E zoom, 1/2/3 set "
+                  "speed, scenery moves to V")
+CURSORS_LABEL = "Higher-resolution mouse cursors (48 px instead of 32)"
+WRAPPER_LABEL = "Install DDrawCompat — uncheck if you already use dgVoodoo2"
+
+NO_FOLDER = "Choose the folder BeachLife.exe is in."
+FAILED = {"Install": "Install failed. Your game was put back as it was.",
+          "Restore": "Uninstall failed. See Details."}
+
+
+TITLE_BAR = 40          # base px kept free above the canvas for the title bar
+
+
+def work_area(root):
+    """(left, top, right, bottom) of the desktop minus the taskbar."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rect), 0):
+            return rect.left, rect.top, rect.right, rect.bottom
+    except (AttributeError, OSError):
+        pass
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+
+
+def _scale_for(root, area) -> float:
+    """The layout's scale: the display's DPI, capped so the window, with its
+    title bar, fits the work area."""
+    try:
+        dpi = root.winfo_fpixels("1i") / 96
+    except tk.TclError:
+        dpi = 1.0
+    left, top, right, bottom = area
+    w, h = gui_art.SCREEN_SIZE
+    fit_w = (right - left) * 0.96 / w
+    fit_h = (bottom - top) / (h + TITLE_BAR)
+    return max(0.5, min(dpi, fit_w, fit_h))
+
+
+def _fit(font, prefix: str, path: str, width: int) -> str:
+    """`prefix + path`, the path shortened from the left with an ellipsis
+    until it fits `width` pixels in `font` (the drive end goes first; the
+    folder name, the part a player recognises, stays)."""
+    text = prefix + path
+    if font.measure(text) <= width:
+        return text
+    for cut in range(1, len(path)):
+        text = prefix + "…" + path[cut:]
+        if font.measure(text) <= width:
+            return text
+    return prefix + "…" + path[-12:]
+
+
+_SHORTCUT_PS = (
+    "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:BLR_LNK);"
+    "$s.TargetPath = $env:BLR_EXE; $s.WorkingDirectory = $env:BLR_CWD;"
+    "$s.Save()")
+
+
+def launch_as_player(exe, cwd) -> None:
+    """Start `exe` in folder `cwd` as the signed-in player, not elevated.
+
+    The installer runs as administrator (uac_admin=True), and so would a
+    game it started directly. Handing the start to explorer.exe drops the
+    elevation but also the working folder: explorer starts programs in
+    System32, and the game opens BeachLife.ini and Data\\ relative to its
+    working folder. A shortcut carries a working folder, so one is written
+    (through the shell's own COM object, paths passed in the environment so
+    no quoting can break) and explorer opens that. If the shortcut cannot be
+    made, the game is started directly, in its folder: elevated, but
+    working."""
+    exe, cwd = Path(exe), Path(cwd)
+    try:
+        lnk = Path(tempfile.gettempdir()) / "BeachLifeRemaster-play.lnk"
+        env = dict(os.environ, BLR_LNK=str(lnk), BLR_EXE=str(exe),
+                   BLR_CWD=str(cwd))
+        if lnk.exists():
+            lnk.unlink()
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             _SHORTCUT_PS],
+            env=env, check=True, timeout=30, capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if not lnk.is_file():
+            raise OSError("the shortcut was not written")
+        subprocess.Popen(["explorer.exe", str(lnk)])
+    except Exception:                                  # noqa: BLE001
+        subprocess.Popen([str(exe)], cwd=str(cwd))
 
 
 class InstallerWindow:
@@ -38,160 +153,502 @@ class InstallerWindow:
         self.root = root
         self.messages = queue.Queue()
         self.busy = False
+        self.log_lines = []
+        self.report = None
+        self.can_restore = False
+        self.screen = None
+        self.what = "Install"
+        self.named = {}
+        self.focusables = []
+        self.focus_index = None
+        self.details_open = False
+        self.art_index = 0
+        self.status_id = self.step_id = None
+        self._widgets = []
+        self._photos = {}
+        self._bar = None
+        self._after = None
 
+        area = work_area(root)
+        self.s = _scale_for(root, area)
+        self.width = round(gui_art.SCREEN_SIZE[0] * self.s)
+        self.height = round(gui_art.SCREEN_SIZE[1] * self.s)
         root.title(TITLE)
-        root.geometry("780x600")
-        root.minsize(640, 480)
+        root.resizable(False, False)
+        # Centred in the work area, title bar included, so a window that is
+        # nearly the screen's height at 150 % never ends under the taskbar.
+        left, top, right, bottom = area
+        bar = self.px(TITLE_BAR)
+        x = left + max(0, (right - left - self.width) // 2)
+        y = top + max(0, (bottom - top - self.height - bar) // 2)
+        root.geometry(f"{self.width}x{self.height}+{x}+{y}")
+        root.update_idletasks()
+        root.configure(bg=W.ABYSS)
+        self.canvas = tk.Canvas(root, width=self.width, height=self.height,
+                                highlightthickness=0, bd=0, bg=W.ABYSS)
+        self.canvas.pack(fill="both", expand=True)
+        W._HitMap.of(self.canvas).on_hover = self._hovered  # noqa: SLF001
 
-        frame = ttk.Frame(root, padding=12)
-        frame.pack(fill="both", expand=True)
+        self.dir_var = tk.StringVar(root, value=initial_dir)
+        self.res_var = tk.StringVar(root, value="1920x1080")
+        self.controls_var = tk.BooleanVar(root, value=True)
+        self.cursors_var = tk.BooleanVar(root, value=True)
+        self.wrapper_var = tk.BooleanVar(root, value=True)
+        self.hud_scale_var = tk.StringVar(root, value=steps.HUD_SCALES["auto"])
+        self.display_filter_var = tk.StringVar(
+            root, value=steps.FILTER_LABELS["smooth"])
+        self.wrapper_var.trace_add("write", lambda *_: self._sync_scaling())
 
-        ttk.Label(frame, text=TITLE, font=("Segoe UI", 14, "bold")).grid(
-            row=0, column=0, columnspan=3, sticky="w")
-        ttk.Label(frame, text=SUBTITLE, foreground="grey30", wraplength=740,
-                  justify="left").grid(row=1, column=0, columnspan=3,
-                                       sticky="w", pady=(2, 12))
+        self.details_text = tk.Text(
+            self.canvas, wrap="word", state="disabled", bd=0,
+            highlightthickness=0, bg=W.ABYSS, fg="#eaf6ff",
+            insertbackground="#eaf6ff", font=("Consolas", -round(12 * self.s)))
 
-        ttk.Label(frame, text="Game folder").grid(row=2, column=0, sticky="w")
-        self.dir_var = tk.StringVar(value=initial_dir)
-        entry = ttk.Entry(frame, textvariable=self.dir_var, width=64)
-        entry.grid(row=2, column=1, sticky="ew", padx=6)
-        entry.bind("<Return>", lambda _e: self.run_preflight())
-        ttk.Button(frame, text="Browse...", command=self.browse).grid(
-            row=2, column=2)
+        for key, call in (("<Up>", lambda: self.move_focus(-1)),
+                          ("<Down>", lambda: self.move_focus(+1)),
+                          ("<Left>", lambda: self._step_focused(-1)),
+                          ("<Right>", lambda: self._step_focused(+1)),
+                          ("<Return>", self.activate),
+                          ("<Escape>", self.back),
+                          ("<F1>", self.toggle_details)):
+            root.bind(key, lambda _e, c=call: c())
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.status = ttk.Label(
-            frame, text="Choose the folder BeachLife.exe is in.",
-            foreground="grey30", wraplength=740, justify="left")
-        self.status.grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 10))
-
-        options = ttk.LabelFrame(frame, text="Options", padding=8)
-        options.grid(row=4, column=0, columnspan=3, sticky="ew")
-        options.columnconfigure(2, weight=1)
-
-        ttk.Label(options, text="In-game resolution").grid(
-            row=0, column=0, sticky="w")
-        self.res_var = tk.StringVar(value="1920x1080")
-        ttk.Combobox(options, textvariable=self.res_var, values=steps.SLOTS,
-                     state="readonly", width=14).grid(
-            row=0, column=1, sticky="w", padx=6)
-        ttk.Label(options, foreground="grey30",
-                  text="The menus are always 1920x1080.").grid(
-            row=0, column=2, sticky="w")
-
-        self.controls_var = tk.BooleanVar(value=True)
-        self.cursors_var = tk.BooleanVar(value=True)
-        self.wrapper_var = tk.BooleanVar(value=True)
-        for row, (var, text) in enumerate((
-            (self.controls_var,
-             "Modern controls \u2014 WASD scrolls, Q/E zoom, 1/2/3 set speed, "
-             "scenery moves to V"),
-            (self.cursors_var,
-             "Higher-resolution mouse cursors (48 px instead of 32)"),
-            (self.wrapper_var,
-             "Install DDrawCompat \u2014 uncheck if you already use dgVoodoo2"),
-        ), start=1):
-            ttk.Checkbutton(options, variable=var, text=text).grid(
-                row=row, column=0, columnspan=3, sticky="w", pady=2)
-
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=5, column=0, columnspan=3, sticky="ew", pady=10)
-        self.install_btn = ttk.Button(buttons, text="Install",
-                                      command=self.install, state="disabled")
-        self.install_btn.pack(side="left")
-        self.restore_btn = ttk.Button(buttons, text="Restore original",
-                                      command=self.restore, state="disabled")
-        self.restore_btn.pack(side="right")
-
-        self.log_widget = tk.Text(frame, height=16, wrap="word",
-                                  state="disabled", font=("Consolas", 9))
-        self.log_widget.grid(row=6, column=0, columnspan=3, sticky="nsew")
-        scroll = ttk.Scrollbar(frame, command=self.log_widget.yview)
-        scroll.grid(row=6, column=3, sticky="ns")
-        self.log_widget.configure(yscrollcommand=scroll.set)
-
-        self.progress = ttk.Progressbar(frame, mode="determinate")
-        self.progress.grid(row=7, column=0, columnspan=3, sticky="ew",
-                           pady=(8, 0))
-
-        frame.columnconfigure(1, weight=1)
-        frame.rowconfigure(6, weight=1)
-
-        root.after(100, self.drain)
-        if initial_dir:
+        if not initial_dir:
+            found = finder.find_game_dirs()
+            if found:
+                self.dir_var.set(str(found[0]))
+        self.show_main()
+        self._after = root.after(100, self.drain)
+        if self.dir_var.get().strip():
             self.run_preflight()
 
-    # --- talking to the worker thread -------------------------------------
+    # --- layout helpers -----------------------------------------------------
+
+    def px(self, v):
+        """A length in the 1120x630 base layout, scaled."""
+        return round(v * self.s)
+
+    def art(self, v):
+        """A length measured on the 1920x1080 art, scaled to the window."""
+        return round(v * self.width / ART_W)
+
+    def _clear(self):
+        for w in self._widgets:
+            w.destroy()
+        self._widgets = []
+        self._bar = None
+        self.canvas.delete("all")
+        self.named, self.focusables, self.focus_index = {}, [], None
+        self.details_open = False
+        self.status_id = self.step_id = None
+
+    def _backdrop(self, name, dim=0.0):
+        img = gui_art.load(name, size=(self.width, self.height))
+        if dim:
+            img = gui_art.dimmed(img, dim)
+        key = (name, dim)
+        if key not in self._photos:
+            self._photos[key] = ImageTk.PhotoImage(img, master=self.root)
+        return self.canvas.create_image(0, 0, anchor="nw",
+                                        image=self._photos[key],
+                                        tags=("backdrop",))
+
+    def _add(self, name, widget, focusable=True):
+        self._widgets.append(widget)
+        self.named[name] = widget
+        if focusable:
+            self.focusables.append(widget)
+        return widget
+
+    def _row(self, name, x, y, width, command, label=None, size=20, **kw):
+        return self._add(name, W.Row(self.canvas, x, y, width,
+                                     label if label is not None else name,
+                                     command, size=self.px(size), **kw))
+
+    def _text(self, x, y, text, size, **kw):
+        return W.shadow_text(self.canvas, x, y, text, self.px(size), **kw)[1]
+
+    # --- focus: the keyboard and the mouse share it -------------------------
+
+    @property
+    def focused(self):
+        if self.focus_index is None:
+            return None
+        return self.focusables[self.focus_index]
+
+    def _set_focus(self, widget):
+        if self.focused is not None:
+            self.focused.focus(False)
+        self.focus_index = (self.focusables.index(widget)
+                            if widget in self.focusables else None)
+        if widget is not None:
+            widget.focus(True)
+
+    def _hovered(self, widget):
+        if widget in self.focusables:
+            self._set_focus(widget)
+
+    def focus_on(self, name):
+        self._set_focus(self.named[name])
+
+    def move_focus(self, delta):
+        if not self.focusables:
+            return
+        n = len(self.focusables)
+        i = self.focus_index if self.focus_index is not None else (
+            -1 if delta > 0 else 0)
+        for _ in range(n):
+            i = (i + delta) % n
+            if self.focusables[i].enabled:
+                self._set_focus(self.focusables[i])
+                return
+
+    def _focus_first(self, *names):
+        for name in names:
+            w = self.named.get(name)
+            if w is not None and w.enabled:
+                self._set_focus(w)
+                return
+
+    def _step_focused(self, delta):
+        w = self.focused
+        if w is not None and hasattr(w, "step"):
+            w.step(delta)
+
+    def activate(self):
+        if self.focused is not None:
+            self.focused.invoke()
+
+    def back(self):
+        if self.screen == "failed" or (self.screen == "done"
+                                       and self.what == "Restore"):
+            self.show_main()
+            self.run_preflight(quiet=True)
+        elif self.details_open:
+            self.toggle_details()
+        elif self.screen == "options":
+            self.show_main()
+
+    # --- screens ------------------------------------------------------------
+
+    def show_main(self):
+        self._clear()
+        self.screen = "main"
+        self._backdrop(gui_art.MAIN)
+        x0, x1 = self.art(MENU_X[0]), self.art(MENU_X[1])
+        ys = [self.art(r - ABOVE_RULE) for r in MENU_RULES]
+        width = x1 - x0
+        self._row("folder", x0, ys[0], width, self.browse,
+                  label="", size=15, rule=False)
+        self._row("INSTALL MOD", x0, ys[1], width, self.install, rule=False)
+        self._row("OPTIONS", x0, ys[2], width, self.show_options, rule=False)
+        self._row("UNINSTALL MOD", x0, ys[3], width, self.restore,
+                  rule=False)
+        self._row("QUIT", x0, ys[4], width, self.on_close, rule=False)
+        self._badge()
+        self.status_shadow, self.status_id = W.shadow_text(
+            self.canvas, x0, self.art(MENU_RULES[-1]) + self.px(20), "",
+            self.px(14), anchor="nw", width=self.px(640))
+        self._footer()
+        self._refresh_main()
+        self._focus_first("INSTALL MOD", "folder")
+
+    def _badge(self):
+        """A label in the top-left corner: this installs a mod, not the game."""
+        x, y, pad = self.px(18), self.px(18), self.px(10)
+        text = self.canvas.create_text(
+            x + pad, y + pad, anchor="nw", fill=W.SUN,
+            text=f"REMASTER MOD  v{steps.REMASTER_VERSION}",
+            font=W.font(self.px(18)))
+        x0, y0, x1, y1 = self.canvas.bbox(text)
+        box = (x0 - pad, y0 - pad // 2, x1 + pad, y1 + pad // 2)
+        self.canvas.create_rectangle(box[0] + 3, box[1] + 3, box[2] + 3,
+                                     box[3] + 3, fill=W.ABYSS, outline="")
+        back = self.canvas.create_rectangle(*box, fill=W.SHADOW,
+                                            outline=W.SUN, width=2)
+        self.canvas.tag_lower(back, text)
+        self.canvas.tag_raise(text)
+
+    def _footer(self):
+        """Remaster version, and the way to the log."""
+        self._text(self.width - self.px(16), self.height - self.px(16),
+                   f"Remaster v{steps.REMASTER_VERSION}", 12, anchor="e",
+                   weight="normal")
+        self._row("details", self.px(16), self.height - self.px(20),
+                  self.px(130), self.toggle_details, label="Details (F1)",
+                  size=12, rule=False)
+
+    def _refresh_main(self):
+        if self.screen != "main":
+            return
+        game = self.dir_var.get().strip()
+        row = self.named["folder"]
+        if game:
+            measure = tkfont.Font(root=self.root, font=W.font(self.px(15)))
+            room = row.box[2] - row.box[0] - 12
+            label = _fit(measure, "GAME FOLDER   ", game, room)
+        else:
+            label = "CHOOSE YOUR GAME FOLDER…"
+        row.set_label(label)
+        ok = bool(self.report and self.report.ok)
+        self.named["INSTALL MOD"].set_enabled(ok and not self.busy)
+        self.named["UNINSTALL MOD"].set_enabled(
+            self.can_restore and not self.busy)
+        if self.report is None:
+            text, colour = NO_FOLDER, W.WHITE
+        else:
+            text = self.report.messages[0] if self.report.messages else ""
+            colour = W.GREEN if ok else W.RED
+        self.canvas.itemconfigure(self.status_id, text=text, fill=colour)
+        self.canvas.itemconfigure(self.status_shadow, text=text)
+        # INSTALL is the default once there is something to install.
+        if self.focused in (None, self.named["folder"]) or not self.focused.enabled:
+            self._focus_first("INSTALL MOD", "folder")
+
+    def show_options(self):
+        self._clear()
+        self.screen = "options"
+        self._backdrop(gui_art.MAIN, dim=0.55)
+        x = self.px(150)
+        note_w = self.px(660)
+        self._text(x, self.px(62), "OPTIONS", 30)
+
+        def cycler(name, y, label, var, values):
+            return self._add(name, W.Cycler(
+                self.canvas, x, y, label, var, values, size=self.px(18),
+                value_x=self.px(250), value_width=self.px(230)))
+
+        def note(y, text):
+            self._text(x, y, text, 12, anchor="nw", width=note_w,
+                       weight="normal")
+
+        cycler("resolution", self.px(122), "Resolution", self.res_var,
+               steps.SLOTS)
+        note(self.px(138), RES_NOTE)
+        cycler("hud", self.px(186), "HUD size", self.hud_scale_var,
+               list(steps.HUD_SCALES.values()))
+        note(self.px(202), HUD_NOTE)
+        cycler("scaling", self.px(268), "Picture scaling",
+               self.display_filter_var, list(steps.FILTER_LABELS.values()))
+        note(self.px(284), SCALING_NOTE)
+        for name, y, label, var in (
+                ("controls", 366, CONTROLS_LABEL, self.controls_var),
+                ("cursors", 402, CURSORS_LABEL, self.cursors_var),
+                ("wrapper", 438, WRAPPER_LABEL, self.wrapper_var)):
+            self._add(name, W.TickBox(self.canvas, x, self.px(y), label, var,
+                                      size=self.px(16)))
+        # On the art's last lead-in rule, as on the main screen.
+        self._row("BACK", self.art(MENU_X[0]),
+                  self.art(MENU_RULES[-1] - ABOVE_RULE),
+                  self.art(MENU_X[1] - MENU_X[0]), self.show_main, rule=False)
+        self._footer()
+        self._sync_scaling()
+        self._focus_first("resolution")
+
+    def _sync_scaling(self):
+        w = self.named.get("scaling") if self.screen == "options" else None
+        if w is not None:
+            w.set_enabled(self.wrapper_var.get())
+
+    def show_installing(self, what):
+        self._clear()
+        self.screen = "installing"
+        self.what = what
+        self.art_index = 0
+        self._art_item = self._backdrop(gui_art.LOADING[0])
+        bx, by, bw, bh = LOADBAR
+        self._bar = W.Bar(self.canvas, self.art(bx), self.art(by),
+                          self.art(bw), self.art(bh), frame=False)
+        self._widgets.append(self._bar)
+        self.step_shadow, self.step_id = W.shadow_text(
+            self.canvas, self.width // 2, self.art(by) - self.px(18),
+            "Installing the remaster mod…" if what == "Install"
+            else "Uninstalling the mod…",
+            self.px(16), anchor="center")
+        self._row("details", self.width // 2 - self.px(65),
+                  self.art(by + bh) + self.px(24), self.px(130),
+                  self.toggle_details, label="Details (F1)", size=12,
+                  rule=False)
+
+    def _progress(self, i, n, label):
+        if self.screen != "installing":
+            self.show_installing(self.what)
+        k = min(len(gui_art.LOADING) - 1, (i * len(gui_art.LOADING)) // max(n, 1))
+        if k != self.art_index:
+            self.art_index = k
+            self.canvas.delete("backdrop")
+            item = self._backdrop(gui_art.LOADING[k])
+            self.canvas.tag_lower(item)
+        self._bar.set(i, n)
+        for item in (self.step_shadow, self.step_id):
+            self.canvas.itemconfigure(item, text=f"{label}   ({i}/{n})")
+
+    def show_done(self, what):
+        self._clear()
+        self.screen = "done"
+        self.what = what
+        if what == "Install":
+            self._backdrop(gui_art.DONE)
+            x, w = self.px(790), self.px(300)
+            self._text(x, self.px(392), "The remaster mod is installed.", 24,
+                       anchor="w", width=w)
+            self._row("PLAY BEACH LIFE", x, self.px(448), w, self.play)
+            self._row("CLOSE", x, self.px(494), w, self.on_close)
+            self._focus_first("PLAY BEACH LIFE")
+        else:
+            self._backdrop(gui_art.MAIN)
+            x0, x1 = self.art(MENU_X[0]), self.art(MENU_X[1])
+            self._text(x0, self.art(MENU_RULES[0] - ABOVE_RULE),
+                       "The mod is uninstalled. Your game is as it was.", 17,
+                       width=x1 - x0)
+            self._row("BACK", x0, self.art(MENU_RULES[1] - ABOVE_RULE),
+                      x1 - x0, self.back, rule=False)
+            self._row("QUIT", x0, self.art(MENU_RULES[2] - ABOVE_RULE),
+                      x1 - x0, self.on_close, rule=False)
+            self._focus_first("BACK")
+        self._footer()
+
+    def show_failed(self, what):
+        self._clear()
+        self.screen = "failed"
+        self.what = what
+        self._backdrop(gui_art.LOADING[self.art_index])
+        x, w = self.px(48), self.px(440)
+        self._text(x, self.px(440), FAILED.get(what, f"{what} failed."), 18,
+                   fill=W.RED, anchor="w", width=w)
+        self._row("BACK", x, self.px(500), self.px(300), self.back)
+        self._footer()
+        self._focus_first("BACK")
+        self.toggle_details()
+
+    # --- the log --------------------------------------------------------------
+
+    def toggle_details(self):
+        if self.details_open:
+            self.canvas.delete("details")
+            copy = self.named.pop("COPY LOG", None)
+            if copy is not None:
+                if copy in self.focusables:
+                    if self.focused is copy:
+                        self._set_focus(None)
+                    idx = self.focusables.index(copy)
+                    self.focusables.remove(copy)
+                    if self.focus_index is not None and self.focus_index > idx:
+                        self.focus_index -= 1
+                self._widgets.remove(copy)
+                copy.destroy()
+            self.details_open = False
+            return
+        x0, y0 = self.width // 2 + self.px(10), self.px(20)
+        x1, y1 = self.width - self.px(20), self.height - self.px(56)
+        self.canvas.create_rectangle(x0 + 3, y0 + 3, x1 + 3, y1 + 3,
+                                     fill=W.SHADOW, outline="",
+                                     tags=("details",))
+        self.canvas.create_rectangle(x0, y0, x1, y1, fill=W.ABYSS,
+                                     outline=W.WHITE, tags=("details",))
+        pad = self.px(12)
+        self.canvas.create_window(
+            x0 + pad, y0 + pad, anchor="nw", window=self.details_text,
+            width=x1 - x0 - 2 * pad, height=y1 - y0 - 2 * pad - self.px(34),
+            tags=("details",))
+        self._row("COPY LOG", x0 + pad, y1 - self.px(24), self.px(140),
+                  self.copy_log, size=13, rule=False)
+        self.details_open = True
+        self.details_text.see("end")
+
+    def copy_log(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(self.log_lines))
+
+    # --- talking to the worker thread ---------------------------------------
 
     def log(self, message):
         """Thread-safe: the worker calls this, the main loop drains it."""
         self.messages.put(("log", message))
 
     def drain(self):
-        while not self.messages.empty():
-            kind, payload = self.messages.get()
-            if kind == "log":
-                self.log_widget.configure(state="normal")
-                self.log_widget.insert("end", payload + "\n")
-                self.log_widget.see("end")
-                self.log_widget.configure(state="disabled")
-            elif kind == "progress":
-                i, total, label = payload
-                self.progress.configure(maximum=total, value=i)
-                self.status.configure(text=f"{label}  ({i}/{total})",
-                                      foreground="grey30")
-            elif kind == "done":
-                self.busy = False
-                self.finish(*payload)
-        self.root.after(100, self.drain)
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        # Each message on its own, and the loop always rescheduled: an error
+        # drawing one must not swallow a later "done", which would leave the
+        # window busy, and busy refuses to close.
+        try:
+            while not self.messages.empty():
+                kind, payload = self.messages.get()
+                try:
+                    if kind == "log":
+                        self._append_log(payload)
+                    elif kind == "progress":
+                        self._progress(*payload)
+                    elif kind == "done":
+                        self.busy = False
+                        self.finish(*payload)
+                except Exception as exc:               # noqa: BLE001
+                    self._append_log(f"(display error: {exc})")
+        finally:
+            self._after = self.root.after(100, self.drain)
+
+    def _append_log(self, line):
+        self.log_lines.append(line)
+        self.details_text.configure(state="normal")
+        self.details_text.insert("end", line + "\n")
+        self.details_text.see("end")
+        self.details_text.configure(state="disabled")
 
     def finish(self, ok, what):
-        self.progress.configure(value=self.progress["maximum"] if ok else 0)
         if ok:
-            self.status.configure(
-                text=f"{what} finished. You can close this window.",
-                foreground="dark green")
+            self.show_done(what)
         else:
-            self.status.configure(
-                text=f"{what} failed \u2014 see the log above. Your game was "
-                     f"put back as it was.",
-                foreground="dark red")
-        self.run_preflight(quiet=True)
+            self.show_failed(what)
 
-    # --- actions -----------------------------------------------------------
+    # --- actions --------------------------------------------------------------
 
     def browse(self):
         start = self.dir_var.get() or next(
             (d for d in LIKELY_DIRS if Path(d).is_dir()), "")
         chosen = filedialog.askdirectory(
-            title="Where is Beach Life installed?", initialdir=start or None)
+            parent=self.root, title="Where is Beach Life installed?",
+            initialdir=start or None)
         if chosen:
             self.dir_var.set(chosen)
             self.run_preflight()
 
+    def _game(self):
+        return self.dir_var.get().strip().strip('"').strip()
+
     def run_preflight(self, quiet=False):
-        game = self.dir_var.get().strip()
+        game = self._game()
         if not game:
+            self.report, self.can_restore = None, False
+            self._refresh_main()
             return
-        report = preflight.check(game)
+        try:
+            report = preflight.check(game)
+        except Exception as exc:                       # noqa: BLE001
+            report = preflight.Report(
+                state=preflight.State.NOT_A_GAME_FOLDER, game_dir=game,
+                messages=[f"Could not check this folder: {exc}"])
+        self.report = report
         if not quiet:
             for message in report.messages:
                 self.log(message)
-        self.status.configure(
-            text=report.messages[0] if report.messages else "",
-            foreground="dark green" if report.ok else "dark red")
-        self.install_btn.configure(
-            state="normal" if report.ok and not self.busy else "disabled")
-        self.restore_btn.configure(
-            state="normal" if backup.exists(game) and not self.busy
-            else "disabled")
+        hud = steps.read_hud_scale(Path(game) / "BeachLife.ini") or "auto"
+        self.hud_scale_var.set(steps.HUD_SCALES[hud])
+        try:
+            self.can_restore = backup.exists(game)
+        except OSError:
+            self.can_restore = False
+        self._refresh_main()
 
     def _start(self, work, what):
         if self.busy:
             return
         self.busy = True
-        self.install_btn.configure(state="disabled")
-        self.restore_btn.configure(state="disabled")
+        self.show_installing(what)
 
         def wrapped():
             try:
@@ -204,12 +661,18 @@ class InstallerWindow:
         threading.Thread(target=wrapped, daemon=True).start()
 
     def install(self):
+        if self.busy or not (self.report and self.report.ok):
+            return
+        hud = {v: k for k, v in steps.HUD_SCALES.items()}
+        scaling = {v: k for k, v in steps.FILTER_LABELS.items()}
         options = steps.Options(
             resolution=self.res_var.get(),
             controls=self.controls_var.get(),
             cursors=self.cursors_var.get(),
-            wrapper=self.wrapper_var.get())
-        game = self.dir_var.get().strip()
+            wrapper=self.wrapper_var.get(),
+            hud_scale=hud.get(self.hud_scale_var.get(), "auto"),
+            display_filter=scaling.get(self.display_filter_var.get(), "smooth"))
+        game = self._game()
         payload = cli.default_payload_dir()
 
         def work():
@@ -221,11 +684,14 @@ class InstallerWindow:
         self._start(work, "Install")
 
     def restore(self):
-        game = self.dir_var.get().strip()
+        if self.busy or not self.can_restore:
+            return
+        game = self._game()
         if not messagebox.askyesno(
                 TITLE,
-                "This puts the game back exactly as it was before the "
-                "remaster was installed.\n\nContinue?"):
+                "This removes the remaster mod and puts the game back "
+                "exactly as it was before the mod was installed.\n\n"
+                "Continue?", parent=self.root):
             return
 
         def work():
@@ -233,8 +699,42 @@ class InstallerWindow:
 
         self._start(work, "Restore")
 
+    def play(self):
+        game = Path(self._game())
+        try:
+            launch_as_player(game / "BeachLife.exe", game)
+        except Exception as exc:                       # noqa: BLE001
+            messagebox.showerror(
+                TITLE, f"Could not start the game:\n{exc}\n\nStart "
+                       f"BeachLife.exe from {game} yourself.", parent=self.root)
+            return
+        self.on_close()
+
+    def on_close(self):
+        if self.busy:
+            # Closing now would kill a half-done install; the runner's
+            # rollback needs this process alive.
+            self.root.bell()
+            return
+        if self._after is not None:
+            try:
+                self.root.after_cancel(self._after)
+            except tk.TclError:
+                pass
+        self.root.destroy()
+
+
+def _dpi_aware():
+    """Sharp text on a scaled display; must run before Tk opens a window."""
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+
 
 def main(initial_dir="") -> int:
+    _dpi_aware()
     root = tk.Tk()
     InstallerWindow(root, initial_dir)
     root.mainloop()
