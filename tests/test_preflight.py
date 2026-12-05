@@ -390,3 +390,109 @@ def test_a_garbage_hud_script_is_refused(tmp_path, pristine_bytes):
     game = _hud_game(tmp_path, pristine_bytes)
     (game / "Data" / "Script" / "GUI" / "GUI.ble").write_bytes(b"\x00" * 10)
     assert preflight.check(game).state is preflight.State.UNSUPPORTED_EDITION
+
+
+# The dry run is advisory beyond its designed refusals (ValueError): any other
+# error -- a script it cannot read, a generator that trips over itself -- is
+# left for the install's own make_hud_tier step to report (and roll back on),
+# never raised out of preflight, which the GUI calls on the Tk thread.
+
+@needs_backup
+def test_an_unexpected_generator_error_does_not_escape_preflight(
+        tmp_path, pristine_bytes, monkeypatch):
+    game = _hud_game(tmp_path, pristine_bytes)
+    preflight.check_hud_scripts(game)            # imports make_hud_tier
+    import make_hud_tier as M
+
+    def boom(*_a, **_k):
+        raise RuntimeError("generator bug")
+    monkeypatch.setattr(M.scale_hud, "make_tier_script", boom)
+    assert preflight.check_hud_scripts(game) == []
+    assert preflight.check(game).state is preflight.State.FRESH
+
+
+@needs_backup
+def test_an_unreadable_hud_script_does_not_escape_preflight(
+        tmp_path, pristine_bytes, monkeypatch):
+    import pathlib
+    game = _hud_game(tmp_path, pristine_bytes)
+    real = pathlib.Path.read_bytes
+
+    def locked(self):
+        if self.name == "GUI.ble":
+            raise PermissionError(13, "locked", str(self))
+        return real(self)
+    monkeypatch.setattr(pathlib.Path, "read_bytes", locked)
+    assert preflight.check_hud_scripts(game) == []
+
+
+# --- menu scripts that are already patched ----------------------------------
+# A folder built by the toolchain by hand (or one whose .remaster backup was
+# deleted) has the remaster's menu scripts but no installer backup of the
+# stock ones. The forward-only .ble patches refuse them -- at step 7, after
+# the exe was already rebuilt. Preflight dry-runs the patches first, against
+# the scripts the install will really patch: the backup's copies when an
+# installer backup exists (the install restores them first), else the live
+# ones. Found when the v1.2 installer was run on the development folder.
+
+def _scripts_game(tmp_path, pristine_bytes):
+    from paths import GAME_BACKUP
+    game = make_game_dir(tmp_path, pristine_bytes)
+    for name in ("Intro.ble", "MainMenu.ble", "gamewon.ble"):
+        shutil.copy2(GAME_BACKUP / "Script" / "GUI" / name,
+                     game / "Data" / "Script" / "GUI" / name)
+    return game
+
+
+def _patch_live(game, name="Intro"):
+    from installer import editions
+    path = game / "Data" / "Script" / "GUI" / f"{name}.ble"
+    diff = (preflight.default_patch_dir() / f"{name}.ble.diff").read_text(
+        encoding="latin-1")
+    path.write_bytes(editions.apply_patch(path.read_bytes(), diff,
+                                          editions.ENGLISH)[0])
+
+
+@needs_backup
+def test_stock_english_scripts_pass(tmp_path, pristine_bytes):
+    game = _scripts_game(tmp_path, pristine_bytes)
+    assert preflight.check(game).state is preflight.State.FRESH
+
+
+@needs_backup
+def test_already_patched_english_scripts_are_refused(tmp_path, pristine_bytes):
+    game = _scripts_game(tmp_path, pristine_bytes)
+    _patch_live(game)
+    r = preflight.check(game)
+    assert not r.ok
+    assert r.state is preflight.State.PATCHED_NO_BACKUP
+    joined = " ".join(r.messages)
+    assert "Intro.ble" in joined and "Nothing has been changed" in joined
+
+
+@needs_backup
+def test_a_reinstall_dry_runs_the_backed_up_scripts(tmp_path, pristine_bytes):
+    """Over an installer-made install the live scripts are ours; the install
+    restores the backed-up stock ones first, so those are what is judged."""
+    from installer import backup
+    game = _scripts_game(tmp_path, pristine_bytes)
+    root = backup.backup_root(game)
+    shutil.copytree(game / "Data" / "Script" / "GUI", root / "Data" / "Script" / "GUI")
+    (root / backup.INDEX_NAME).write_text(
+        '{"present": ["Data/Script/GUI"], "absent": []}', encoding="utf-8")
+    _patch_live(game)
+    assert preflight.check(game).ok
+
+
+@needs_backup
+def test_a_backup_holding_patched_scripts_is_refused(tmp_path, pristine_bytes):
+    """The failed dev-folder run left exactly this: a backup that captured
+    already-patched scripts as if they were the originals."""
+    from installer import backup
+    game = _scripts_game(tmp_path, pristine_bytes)
+    _patch_live(game)
+    root = backup.backup_root(game)
+    shutil.copytree(game / "Data" / "Script" / "GUI", root / "Data" / "Script" / "GUI")
+    (root / backup.INDEX_NAME).write_text(
+        '{"present": ["Data/Script/GUI"], "absent": []}', encoding="utf-8")
+    assert not preflight.check(game).ok

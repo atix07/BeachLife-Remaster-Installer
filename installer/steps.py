@@ -66,6 +66,23 @@ class Options:
     controls: bool = True
     cursors: bool = True
     wrapper: bool = True
+    # BeachLife.ini [Video] HudScale: a HUD_SCALES key, or None to keep the
+    # player's value (adding `auto` when there is none).
+    hud_scale: str | None = None
+    # DDrawCompat's DisplayFilter: a DISPLAY_FILTERS key.
+    display_filter: str = "smooth"
+
+
+# HudScale is a CEILING on the tier the resolution picks (1x below 1920x1080,
+# 1.25x from it, 1.75x from 2560x1440; docs hud.md), never a floor. So 1.75
+# would behave exactly like auto and is not offered. Value -> label.
+HUD_SCALES = {"auto": "Auto", "1.25": "Up to 1.25x", "1": "Classic (1x)"}
+
+# DDrawCompat's upscale shader; "smooth" is the shipped value.
+DISPLAY_FILTERS = {"smooth": "bilinear(50)", "sharp": "bicubic",
+                   "pixel": "integer"}
+FILTER_LABELS = {"smooth": "Smooth", "sharp": "Sharp",
+                 "pixel": "Pixel-perfect"}
 
 
 @dataclass
@@ -330,7 +347,10 @@ def _config_writer(game_dir, payload_dir, options, edition=ENGLISH):
             # would point it at a text_uk.ble it does not have.
             set_language(ini, edition.index)
         set_resolution(ini, options.resolution)
-        set_hud_scale(ini)
+        set_hud_scale(ini, options.hud_scale)
+        if options.display_filter != "smooth":
+            set_display_filter(game_dir_p / "DDrawCompat-BeachLife.ini",
+                               options.display_filter)
     return run
 
 
@@ -370,12 +390,16 @@ def set_resolution(ini_path, resolution) -> None:
     path.write_bytes(("\r\n".join(out) + "\r\n").encode("latin-1"))
 
 
-def set_hud_scale(ini_path) -> None:
-    """Add `HudScale=auto` to [Video] when the key is absent.
+def set_hud_scale(ini_path, value: str | None = None) -> None:
+    """Write `HudScale` in [Video].
 
-    A value the player set is never overwritten. Same binary / CRLF handling
-    as `set_resolution`.
+    With no value: add `HudScale=auto` when the key is absent, and never
+    touch a value the player set. With a value (a HUD_SCALES key, the
+    player's choice in the installer): replace the key, or add it. Same
+    binary / CRLF handling as `set_resolution`.
     """
+    if value is not None and value not in HUD_SCALES:
+        raise ValueError(f"unknown HUD scale {value!r}")
     path = Path(ini_path)
     lines = path.read_bytes().decode("latin-1").splitlines()
     section, last_video = None, None
@@ -387,14 +411,62 @@ def set_hud_scale(ini_path) -> None:
                 last_video = i
         elif section == "[video]":
             if stripped.startswith("hudscale"):
+                if value is None:
+                    return
+                lines[i] = f"HudScale={value}"
+                path.write_bytes(("\r\n".join(lines) + "\r\n").encode("latin-1"))
                 return
             if stripped:
                 last_video = i
+    entry = f"HudScale={value or 'auto'}"
     if last_video is None:
-        lines += ["[Video]", "HudScale=auto"]
+        lines += ["[Video]", entry]
     else:
-        lines.insert(last_video + 1, "HudScale=auto")
+        lines.insert(last_video + 1, entry)
     path.write_bytes(("\r\n".join(lines) + "\r\n").encode("latin-1"))
+
+
+def read_hud_scale(ini_path) -> str | None:
+    """The HUD_SCALES key the game would act on for this INI's [Video]
+    HudScale, or None when the key (or the file) is absent.
+
+    Mirrors the exe's exact match (docs hud.md): after Windows' own trimming,
+    `1` is classic, `1.25` and the first build's `1.5` cap at 1.25x, and
+    everything else -- `1.75`, `2`, `auto`, `1.250`, `1.50` -- is auto.
+    """
+    try:
+        lines = Path(ini_path).read_bytes().decode("latin-1").splitlines()
+    except OSError:
+        return None
+    section = None
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            section = stripped.lower()
+        elif section == "[video]" and "=" in stripped:
+            key, val = stripped.split("=", 1)
+            if key.strip().lower() == "hudscale":
+                val = val.strip().strip('"').strip("'")
+                return {"1": "1", "1.25": "1.25", "1.5": "1.25"}.get(val, "auto")
+    return None
+
+
+def set_display_filter(ini_path, key: str) -> None:
+    """Rewrite the DDrawCompat ini's one uncommented `DisplayFilter =` line
+    to the DISPLAY_FILTERS value for `key`. Every other byte is kept."""
+    value = DISPLAY_FILTERS[key]
+    path = Path(ini_path)
+    data = path.read_bytes()
+    lines = data.split(b"\n")
+    hits = [i for i, ln in enumerate(lines)
+            if ln.lstrip().startswith(b"DisplayFilter")]
+    if len(hits) != 1:
+        raise ValueError(f"{path.name}: expected one DisplayFilter line, "
+                         f"found {len(hits)}")
+    i = hits[0]
+    cr = b"\r" if lines[i].endswith(b"\r") else b""
+    lines[i] = f"DisplayFilter = {value}".encode("ascii") + cr
+    path.write_bytes(b"\n".join(lines))
 
 
 def set_language(ini_path, index) -> None:

@@ -78,6 +78,24 @@ DirectDraw games get on Windows 10 and 11.
 
 </td>
 </tr>
+<tr>
+<td valign="top">
+
+### 🔭 Zoom all the way out <sup>new in 1.2</sup>
+The furthest zoom level now works on wide screens too. The island sits in
+the middle, and the sea carries on past the edge of the map, shaded so you
+can see where your resort ends.
+
+</td>
+<td valign="top">
+
+### 🧭 A HUD that fits your screen <sup>new in 1.2</sup>
+The in-game toolbar, panels and text grow with your resolution: **1.25×** at
+1920×1080 and **1.75×** at 2560×1440. Prefer it smaller? Pick a size in the
+installer.
+
+</td>
+</tr>
 </table>
 
 ## 📸 Before and after
@@ -122,8 +140,13 @@ DirectDraw games get on Windows 10 and 11.
    unzip it anywhere, and run **`BeachLifeRemaster.exe`**.
 3. Click **Yes** when Windows asks for permission — the game usually lives in
    `Program Files`, and nothing can change files there without it.
-4. Choose the folder that contains **`BeachLife.exe`**.
-5. Pick your resolution and press **Install**.
+4. The installer finds your game by itself in most cases. If it doesn't,
+   click **Game folder** and choose the folder that contains
+   **`BeachLife.exe`**.
+5. Press **Install mod**, or first open **Options** to pick your resolution,
+   the HUD size and the picture scaling.
+
+<p align="center"><img src="docs/images/installer.webp" alt="The installer's main screen" width="80%"></p>
 
 That's it — launch the game and play. 🎉
 
@@ -148,7 +171,7 @@ original layout stays exactly as it was.
 
 ## ↩️ How to uninstall
 
-Run the installer again and press **Restore original**. Everything goes back to
+Run the installer again and press **Uninstall mod**. Everything goes back to
 how it was, including removing `ddraw.dll` and the folders the install created.
 
 ## ❓ Common problems
@@ -239,12 +262,28 @@ It's the folder containing `BeachLife.exe` — usually
 </details>
 
 <details>
-<summary><b>Why isn't the in-game toolbar bigger?</b></summary>
+<summary><b>The HUD is too big (or too small)</b></summary>
 
 <br>
 
-On purpose. At 1920×1080 it's already the right size, and making it bigger
-without bigger text just makes it bigger, not easier to read.
+In the installer's **Options**, **HUD size** sets the largest size the HUD may
+use. **Auto** (the default) gives 1× below 1920×1080, 1.25× at 1920×1080 and
+1.75× at 2560×1440. **Up to 1.25×** and **Classic (1×)** keep it smaller. You
+can also set `HudScale=` under `[Video]` in `BeachLife.ini` to `auto`, `1.25`
+or `1`, with the game closed: the game rewrites that file when it exits.
+
+</details>
+
+<details>
+<summary><b>The picture looks soft (or I want it sharper)</b></summary>
+
+<br>
+
+When your screen isn't the resolution the game runs at, DDrawCompat scales the
+picture to fit. In the installer's **Options**, **Picture scaling** chooses
+how: **Smooth** (the default), **Sharp**, or **Pixel-perfect**, which never
+blurs but leaves black borders unless your screen is an exact multiple of the
+game's resolution.
 
 </details>
 
@@ -267,6 +306,7 @@ BeachLifeRemaster.exe --game-dir "C:\Games\Beach Life"
 BeachLifeRemaster.exe --game-dir "..." --check          # report only, writes nothing
 BeachLifeRemaster.exe --game-dir "..." --restore
 BeachLifeRemaster.exe --game-dir "..." --res 2560x1440 --no-wrapper
+BeachLifeRemaster.exe --game-dir "..." --hud-scale 1.25 --scaling sharp
 BeachLifeRemaster.exe --game-dir "..." --log-file install.log
 ```
 
@@ -277,6 +317,8 @@ BeachLifeRemaster.exe --game-dir "..." --log-file install.log
 | `--no-controls` | keep the original keys only — no WASD/QE/123 |
 | `--no-cursors` | keep the original 32 px mouse cursors |
 | `--no-wrapper` | don't install `ddraw.dll` (DDrawCompat) |
+| `--hud-scale` | the largest in-game HUD size: `auto`, `1.25` or `1`. Left out: the value `BeachLife.ini` had before the remaster was installed, else `auto` |
+| `--scaling` | how the picture is scaled to your screen: `smooth` (default), `sharp` or `pixel` |
 | `--restore` | undo a previous install and exit |
 | `--check` | report what would happen, writing nothing |
 | `--log-file` | also write the log to a file |
@@ -294,7 +336,7 @@ output — and the right thing to attach to a bug report.
 
 ```
 pip install -r requirements-dev.txt
-python -m pytest                                    # 214 tests
+python -m pytest                                    # about 1300 tests
 python tools/build_payload.py
 python -m PyInstaller --clean --noconfirm BeachLifeRemaster.spec
 python tools/build_release.py                       # prints the md5 to publish
@@ -311,7 +353,7 @@ scripts/     the toolchain -- these do the actual work, driven unmodified
 tools/       build the payload, author the script patches, cut a release
 assets/      what ships: 21 screens, 2 charts, ddraw.dll, 2 ini files
 docs/        the pictures on this page
-tests/       214 fast, 7 slow (`-m slow`)
+tests/       about 1300 fast, 13 slow (`-m slow`)
 ```
 
 Three things in this build are load-bearing and should not be tidied away:

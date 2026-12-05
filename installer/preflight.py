@@ -209,6 +209,34 @@ def _unsupported_edition(game_dir, edition, evidence, problems) -> Report:
     return r
 
 
+def scripts_to_patch(game_dir) -> Path:
+    """The menu scripts the install will patch. When an installer backup
+    exists the install restores it first, so its copies count, not the live
+    ones (which are the remaster's own after an install)."""
+    from installer import backup
+    saved = backup.backup_root(game_dir) / editions.GUI_DIR
+    if backup.exists(game_dir) and saved.is_dir():
+        return saved
+    return Path(game_dir) / editions.GUI_DIR
+
+
+def _scripts_modified(game_dir, edition, problems) -> Report:
+    """Menu scripts already changed, with no stock copy to start from."""
+    exe = Path(game_dir) / EXE_NAME
+    r = Report(State.PATCHED_NO_BACKUP, str(game_dir), str(exe),
+               md5_of(exe), exe.stat().st_size, version_hint(exe),
+               edition.name)
+    r.messages.append(
+        "This folder's menu scripts have already been changed, and the "
+        "installer has no backup of the original ones, so it cannot patch "
+        "them safely. Nothing has been changed.")
+    r.messages.extend("  " + p for p in problems)
+    r.messages.append(
+        "Put back the game's original files in Data\\Script\\GUI (or "
+        "reinstall the game), then run the installer again.")
+    return r
+
+
 def default_scripts_dir(patch_dir=None) -> Path:
     """Where the toolchain is: beside the `.ble` patches in a payload (the
     frozen installer's, or one runner.install passes), else the source tree's
@@ -244,14 +272,24 @@ def check_hud_scripts(game_dir, scripts_dir=None) -> list[str]:
         dims = M.sprite_dims(M.B.Archive(p["hdr"], p["dat"]))
     except Exception:                                  # noqa: BLE001
         return []
+    # Only the generator's designed refusals (ValueError) refuse the folder.
+    # Anything else -- a script that cannot be read, an error inside the
+    # generator -- is not this dry run's to judge: the install's own
+    # make_hud_tier step meets it, reports it and rolls back. Nothing may
+    # escape from here: the GUI runs preflight on the Tk thread.
     problems = []
     for name in stock:
-        data = (gui / name).read_bytes()
+        try:
+            data = (gui / name).read_bytes()
+        except Exception:                              # noqa: BLE001
+            continue
         for tier in sorted(M.T.TIERS):
             try:
                 M.scale_hud.make_tier_script(data, tier, dims)
             except ValueError as exc:
                 problems.append(f"{name}, the {M.T.TIERS[tier]}x HUD: {exc}")
+            except Exception:                          # noqa: BLE001
+                pass
     return problems
 
 
@@ -371,13 +409,18 @@ def check(game_dir, patch_dir=None) -> Report:
                 f"{evidence}, which selects the {edition.name} text.")
         return r
 
-    notes = []
-    if not edition.is_english:
-        problems, notes = editions.check_scripts(
-            game_dir, edition,
-            patch_dir if patch_dir is not None else default_patch_dir())
-        if problems:
-            return _unsupported_edition(game_dir, edition, evidence, problems)
+    # Every edition's script patches are dry-run, against the scripts the
+    # install will really patch. English included: a folder whose scripts are
+    # already patched, with no installer backup of the stock ones, used to
+    # pass here and fail at step 7, after the exe was rebuilt.
+    problems, notes = editions.check_scripts(
+        game_dir, edition,
+        patch_dir if patch_dir is not None else default_patch_dir(),
+        gui_dir=scripts_to_patch(game_dir), require=not edition.is_english)
+    if problems:
+        if edition.is_english:
+            return _scripts_modified(game_dir, edition, problems)
+        return _unsupported_edition(game_dir, edition, evidence, problems)
 
     hud = check_hud_scripts(game_dir, default_scripts_dir(patch_dir))
     if hud:
