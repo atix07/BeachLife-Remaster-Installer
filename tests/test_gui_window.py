@@ -11,17 +11,12 @@ import tkinter as tk
 import pytest
 
 from installer import gui, preflight, steps
+from installer import gui_widgets as W
 
 
-@pytest.fixture(scope="module")
-def root():
-    try:
-        r = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"no display: {exc}")
-    r.withdraw()
-    yield r
-    r.destroy()
+@pytest.fixture
+def root(tk_root):
+    return tk_root
 
 
 @pytest.fixture
@@ -266,7 +261,7 @@ def test_log_reaches_details(win):
     win.drain()
     win.toggle_details()
     assert win.details_open
-    assert "hello" in win.details_text.get("1.0", "end")
+    assert "hello" in win.canvas.itemcget(win.log_text_id, "text")
     win.back()
     assert not win.details_open
 
@@ -341,3 +336,95 @@ def test_launcher_runs_system_programs_by_full_path(tmp_path, monkeypatch):
     for exe, name in zip(seen, ("powershell.exe", "explorer.exe")):
         assert os.path.isabs(exe) and exe.lower().startswith(windows)
         assert exe.lower().endswith(name)
+
+
+# --- the deferred minors of the v1.2 final review ---------------------------
+
+def test_back_after_a_failure_keeps_the_hud_choice(ready):
+    """BACK re-checks the folder quietly; it must not reset what the player
+    picked from the INI the rollback put back (deferred minor 5)."""
+    win, seen = ready
+    seen["result"] = False
+    win.hud_scale_var.set("Classic (1x)")
+    win.display_filter_var.set("Sharp")
+    win.install()
+    assert pump(win, lambda: win.screen == "failed")
+    win.back()
+    assert win.hud_scale_var.get() == "Classic (1x)"
+    assert win.display_filter_var.get() == "Sharp"
+
+
+def test_the_open_log_covers_what_is_under_it(win, monkeypatch):
+    """Details over the finish screen: PLAY must not be reachable by mouse or
+    keyboard while it is hidden (deferred minor 6)."""
+    launched = []
+    monkeypatch.setattr(gui, "launch_as_player", lambda *a: launched.append(a))
+    win.show_done("Install")
+    play = win.named["PLAY BEACH LIFE"]
+    x0, y0, x1, y1 = play.box
+    hit = W._HitMap.of(win.canvas)
+    win.toggle_details()
+    assert hit.at((x0 + x1) // 2, (y0 + y1) // 2) is None
+    for _ in range(len(win.focusables) + 1):
+        win.move_focus(+1)
+        assert win.focused is not play
+    win._set_focus(play)             # even if focus is left on it
+    win.activate()
+    assert launched == [] and win.root.winfo_exists()
+    win.toggle_details()
+    assert hit.at((x0 + x1) // 2, (y0 + y1) // 2) is play
+
+
+def test_keyboard_focus_clears_the_mouse_hover(win):
+    """One yellow row at a time (deferred minor 7)."""
+    win.show_options()
+    hit = W._HitMap.of(win.canvas)
+    back = win.named["BACK"]
+    hit._set(back)
+    win.move_focus(+1)
+    assert not back.hovering
+    assert win.canvas.itemcget(back.text_id, "fill") == W.WHITE
+
+
+def test_scaling_preselects_from_the_ddraw_ini(win, tmp_path):
+    """A reinstall shows the scaling the player chose last time (minor 8)."""
+    (tmp_path / "DDrawCompat-BeachLife.ini").write_bytes(b"DisplayFilter = integer\r\n")
+    win.run_preflight()
+    assert win.display_filter_var.get() == "Pixel-perfect"
+
+
+def test_scaling_is_not_written_without_ddrawcompat(ready):
+    """Greyed means it does not apply: the shipped value is kept (minor 8)."""
+    win, seen = ready
+    win.display_filter_var.set("Sharp")
+    win.wrapper_var.set(False)
+    win.install()
+    assert pump(win, lambda: win.screen == "done")
+    assert seen["options"].display_filter == "smooth"
+
+
+def test_status_has_a_dot_in_its_colour(win):
+    """The status line carries an icon, as the design asked (minor 10)."""
+    assert win.canvas.itemcget(win.status_dot, "fill") == W.RED
+
+
+def test_the_log_panel_shows_the_art_through_it(win):
+    """A see-through panel: the log is drawn over a darkened copy of the
+    backdrop, not in an opaque box (minor 10)."""
+    win.log("hello")
+    win.drain()
+    win.toggle_details()
+    kinds = {win.canvas.type(i) for i in win.canvas.find_withtag("details")}
+    assert "image" in kinds
+    assert "hello" in win.canvas.itemcget(win.log_text_id, "text")
+
+
+def test_the_log_scrolls_back(win):
+    for i in range(300):
+        win.log(f"line {i}")
+    win.drain()
+    win.toggle_details()
+    shown = win.canvas.itemcget(win.log_text_id, "text")
+    assert "line 299" in shown and "line 0\n" not in shown
+    win.scroll_log(+400)
+    assert "line 0" in win.canvas.itemcget(win.log_text_id, "text")

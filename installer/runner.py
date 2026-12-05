@@ -218,7 +218,9 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
         options={"resolution": options.resolution,
                  "controls": options.controls,
                  "cursors": options.cursors,
-                 "wrapper": options.wrapper},
+                 "wrapper": options.wrapper,
+                 "hud_scale": options.hud_scale,
+                 "display_filter": options.display_filter},
         dat_appended=True,
         files=list(backup.BACKED_UP)))
     log("Done.")

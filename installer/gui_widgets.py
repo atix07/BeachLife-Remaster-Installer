@@ -63,6 +63,8 @@ class _HitMap:
 
     def at(self, x, y):
         for w in reversed(self.widgets):
+            if w.covered:                 # under an open panel: out of reach
+                continue
             x0, y0, x1, y1 = w.box
             if x0 <= x <= x1 and y0 <= y <= y1:
                 return w
@@ -109,6 +111,7 @@ class _Widget:
         self.enabled = True
         self.focused = False
         self.hovering = False
+        self.covered = False      # set by the window while a panel hides it
         self.box = (0, 0, 0, 0)
         _HitMap.of(canvas).widgets.append(self)
 

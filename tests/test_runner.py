@@ -632,3 +632,29 @@ def test_cli_passes_the_new_options(tmp_path, monkeypatch):
     seen.clear()
     cli.main(["--game-dir", str(tmp_path), "--payload-dir", str(tmp_path / "payload"), "--quiet"])
     assert seen["o"].hud_scale is None and seen["o"].display_filter == "smooth"
+
+
+@needs_pristine
+def test_the_manifest_records_hud_size_and_scaling(tmp_path, monkeypatch):
+    """Support needs every choice the player made (deferred minor 9)."""
+    game = make_installable(tmp_path)
+    monkeypatch.setattr(steps, "build", lambda *a, **k: [])
+    runner.install(game, make_payload(tmp_path),
+                   steps.Options(hud_scale="1.25", display_filter="sharp"),
+                   quiet, lambda *a: None)
+    got = manifest.read(game).options
+    assert got["hud_scale"] == "1.25" and got["display_filter"] == "sharp"
+
+
+@pytest.mark.parametrize("line, want", [
+    (b"DisplayFilter = bilinear(50)", "smooth"), (b"DisplayFilter = bicubic", "sharp"),
+    (b"DisplayFilter = integer", "pixel"), (b"DisplayFilter=bicubic", "sharp"),
+    (b"DisplayFilter = lanczos(lobes=3)", None)])
+def test_read_display_filter(tmp_path, line, want):
+    ini = tmp_path / "DDrawCompat-BeachLife.ini"
+    ini.write_bytes(b"# DisplayFilter = point\r\n" + line + b"\r\n")
+    assert steps.read_display_filter(ini) == want
+
+
+def test_read_display_filter_absent(tmp_path):
+    assert steps.read_display_filter(tmp_path / "nope.ini") is None

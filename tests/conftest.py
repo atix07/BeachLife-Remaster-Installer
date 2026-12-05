@@ -53,3 +53,18 @@ def pristine_game(tmp_path):
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(biz, dst)
     return game
+
+
+@pytest.fixture(scope="session")
+def tk_root():
+    """ONE Tk interpreter for the whole run. Creating a second one in the
+    same process intermittently fails on Windows ("Can't find a usable
+    tk.tcl"), which skipped the GUI tests as "no display" now and then."""
+    import tkinter as tk
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"no display: {exc}")
+    root.withdraw()
+    yield root
+    root.destroy()

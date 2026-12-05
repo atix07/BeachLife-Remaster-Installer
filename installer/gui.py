@@ -218,10 +218,15 @@ class InstallerWindow:
             root, value=steps.FILTER_LABELS["smooth"])
         self.wrapper_var.trace_add("write", lambda *_: self._sync_scaling())
 
-        self.details_text = tk.Text(
-            self.canvas, wrap="word", state="disabled", bd=0,
-            highlightthickness=0, bg=W.ABYSS, fg="#eaf6ff",
-            insertbackground="#eaf6ff", font=("Consolas", -round(12 * self.s)))
+        # The log is canvas text over a darkened copy of the backdrop, so the
+        # art shows through the panel; a Text widget is always opaque.
+        self.log_font = tkfont.Font(root=root, family="Consolas",
+                                    size=-round(12 * self.s))
+        self.log_scroll = 0          # lines back from the newest
+        self.log_text_id = None
+        self._art_img = None         # the current backdrop, for the panel
+        self._panel = None           # (x0, y0, x1, y1) while Details is open
+        self.canvas.bind("<MouseWheel>", self._wheel, add="+")
 
         for key, call in (("<Up>", lambda: self.move_focus(-1)),
                           ("<Down>", lambda: self.move_focus(+1)),
@@ -260,12 +265,14 @@ class InstallerWindow:
         self.canvas.delete("all")
         self.named, self.focusables, self.focus_index = {}, [], None
         self.details_open = False
-        self.status_id = self.step_id = None
+        self._panel = self.log_text_id = None
+        self.status_id = self.step_id = self.status_dot = None
 
     def _backdrop(self, name, dim=0.0):
         img = gui_art.load(name, size=(self.width, self.height))
         if dim:
             img = gui_art.dimmed(img, dim)
+        self._art_img = img
         key = (name, dim)
         if key not in self._photos:
             self._photos[key] = ImageTk.PhotoImage(img, master=self.root)
@@ -297,6 +304,11 @@ class InstallerWindow:
         return self.focusables[self.focus_index]
 
     def _set_focus(self, widget):
+        # One highlighted row: the keyboard taking focus clears the mouse's.
+        hit = W._HitMap.of(self.canvas)                    # noqa: SLF001
+        if hit.hovered is not None and hit.hovered is not widget:
+            hit.hovered.hover(False)
+            hit.hovered = None
         if self.focused is not None:
             self.focused.focus(False)
         self.focus_index = (self.focusables.index(widget)
@@ -319,14 +331,18 @@ class InstallerWindow:
             -1 if delta > 0 else 0)
         for _ in range(n):
             i = (i + delta) % n
-            if self.focusables[i].enabled:
+            if self._reachable(self.focusables[i]):
                 self._set_focus(self.focusables[i])
                 return
+
+    @staticmethod
+    def _reachable(widget):
+        return widget.enabled and not widget.covered
 
     def _focus_first(self, *names):
         for name in names:
             w = self.named.get(name)
-            if w is not None and w.enabled:
+            if w is not None and self._reachable(w):
                 self._set_focus(w)
                 return
 
@@ -336,7 +352,7 @@ class InstallerWindow:
             w.step(delta)
 
     def activate(self):
-        if self.focused is not None:
+        if self.focused is not None and not self.focused.covered:
             self.focused.invoke()
 
     def back(self):
@@ -366,9 +382,15 @@ class InstallerWindow:
                   rule=False)
         self._row("QUIT", x0, ys[4], width, self.on_close, rule=False)
         self._badge()
+        sy = self.art(MENU_RULES[-1]) + self.px(20)
+        r = self.px(6)
+        dot_y = sy + self.px(9)
+        self.status_dot = self.canvas.create_oval(
+            x0 + 2, dot_y - r, x0 + 2 + 2 * r, dot_y + r,
+            fill=W.WHITE, outline=W.SHADOW, width=2)
         self.status_shadow, self.status_id = W.shadow_text(
-            self.canvas, x0, self.art(MENU_RULES[-1]) + self.px(20), "",
-            self.px(14), anchor="nw", width=self.px(640))
+            self.canvas, x0 + self.px(22), sy, "", self.px(14), anchor="nw",
+            width=self.width // 2 - x0 - self.px(32))   # clear of the log panel
         self._footer()
         self._refresh_main()
         self._focus_first("INSTALL MOD", "folder")
@@ -421,6 +443,7 @@ class InstallerWindow:
             colour = W.GREEN if ok else W.RED
         self.canvas.itemconfigure(self.status_id, text=text, fill=colour)
         self.canvas.itemconfigure(self.status_shadow, text=text)
+        self.canvas.itemconfigure(self.status_dot, fill=colour)
         # INSTALL is the default once there is something to install.
         if self.focused in (None, self.named["folder"]) or not self.focused.enabled:
             self._focus_first("INSTALL MOD", "folder")
@@ -546,6 +569,10 @@ class InstallerWindow:
     def toggle_details(self):
         if self.details_open:
             self.canvas.delete("details")
+            for w in self._widgets:
+                if hasattr(w, "covered"):
+                    w.covered = False
+            self._panel = self.log_text_id = None
             copy = self.named.pop("COPY LOG", None)
             if copy is not None:
                 if copy in self.focusables:
@@ -561,20 +588,69 @@ class InstallerWindow:
             return
         x0, y0 = self.width // 2 + self.px(10), self.px(20)
         x1, y1 = self.width - self.px(20), self.height - self.px(56)
-        self.canvas.create_rectangle(x0 + 3, y0 + 3, x1 + 3, y1 + 3,
-                                     fill=W.SHADOW, outline="",
+        self._panel = (x0, y0, x1, y1)
+        # See-through: the backdrop under the panel, darkened, as its fill.
+        art = self._art_img if self._art_img is not None else gui_art.gradient(
+            (self.width, self.height))
+        glass = gui_art.dimmed(art.crop((x0, y0, x1, y1)), 0.78)
+        self._photos["details"] = ImageTk.PhotoImage(glass, master=self.root)
+        self.canvas.create_image(x0, y0, anchor="nw",
+                                 image=self._photos["details"],
+                                 tags=("details",))
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline=W.WHITE,
                                      tags=("details",))
-        self.canvas.create_rectangle(x0, y0, x1, y1, fill=W.ABYSS,
-                                     outline=W.WHITE, tags=("details",))
         pad = self.px(12)
-        self.canvas.create_window(
-            x0 + pad, y0 + pad, anchor="nw", window=self.details_text,
-            width=x1 - x0 - 2 * pad, height=y1 - y0 - 2 * pad - self.px(34),
-            tags=("details",))
+        self.log_text_id = self.canvas.create_text(
+            x0 + pad, y0 + pad, anchor="nw", width=x1 - x0 - 2 * pad,
+            font=self.log_font, fill="#eaf6ff", text="", tags=("details",))
+        # What the panel hides is out of reach until it closes.
+        for w in self._widgets:
+            if hasattr(w, "covered"):
+                bx0, by0, bx1, by1 = w.box
+                w.covered = bx1 > x0 and bx0 < x1 and by1 > y0 and by0 < y1
         self._row("COPY LOG", x0 + pad, y1 - self.px(24), self.px(140),
                   self.copy_log, size=13, rule=False)
         self.details_open = True
-        self.details_text.see("end")
+        self.log_scroll = 0
+        self._render_log()
+        if self.focused is None or self.focused.covered:
+            self._set_focus(self.named["COPY LOG"])
+
+    def _render_log(self):
+        """As many of the newest lines (less `log_scroll`) as fit."""
+        if self.log_text_id is None:
+            return
+        room = self._log_room()
+        end = len(self.log_lines) - self.log_scroll
+        start = max(0, end - room // max(1, self.log_font.metrics("linespace")))
+        while True:
+            self.canvas.itemconfigure(
+                self.log_text_id, text="\n".join(self.log_lines[start:end]))
+            bx = self.canvas.bbox(self.log_text_id)
+            if not bx or bx[3] - bx[1] <= room or start >= end - 1:
+                return
+            start += 1
+
+    def _log_room(self):
+        x0, y0, x1, y1 = self._panel
+        return y1 - y0 - 2 * self.px(12) - self.px(34)
+
+    def scroll_log(self, lines):
+        """Positive goes back in time. Clamped so the furthest back still
+        fills the panel from the first line."""
+        if self._panel is None:
+            return
+        page = max(1, self._log_room() // max(1, self.log_font.metrics("linespace")))
+        top = max(0, len(self.log_lines) - page)
+        self.log_scroll = max(0, min(top, self.log_scroll + lines))
+        self._render_log()
+
+    def _wheel(self, e):
+        if self._panel is None:
+            return
+        x0, y0, x1, y1 = self._panel
+        if x0 <= e.x <= x1 and y0 <= e.y <= y1:
+            self.scroll_log(+3 if e.delta > 0 else -3)
 
     def copy_log(self):
         self.root.clipboard_clear()
@@ -613,10 +689,10 @@ class InstallerWindow:
 
     def _append_log(self, line):
         self.log_lines.append(line)
-        self.details_text.configure(state="normal")
-        self.details_text.insert("end", line + "\n")
-        self.details_text.see("end")
-        self.details_text.configure(state="disabled")
+        if self.details_open:
+            if self.log_scroll:
+                self.log_scroll += 1     # reading back: keep the same lines
+            self._render_log()
 
     def finish(self, ok, what):
         if ok:
@@ -655,8 +731,14 @@ class InstallerWindow:
         if not quiet:
             for message in report.messages:
                 self.log(message)
-        hud = steps.read_hud_scale(Path(game) / "BeachLife.ini") or "auto"
-        self.hud_scale_var.set(steps.HUD_SCALES[hud])
+            # The folder's current choices, shown when it is chosen. Not on a
+            # quiet re-check (after an install, an uninstall, BACK): that
+            # would undo what the player just picked.
+            hud = steps.read_hud_scale(Path(game) / "BeachLife.ini") or "auto"
+            self.hud_scale_var.set(steps.HUD_SCALES[hud])
+            scaling = steps.read_display_filter(
+                Path(game) / "DDrawCompat-BeachLife.ini") or "smooth"
+            self.display_filter_var.set(steps.FILTER_LABELS[scaling])
         try:
             self.can_restore = backup.exists(game)
         except OSError:
@@ -690,7 +772,10 @@ class InstallerWindow:
             cursors=self.cursors_var.get(),
             wrapper=self.wrapper_var.get(),
             hud_scale=hud.get(self.hud_scale_var.get(), "auto"),
-            display_filter=scaling.get(self.display_filter_var.get(), "smooth"))
+            # Greyed without DDrawCompat: its setting does not apply, and the
+            # copied ini keeps the shipped value.
+            display_filter=(scaling.get(self.display_filter_var.get(), "smooth")
+                            if self.wrapper_var.get() else "smooth"))
         game = self._game()
         payload = cli.default_payload_dir()
 

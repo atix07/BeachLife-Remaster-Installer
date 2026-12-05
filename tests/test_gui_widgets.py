@@ -7,15 +7,9 @@ import pytest
 from installer import gui_widgets as W
 
 
-@pytest.fixture(scope="module")
-def root():
-    try:
-        r = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"no display: {exc}")
-    r.withdraw()
-    yield r
-    r.destroy()
+@pytest.fixture
+def root(tk_root):
+    return tk_root
 
 
 @pytest.fixture

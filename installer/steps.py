@@ -451,6 +451,21 @@ def read_hud_scale(ini_path) -> str | None:
     return None
 
 
+def read_display_filter(ini_path) -> str | None:
+    """The DISPLAY_FILTERS key the DDrawCompat ini's uncommented
+    `DisplayFilter` line names, or None (no file, no line, another value)."""
+    try:
+        lines = Path(ini_path).read_bytes().decode("latin-1").splitlines()
+    except OSError:
+        return None
+    keys = {v: k for k, v in DISPLAY_FILTERS.items()}
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("DisplayFilter") and "=" in stripped:
+            return keys.get(stripped.split("=", 1)[1].strip())
+    return None
+
+
 def set_display_filter(ini_path, key: str) -> None:
     """Rewrite the DDrawCompat ini's one uncommented `DisplayFilter =` line
     to the DISPLAY_FILTERS value for `key`. Every other byte is kept."""
