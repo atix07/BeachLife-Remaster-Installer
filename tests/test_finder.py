@@ -107,3 +107,15 @@ def test_real_registry_does_not_raise():
 
 def test_likely_dirs_are_the_usual_places():
     assert any("Program Files (x86)" in d for d in finder.LIKELY_DIRS)
+
+
+def test_only_admin_written_places_are_found_without_asking(tmp_path, monkeypatch):
+    """The installer runs elevated. A folder anyone can create (C:\Games,
+    C:\Beach Life) is never pre-selected; it only seeds the folder picker.
+    The registry (HKLM, written by the game's setup as administrator) and
+    Program Files are trusted (security review of v1.2)."""
+    assert all(d.lower().startswith(r"c:\program files") for d in finder.AUTO_DIRS)
+    trusted, planted = game(tmp_path, "trusted"), game(tmp_path, "planted")
+    monkeypatch.setattr(finder, "AUTO_DIRS", [str(trusted)])
+    monkeypatch.setattr(finder, "LIKELY_DIRS", [str(planted), str(trusted)])
+    assert finder.find_game_dirs(reg=FakeReg({})) == [trusted]

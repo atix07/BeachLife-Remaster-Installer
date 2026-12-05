@@ -22,11 +22,17 @@ UNINSTALL = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
 NAMES = re.compile(r"beach life|virtual resort", re.IGNORECASE)
 VIEWS = ("32", "64")
 
-# Where the game usually ends up.
-LIKELY_DIRS = [
+# Where the game usually ends up, under Program Files: only an administrator
+# can create these, so a game found there is pre-selected. The installer runs
+# elevated, and a folder anyone can create (C:\Games, C:\Beach Life) must not
+# be chosen without the player picking it.
+AUTO_DIRS = [
     r"C:\Program Files (x86)\Deep Red Games\Beach Life",
     r"C:\Program Files (x86)\Eidos Interactive\Beach Life",
     r"C:\Program Files (x86)\Eidos\Beach Life",
+]
+# Where the folder picker opens when nothing was found: suggestions only.
+LIKELY_DIRS = AUTO_DIRS + [
     r"C:\Games\Beach Life",
     r"C:\Beach Life",
 ]
@@ -74,12 +80,13 @@ def _candidates(reg):
 
 
 def find_game_dirs(reg=None, likely=None) -> list[Path]:
-    """Folders holding a BeachLife.exe: registry first, then `likely`.
-    Deduplicated, in order. Never raises."""
+    """Folders holding a BeachLife.exe: the registry (HKLM, written by the
+    game's setup as administrator) first, then `likely` (by default the
+    Program Files folders, AUTO_DIRS). Deduplicated, in order. Never raises."""
     if reg is None:
         reg = _WinReg() if winreg is not None else None
     raw = list(_candidates(reg)) if reg is not None else []
-    raw += list(LIKELY_DIRS if likely is None else likely)
+    raw += list(AUTO_DIRS if likely is None else likely)
     found, seen = [], set()
     for entry in raw:
         if not entry:

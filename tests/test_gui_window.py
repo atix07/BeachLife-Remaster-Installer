@@ -320,3 +320,24 @@ def test_it_says_it_installs_a_mod(win):
 
 def test_resolution_note_says_it_can_change_in_game():
     assert "in the game" in gui.RES_NOTE and "any time" in gui.RES_NOTE
+
+
+def test_launcher_runs_system_programs_by_full_path(tmp_path, monkeypatch):
+    """Elevated, a bare "powershell.exe" is looked up in the installer's own
+    folder first; both programs come from the Windows folder by full path
+    (security review of v1.2)."""
+    import os
+    seen = []
+
+    def run(args, **k):
+        seen.append(args[0])
+        (tmp_path / "BeachLifeRemaster-play.lnk").write_bytes(b"x")
+    monkeypatch.setattr(gui.subprocess, "run", run)
+    monkeypatch.setattr(gui.subprocess, "Popen", lambda args, **k: seen.append(args[0]))
+    monkeypatch.setattr(gui.tempfile, "gettempdir", lambda: str(tmp_path))
+    gui.launch_as_player(tmp_path / "BeachLife.exe", tmp_path)
+    windows = gui.windows_dir().lower()
+    assert len(seen) == 2
+    for exe, name in zip(seen, ("powershell.exe", "explorer.exe")):
+        assert os.path.isabs(exe) and exe.lower().startswith(windows)
+        assert exe.lower().endswith(name)

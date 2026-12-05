@@ -117,6 +117,24 @@ _SHORTCUT_PS = (
     "$s.Save()")
 
 
+def windows_dir() -> str:
+    """The Windows folder, from the API rather than the environment."""
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.kernel32.GetWindowsDirectoryW(buf, 260):
+            return buf.value
+    except (AttributeError, OSError):
+        pass
+    return r"C:\Windows"
+
+
+def _system_program(*parts) -> str:
+    """A Windows program by full path. Elevated, a bare name would be looked
+    up in this installer's own folder first."""
+    return os.path.join(windows_dir(), *parts)
+
+
 def launch_as_player(exe, cwd) -> None:
     """Start `exe` in folder `cwd` as the signed-in player, not elevated.
 
@@ -137,13 +155,14 @@ def launch_as_player(exe, cwd) -> None:
         if lnk.exists():
             lnk.unlink()
         subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-             _SHORTCUT_PS],
+            [_system_program("System32", "WindowsPowerShell", "v1.0",
+                             "powershell.exe"),
+             "-NoProfile", "-NonInteractive", "-Command", _SHORTCUT_PS],
             env=env, check=True, timeout=30, capture_output=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if not lnk.is_file():
             raise OSError("the shortcut was not written")
-        subprocess.Popen(["explorer.exe", str(lnk)])
+        subprocess.Popen([_system_program("explorer.exe"), str(lnk)])
     except Exception:                                  # noqa: BLE001
         subprocess.Popen([str(exe)], cwd=str(cwd))
 
