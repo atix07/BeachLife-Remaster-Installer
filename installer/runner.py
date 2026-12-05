@@ -131,6 +131,24 @@ def run_tool(script_name, argv, game_dir, scripts_dir, log=None):
         raise RuntimeError(f"{script_name} returned {rc}")
 
 
+def _clear_radar_cache(payload_dir, log):
+    """Remove make_hud_tier's minimap cache (radar_art.CACHE_DIR, about 75 MB
+    in the temp folder). It only speeds up the make_hud_tier runs of one
+    install. radar_art is loaded under a private name and not registered in
+    sys.modules, so nothing that imports it later is affected. A failure here
+    only leaves the cache, never fails the install."""
+    path = Path(payload_dir) / "scripts" / "radar_art.py"
+    try:
+        spec = importlib.util.spec_from_file_location("_remaster_radar_art", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        freed = module.clear_cache()
+    except Exception:                                  # noqa: BLE001
+        return
+    if freed:
+        log(f"Removed the minimap cache ({freed // 2 ** 20} MB in the temp folder).")
+
+
 def install(game_dir, payload_dir, options, log, progress) -> bool:
     """Install the remaster. Returns False and rolls back on any failure."""
     game_dir, payload_dir = Path(game_dir), Path(payload_dir)
@@ -187,7 +205,10 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
                 log(f"ROLLBACK FAILED: {rollback_error}")
                 log(f"Restore by hand from {backup.backup_root(game_dir)}, "
                     f"or reinstall the game.")
+            _clear_radar_cache(payload_dir, log)
             return False
+
+    _clear_radar_cache(payload_dir, log)
 
     manifest.write(game_dir, manifest.Manifest(
         version=REMASTER_VERSION,

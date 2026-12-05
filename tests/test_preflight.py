@@ -327,3 +327,66 @@ def test_an_unwritable_folder_blocks_the_install(tmp_path, pristine_bytes, monke
     assert any("administrator" in m.lower() for m in r.messages)
     assert any("v1.1" in m for m in r.messages), (
         "it should still say the build was recognised")
+
+
+# --- the in-game HUD script (m2) --------------------------------------------
+# make_hud_tier rebuilds GUI15 / GUI20 (and GUI_Polish15 / 20) from the
+# folder's own stock HUD scripts at step 41 of 44. A script the generator or
+# the parser model rejects used to be found only there, and the whole install
+# rolled back. Preflight now runs the same generator in memory first.
+
+def _hud_game(tmp_path, pristine_bytes, name="GUI.ble", edit=None):
+    from paths import GAME_BACKUP
+    game = make_game_dir(tmp_path, pristine_bytes)
+    shutil.copy2(GAME_BACKUP / "Sprites" / "BLSprite.hdr",
+                 game / "Data" / "Sprites" / "BLSprite.hdr")
+    raw = (GAME_BACKUP / "Script" / "GUI" / "GUI.ble").read_bytes()
+    if edit:
+        text = bytes(b ^ 0xFF for b in raw).decode("latin-1")
+        assert edit[0] in text
+        raw = bytes(b ^ 0xFF for b in text.replace(*edit).encode("latin-1"))
+    (game / "Data" / "Script" / "GUI" / name).write_bytes(raw)
+    return game
+
+
+needs_backup = pytest.mark.skipif(
+    not (GAME_ROOT / "modding" / "backup" / "Script" / "GUI" / "GUI.ble").is_file(),
+    reason="no development backup of the stock scripts")
+
+# TowerInfo's lifeguard RadioGroup made too short for its buttons: the tier
+# generator's parser check refuses it (as in test_scale_hud_tiers).
+SHORT_GROUP = ("RadioGroup(341, 121, 419, 172, STAFF_BEACH_OPEN",
+               "RadioGroup(341, 121, 419, 150, STAFF_BEACH_OPEN")
+
+
+@needs_backup
+@pytest.mark.parametrize("name", ["GUI.ble", "GUI_Polish.ble"])
+def test_a_hud_script_the_tier_generator_rejects_is_refused(tmp_path, pristine_bytes, name):
+    game = _hud_game(tmp_path, pristine_bytes, name, SHORT_GROUP)
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNSUPPORTED_EDITION and not r.ok
+    joined = " ".join(r.messages)
+    assert name in joined and "HUD" in joined and "Nothing has been changed" in joined
+
+
+@needs_backup
+def test_the_stock_hud_script_passes_the_dry_run(tmp_path, pristine_bytes):
+    game = _hud_game(tmp_path, pristine_bytes)
+    assert preflight.check_hud_scripts(game) == []
+    assert preflight.check(game).state is preflight.State.FRESH
+
+
+@needs_backup
+def test_an_unreadable_archive_is_not_the_hud_checks_call(tmp_path, pristine_bytes):
+    """The dry run only judges the scripts; a folder whose archive header it
+    cannot read is left to the rest of the install."""
+    game = _hud_game(tmp_path, pristine_bytes, edit=SHORT_GROUP)
+    (game / "Data" / "Sprites" / "BLSprite.hdr").write_bytes(b"hdr")
+    assert preflight.check_hud_scripts(game) == []
+
+
+@needs_backup
+def test_a_garbage_hud_script_is_refused(tmp_path, pristine_bytes):
+    game = _hud_game(tmp_path, pristine_bytes)
+    (game / "Data" / "Script" / "GUI" / "GUI.ble").write_bytes(b"\x00" * 10)
+    assert preflight.check(game).state is preflight.State.UNSUPPORTED_EDITION

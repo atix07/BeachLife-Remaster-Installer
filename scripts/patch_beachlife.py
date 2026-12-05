@@ -370,7 +370,12 @@ SECTION_CODE_RX = 0x60000020                                 # CODE|EXECUTE|READ
 
 
 def add_section(data, name, size):
-    """Append an executable section of `size` zero bytes; return (file_off, va)."""
+    """Append an executable section of `size` zero bytes; return (file_off, va).
+
+    The new section goes after whatever section is last (.rsrc on the pristine
+    image, .wzoom after --wide-zoom), so sections can be stacked. Refuses a
+    name that is already present, and a file with bytes past its last
+    section (an overlay)."""
     pe = struct.unpack_from("<I", data, 0x3C)[0]
     nsec = struct.unpack_from("<H", data, pe + 6)[0]
     optsz = struct.unpack_from("<H", data, pe + 20)[0]
@@ -387,13 +392,15 @@ def add_section(data, name, size):
         raise ValueError("no room for another section header")
     if any(data[slot:slot + 40]):
         raise ValueError(f"section header slot 0x{slot:X} is not empty")
-    last = table + (nsec - 1) * 40
-    _, last_va, last_rs, last_rp = struct.unpack_from("<4I", data, last + 8)
-    if data[last:last + 8].rstrip(b"\0") != b".rsrc" or len(data) != last_rp + last_rs:
-        raise ValueError("file does not end at the last pristine section "
-                         "(already patched with a new section?)")
     if len(name) > 8:
         raise ValueError("section name longer than 8 bytes")
+    for i in range(nsec):
+        if data[table + i * 40:table + i * 40 + 8].rstrip(b"\0") == name:
+            raise ValueError(f"section {name.decode()} already exists")
+    last = table + (nsec - 1) * 40
+    _, last_va, last_rs, last_rp = struct.unpack_from("<4I", data, last + 8)
+    if len(data) != last_rp + last_rs:
+        raise ValueError("file does not end at its last section's raw data")
 
     def up(v, a):
         return (v + a - 1) // a * a
@@ -2283,6 +2290,2701 @@ def apply_cursors(data, size):
     return True
 
 
+# --------------------------------------------------------------------------
+# --hud-scale: the in-game HUD script follows the resolution
+# --------------------------------------------------------------------------
+#
+# Spec: docs/superpowers/specs/2026-12-04-hud-scale-tiers-design.md, "The getter".
+#
+# Every load of the in-game HUD -- entering the game, re-entering it, and the
+# live reload after an Options resolution change -- asks the in-game screen's
+# GetScriptName, vtable 0x004F4E78 slot +0x18 = 0x004E9CE0, and nothing calls
+# it directly:
+#
+#     mov eax,[0x5BB02C] ; mov ecx,[eax+0x54] ; cmp dword [ecx+0x3C],5
+#     mov eax,"data/script/gui/GUI.PIS" ; jne +5
+#     mov eax,"data/script/gui/GUI_Polish.PIS" ; ret
+#
+# Its head becomes a jmp to a stub in .text's tail padding that returns one of
+# six names, GUI[_Polish][15|20].PIS. [[0x5BB02C]+0x54] is the settings object:
+# Settings::SetResolution 0x004E6960 writes width +0x2C / height +0x30 before
+# every HUD load, +0x3C is the language, and +4 is the INI path the settings
+# constructor builds (GetCurrentDirectoryA + "\" + "BeachLife.ini", 0x004E6445
+# .. 0x004E651B) and the INI loader 0x004E7C40 passes as lpFileName. The stub
+# passes that same pointer, so it reads the game's own BeachLife.ini by full
+# path, never a relative name (which GetPrivateProfileString would look up in
+# the Windows directory).
+#
+#   tier  = 20 at >= 2560x1440, 15 at >= 1920x1080, else 0      (hud_tier.tier_for)
+#   cap   = [Video] HudScale: "1" -> 0, "1.25" -> 15, "1.75" -> 20, else 99
+#           (auto); the first build's "1.5" / "2" are kept as aliases of 15 / 20
+#   tier  = min(tier, cap)  -- the override can lower the tier, never raise it
+#
+# HudScale is NOT read by the getter. The game's two settings savers rewrite
+# the whole INI ("wt", then every key the 2002 game knows), and one of them
+# runs in the in-game screen's setup BEFORE the first HUD load, so by then
+# the key is gone (Q1). apply_hud_ini (below) reads it once, right after the
+# startup INI load, into HUD_INI_VALUE, and makes both savers write it back.
+# The getter matches that stored value.
+#
+# Every state dword lives in .data's tail, which is PAST the section's raw
+# data (VirtualSize 0x10F344 > SizeOfRawData 0x8D000): the loader
+# zero-fills it and the file cannot initialise it. So the override cache uses
+# 0 for "not matched yet" and holds cap + 1 once matched (1/16/21/100).
+# HUD_TIER_STATE holds the tier the getter last chose (0/15/20); the sprite
+# and dialog hooks read it.
+#
+# Space: the .text tail is shared (see CAMERA_CAVE_VA). On the shipping build
+# the cave holds camera 0..233, loadbar 256..386, loadscreen 400..483,
+# controls 512..720 and cursors 1024..1186. The stub and its name table take
+# cave+736.., the strings cave+1192..; both slots are asserted zero first.
+HUD_GETTER_VA = 0x004E9CE0
+HUD_GETTER_ORIG = bytes.fromhex("a12cb05b008b485483793c05b8147f58007505b8f47e5800c3")
+HUD_VTABLE_SLOT = 0x004F4E90         # in-game screen vtable 0x004F4E78, +0x18
+HUD_APP_PTR = 0x005BB02C             # [app+0x54] -> the settings object
+HUD_GUI_NAME_VA = 0x00587F14         # "data/script/gui/GUI.PIS"
+HUD_POLISH_NAME_VA = 0x00587EF4      # "data/script/gui/GUI_Polish.PIS"
+HUD_VIDEO_VA = 0x00586B7C            # "Video", the loader's own section name
+GET_PROFILE_STRING_IAT = 0x004F306C  # KERNEL32!GetPrivateProfileStringA
+HUD_TIER_STATE = 0x0060BFF0          # .data tail (zero-filled): 0 / 15 / 20
+HUD_OVERRIDE_STATE = 0x0060BFF4      # .data tail: 0 = not matched yet, else cap + 1
+HUD_INI_VALUE = 0x0060BFE0           # .data tail: [Video] HudScale as read at launch,
+                                     # 8 bytes: up to 7 characters and a NUL
+HUD_INI_STATE = 0x0060BFE8           # .data tail: 0 = not read yet, 1 = read, the
+                                     # key absent, 2 = read, the key present
+HUD_CODE_SLOT, HUD_CODE_END = 736, 1024     # cave offsets: stub + name table
+HUD_STR_SLOT, HUD_STR_END = 1192, 1374      # cave offsets: the strings
+HUD_INI_KEY = "HudScale"
+HUD_INI_ABSENT = b"\x01"             # lpDefault: no line of an INI file can be it
+HUD_INI_BUF = 8
+HUD_TIERS = (15, 20)
+
+
+def _cstr_at(data, va):
+    off = va - 0x400000
+    return bytes(data[off:data.index(b"\0", off)])
+
+
+def build_hud_getter_stub(va, names):
+    """The getter's replacement: returns names[tier_index + 3*polish] in eax.
+    names = six VAs: GUI, GUI15, GUI20, GUI_Polish, GUI_Polish15, GUI_Polish20.
+    Preserves every register but eax and ecx, as the original does (and edx
+    too). The six-pointer table follows the code. The override is the
+    HudScale value apply_hud_ini's load hook stored at launch."""
+    def body(table_va):
+        a = _Asm(va)
+        a.emit("52")                                # push edx
+        a.emit("56")                                # push esi
+        a.emit("a1", HUD_APP_PTR)                   # mov eax,[app]
+        a.emit("8b7054")                            # mov esi,[eax+0x54]  settings
+        a.emit("a1", HUD_OVERRIDE_STATE)            # mov eax,[override cache]
+        a.emit("85c0")                              # test eax,eax
+        a.jcc8(0x75, "have")                        # jnz have: already matched
+        # the 8 bytes GetPrivateProfileStringA wrote at launch (all zero, ""
+        # -> auto, if the key was absent or the load hook never ran)
+        a.emit("a1", HUD_INI_VALUE)                 # mov eax,[value]    buf[0..3]
+        a.emit("8b15", HUD_INI_VALUE + 4)           # mov edx,[value+4]  buf[4..7]
+        # An exact string match, value and terminator compared together, so
+        # nothing depends on the buffer past the NUL: "1" and "2" by
+        # their first word ("1",NUL), "1.5" by the first dword ("1.5",NUL),
+        # "1.25" / "1.75" by the first dword and buf[4] == NUL (dl). So
+        # "1.5x", "10", "1.50", "1.250" and "1.25x" are all auto.
+        a.emit("8aca")                              # mov cl,dl    buf[4]
+        a.emit("ba", 1)                             # mov edx,1    "1"    -> 0 + 1
+        a.emit("6683f831")                          # cmp ax,"1",NUL
+        a.jcc8(0x74, "store")
+        a.emit("b210")                              # mov dl,16    tier 15 + 1
+        a.emit("3d", 0x00352E31)                    # cmp eax,"1.5",NUL  (first build)
+        a.jcc8(0x74, "store")
+        a.emit("b215")                              # mov dl,21    tier 20 + 1
+        a.emit("6683f832")                          # cmp ax,"2",NUL     (first build)
+        a.jcc8(0x74, "store")
+        a.emit("84c9")                              # test cl,cl: a 4-character
+        a.jcc8(0x75, "auto")                        # value ends at buf[4]
+        a.emit("b210")                              # mov dl,16
+        a.emit("3d", 0x35322E31)                    # cmp eax,"1.25"
+        a.jcc8(0x74, "store")
+        a.emit("b215")                              # mov dl,21
+        a.emit("3d", 0x35372E31)                    # cmp eax,"1.75"
+        a.jcc8(0x74, "store")
+        a.label("auto")
+        a.emit("b264")                              # mov dl,100   else  -> 99 + 1
+        a.label("store")
+        a.emit("8915", HUD_OVERRIDE_STATE)          # mov [override cache],edx
+        a.emit("8bc2")                              # mov eax,edx
+        a.label("have")
+        a.emit("48")                                # dec eax: the cap, 0/15/20/99
+        a.emit("33d2")                              # xor edx,edx: size tier 0
+        a.emit("817e2c", 1920)                      # cmp [esi+0x2C] (width),1920
+        a.jcc8(0x7C, "sized")                       # jl
+        a.emit("817e30", 1080)                      # cmp [esi+0x30] (height),1080
+        a.jcc8(0x7C, "sized")
+        a.emit("b20f")                              # mov dl,15
+        a.emit("817e2c", 2560)
+        a.jcc8(0x7C, "sized")
+        a.emit("817e30", 1440)
+        a.jcc8(0x7C, "sized")
+        a.emit("b214")                              # mov dl,20
+        a.label("sized")
+        a.emit("3bc2")                              # cmp eax,edx
+        a.jcc8(0x7E, "capped")                      # jle: the cap is lower
+        a.emit("8bc2")                              # mov eax,edx
+        a.label("capped")
+        a.emit("a3", HUD_TIER_STATE)                # mov [tier],eax
+        a.emit("c1e803")                            # shr eax,3: 0/15/20 -> 0/1/2
+        a.emit("837e3c05")                          # cmp dword [esi+0x3C],5 (Polish)
+        a.jcc8(0x75, "named")
+        a.emit("83c003")                            # add eax,3
+        a.label("named")
+        a.emit("8b0485", table_va)                  # mov eax,[table+eax*4]
+        a.emit("5e")                                # pop esi
+        a.emit("5a")                                # pop edx
+        a.emit("c3")                                # ret
+        return a.bytes()
+
+    n = len(body(0))                                # every instruction is fixed-size
+    code = body(va + n)
+    assert len(code) == n
+    return code + b"".join(struct.pack("<I", p) for p in names)
+
+
+def _hud_name_blob(data, cave_va):
+    """The getter's strings, laid out from cave+HUD_STR_SLOT. Returns (blob,
+    the six script-name VAs in table order, key_va, absent_va): the INI key
+    and the lpDefault apply_hud_ini's load hook reads it with."""
+    blob = bytearray()
+    named = {}
+    for base_va in (HUD_GUI_NAME_VA, HUD_POLISH_NAME_VA):
+        stem = _cstr_at(data, base_va)[:-len(b".PIS")]
+        for t in HUD_TIERS:
+            named[(base_va, t)] = cave_va + HUD_STR_SLOT + len(blob)
+            blob += stem + str(t).encode() + b".PIS\0"
+    key_va = cave_va + HUD_STR_SLOT + len(blob)
+    blob += HUD_INI_KEY.encode() + b"\0"
+    absent_va = cave_va + HUD_STR_SLOT + len(blob)
+    blob += HUD_INI_ABSENT + b"\0"
+    names = [HUD_GUI_NAME_VA, named[(HUD_GUI_NAME_VA, 15)], named[(HUD_GUI_NAME_VA, 20)],
+             HUD_POLISH_NAME_VA, named[(HUD_POLISH_NAME_VA, 15)],
+             named[(HUD_POLISH_NAME_VA, 20)]]
+    return bytes(blob), names, key_va, absent_va
+
+
+def hud_script_names(data):
+    """The six script-name VAs the --hud-scale getter can return, read back
+    from an image apply_hud_scale has patched. Raises ValueError otherwise."""
+    text = text_tail_padding(data)
+    if text is None:
+        raise ValueError("no .text tail padding found")
+    blob, names, _, _ = _hud_name_blob(data, text[1])
+    off = text[0] + HUD_STR_SLOT
+    if bytes(data[off:off + len(blob)]) != blob:
+        raise ValueError("the HUD getter's script names are not in the .text "
+                         "cave (apply_hud_scale first)")
+    return names
+
+
+def apply_hud_scale(data):
+    """Point the in-game HUD's script-name getter at the tier stub. Raises
+    ValueError, writing nothing, if any site is not as expected."""
+    off = HUD_GETTER_VA - 0x400000
+    if bytes(data[off:off + len(HUD_GETTER_ORIG)]) != HUD_GETTER_ORIG:
+        raise ValueError(f"0x{off:06X}: the script-name getter does not hold "
+                         "its pristine bytes")
+    if struct.unpack_from("<I", data, HUD_VTABLE_SLOT - 0x400000)[0] != HUD_GETTER_VA:
+        raise ValueError("the in-game screen's vtable slot +0x18 is not the getter")
+    stock = {HUD_GUI_NAME_VA: b"data/script/gui/GUI.PIS",
+             HUD_POLISH_NAME_VA: b"data/script/gui/GUI_Polish.PIS",
+             HUD_VIDEO_VA: b"Video"}
+    for va, want in stock.items():
+        if _cstr_at(data, va) != want:
+            raise ValueError(f"VA 0x{va:08X} does not hold {want.decode()!r}")
+    hint = struct.unpack_from("<I", data, GET_PROFILE_STRING_IAT - 0x400000)[0]
+    if _cstr_at(data, 0x400000 + hint + 2) != b"GetPrivateProfileStringA":
+        raise ValueError(f"IAT 0x{GET_PROFILE_STRING_IAT:08X} is not "
+                         "GetPrivateProfileStringA")
+
+    tail = data_tail_padding(data)
+    if tail is None:
+        raise ValueError("no writable .data tail for the HUD state")
+    lo = wide_state_va(data) + ST_SIZE               # clear of --wide-zoom's block
+    for va, n in ((HUD_TIER_STATE, 4), (HUD_OVERRIDE_STATE, 4),
+                  (HUD_INI_VALUE, HUD_INI_BUF), (HUD_INI_STATE, 4)):
+        if not (lo <= va and va + n <= tail[0] + tail[1]):
+            raise ValueError(f"state at 0x{va:08X} is outside .data's free tail")
+
+    text = text_tail_padding(data)
+    if text is None:
+        raise ValueError("no .text tail padding found")
+    cave_off, cave_va, cave_len = text
+    if HUD_STR_END > cave_len:
+        raise ValueError(f"string slot ends at cave+{HUD_STR_END}, cave is {cave_len}")
+
+    blob, names, _, _ = _hud_name_blob(data, cave_va)
+    stub_va = cave_va + HUD_CODE_SLOT
+    code = build_hud_getter_stub(stub_va, names)
+    if HUD_CODE_SLOT + len(code) > HUD_CODE_END:
+        raise ValueError(f"stub is {len(code)} bytes, slot holds "
+                         f"{HUD_CODE_END - HUD_CODE_SLOT}")
+    if HUD_STR_SLOT + len(blob) > HUD_STR_END:
+        raise ValueError(f"strings are {len(blob)} bytes, slot holds "
+                         f"{HUD_STR_END - HUD_STR_SLOT}")
+    for slot, length in ((HUD_CODE_SLOT, HUD_CODE_END - HUD_CODE_SLOT),
+                         (HUD_STR_SLOT, HUD_STR_END - HUD_STR_SLOT)):
+        if any(data[cave_off + slot:cave_off + slot + length]):
+            raise ValueError(f"cave+{slot}..{slot + length} is not all zeros")
+
+    data[cave_off + HUD_CODE_SLOT:cave_off + HUD_CODE_SLOT + len(code)] = code
+    data[cave_off + HUD_STR_SLOT:cave_off + HUD_STR_SLOT + len(blob)] = blob
+    jmp = b"\xe9" + _rel32(stub_va, HUD_GETTER_VA + 5)
+    data[off:off + len(HUD_GETTER_ORIG)] = jmp + b"\x90" * (len(HUD_GETTER_ORIG) - 5)
+    print(f"  0x{off:06X}  GetScriptName 0x{HUD_GETTER_VA:08X} -> jmp 0x{stub_va:08X}")
+    print(f"  0x{cave_off + HUD_CODE_SLOT:06X}  {len(code)}-byte stub + name table "
+          f"in .text tail padding")
+    print(f"  0x{cave_off + HUD_STR_SLOT:06X}  {len(blob)} bytes of names "
+          f"(GUI[_Polish]15/20.PIS, HudScale, the absent-key default)")
+    print(f"  tier at 0x{HUD_TIER_STATE:08X}, override cache at "
+          f"0x{HUD_OVERRIDE_STATE:08X}, from the HudScale read at launch at "
+          f"0x{HUD_INI_VALUE:08X} (.data tail)")
+
+
+# --------------------------------------------------------------------------
+# Run-time pictures (--hud-scale): VariableImage widgets draw sprites the exe
+# picks while playing (building thumbnails, staff photos, smileys, stars...).
+# No script names them, so the tier script cannot rename them.
+#
+# The mechanism (docs/reference/hud.md, "Run-time pictures (VariableImage)"):
+# a VariableImage keeps its variable NAME (+0x44). Its draw methods, vtable
+# 0x004F4CB4 slots +0x0C (0x004CB9E0) and +0x1C (0x004CC450), and the two star
+# helpers they call (0x004CD630, 0x004CD7B0) strcmp that name, then look a
+# sprite up BY NAME every frame -- `mov ecx,[0x5A8920]` (the sprite archive),
+# push a name, call 0x00417C30 (or its forwarder 0x00417C20) -- blit it with
+# 0x00412C30 and release it. 0x00417C30 has 130 callers, world sprites
+# included, so the hook is on the 33 call sites below, never in the lookup.
+#
+# Each call is re-pointed at a stub with the lookup's own contract (thiscall,
+# ecx = archive, one name argument, ret 4). At tier 0 the stub's first
+# instruction jumps straight into the original function, stack untouched. At
+# 15/20 it builds scaled_sprite_name(name, tier) on its stack, and if the
+# archive holds it (the lookup's own _stricmp walk, but without the "dummy"
+# fallback) looks THAT up; otherwise the stock name.
+HUDSC_NAME = b".hudsc"
+HUDSC_SIZE = 0x4000                  # Task 6 uses 0..HUDSC_PICTURES_END
+HUDSC_PICTURES_END = 0x400           # Task 7 appends from here
+SPRITE_ARCHIVE_PTR = 0x005A8920      # [ptr] -> the BLSprite archive object
+LOOKUP_VA = 0x00417C30               # thiscall Archive::Get(name), ret 4
+LOOKUP_FWD_VA = 0x00417C20           # thiscall forwarder to it, ret 4
+STRICMP_IAT = 0x004F31D4             # msvcrt!_stricmp, cdecl
+BLIT_VA = 0x00412C30                 # thiscall Sprite::Blit(x, y, a, b), ret 0x10
+VARIMG_VTABLE = 0x004F4CB4
+
+# (call-site VA, lookup it calls, stock names it can ask for, what it is).
+# Names given as "[0x58xxxx]" are read through that pointer cell.
+HUD_PICTURE_SITES = [
+    (0x004CBA3E, LOOKUP_VA, ["UI3_Bar_Filler"], "UI3_PANEL_REPEAT toolbar filler"),
+    (0x004CBAD0, LOOKUP_FWD_VA, ["[0x582084]"], "BUILD_LARGE_PREVIEW"),
+    (0x004CBB48, LOOKUP_FWD_VA, ["[0x582084]"], "BUILD_SCENERY_PREVIEW"),
+    (0x004CBBC0, LOOKUP_FWD_VA, ["[0x582088]"], "BUILD_THUMB"),
+    (0x004CBDDA, LOOKUP_FWD_VA, ["[0x58208C]"], "MALE_APPEAL_ICON"),
+    (0x004CBE78, LOOKUP_FWD_VA, ["[0x582090]"], "FEMALE_APPEAL_ICON"),
+    (0x004CBF13, LOOKUP_FWD_VA, ["[0x582094]"], "BI_MALE_APPEAL_ICON"),
+    (0x004CBF97, LOOKUP_FWD_VA, ["[0x582098]"], "BI_FEMALE_APPEAL_ICON"),
+    (0x004CC026, LOOKUP_FWD_VA, ["[0x5820A4]"], "OBJ_ICON_n"),
+    (0x004CC110, LOOKUP_FWD_VA, ["[0x5820A8]"], "STAFF_PHOTO cleaner"),
+    (0x004CC127, LOOKUP_FWD_VA, ["[0x5820AC]"], "STAFF_PHOTO builder"),
+    (0x004CC13E, LOOKUP_FWD_VA, ["[0x5820B0]"], "STAFF_PHOTO handyman"),
+    (0x004CC165, LOOKUP_FWD_VA, ["[0x5820B8]"], "STAFF_PHOTO rep, male"),
+    (0x004CC17C, LOOKUP_FWD_VA, ["[0x5820BC]"], "STAFF_PHOTO rep, female"),
+    (0x004CC1A3, LOOKUP_FWD_VA, ["[0x5820C0]"], "STAFF_PHOTO lifeguard, male"),
+    (0x004CC1BA, LOOKUP_FWD_VA, ["[0x5820C4]"], "STAFF_PHOTO lifeguard, female"),
+    (0x004CC1D0, LOOKUP_FWD_VA, ["[0x5820B4]"], "STAFF_PHOTO security"),
+    (0x004CC28F, LOOKUP_VA, ["ui3_gp_guests"], "GUEST_PHOTO"),
+    (0x004CC776, LOOKUP_VA, ["UI2_POWERBAR"], "POWERBAR"),
+    (0x004CC830, LOOKUP_VA, ["UI3_POWERBAR"], "POWERBAR3"),
+    (0x004CC92A, LOOKUP_VA, ["UI3_POWERBAR", "UI2_POWERBAR"], "POWER_OUTPUT"),
+    (0x004CCA5D, LOOKUP_VA, ["UI3_POWERBAR", "UI2_POWERBAR"], "POWER_USE"),
+    (0x004CCC48, LOOKUP_VA, ["UI3_gp_smile"], "GUEST_SMILEY"),
+    (0x004CCCFB, LOOKUP_VA, ["UI3_gp_smile"], "STAFF_SMILEY"),
+    (0x004CCD82, LOOKUP_VA, ["UI3_ob_listsmiles"], "BROWSER_SMILEY"),
+    (0x004CCE09, LOOKUP_VA, ["UI3_ob_listsmiles"], "STAFF_BROWSER_SMILEY"),
+    (0x004CCE89, LOOKUP_FWD_VA, ["[0x5820A0]"], "POWERGEN_STATUS"),
+    (0x004CCF13, LOOKUP_FWD_VA, ["[0x58209C]"],
+     "MP3_VOL_PIPS (its 12-px step: HUD_GEOMETRY_SITES)"),
+    (0x004CD260, LOOKUP_VA, ["ui3_fe_is_pics_small"], "SCENARIO_PIC_LOAD"),
+    (0x004CD2E5, LOOKUP_VA, ["ui3_fe_is_pics_small"], "SCENARIO_PIC_SAVE"),
+    (0x004CD4F2, LOOKUP_VA, ["ui3_progress_i_tick"], "WATERCLN/STORE/CLUB2_BUILT"),
+    # the star helpers: the name is their first argument (see their callers)
+    (0x004CD648, LOOKUP_VA, ["UI3_BAR_STARS", "UI2_BAR_STARS", "UI3_STARS"],
+     "star row helper 0x004CD630 (STAR_RATING_*, *_STARS, SP_ITEM_RATING)"),
+    (0x004CD7C8, LOOKUP_VA, ["UI3_STARS", "UI3_bi_stars"],
+     "star row helper 0x004CD7B0 (*_INTENSITY, BI_*_APPEAL_STARS, EVENT_*)"),
+]
+
+# Lookups in the same methods that are deliberately NOT hooked.
+HUD_PICTURE_SKIPPED = [
+    (0x004CC219, "SCENARIO_PIC_LARGE: front-end (MainMenu) only"),
+    (0x004CC3E1, "SANDBOX_TITLE: front-end (MainMenu) only"),
+]
+
+# UI3_PANEL_REPEAT tiles UI3_Bar_Filler at a fixed 32 px (the stock width):
+# x = x1, x1+32, ... while x < x2-32, then once at x2-32. A wider filler would
+# run 16/32 px past x2 into the right-hand panel, so at tier 15/20 the block
+# is re-run with the drawn sprite's own width. Tier 0 runs the stock bytes.
+REPEAT_SITE_VA = 0x004CBA43
+REPEAT_SITE_ORIG = bytes.fromhex("8b4b0c" "8b7304")       # mov ecx,[ebx+0xC]; mov esi,[ebx+4]
+REPEAT_RESUME_VA = 0x004CBA49
+REPEAT_TAIL_VA = 0x004CC3FA          # mov ecx,[ebx+0x64]; push edx; call blit; release; ret
+REPEAT_BLOCK = (0x004CBA43, bytes.fromhex(
+    "8b4b0c8b730483e9203bf1894364 7d24"
+    "8b53088b4b6468f0237449 68ffff0000 5256 e8c671f4ff"
+    "8b430c83c62083e8203bf07cdc"
+    "8b4b088b530c68f0237449 68ffff0000 5183ea20 e96a090000".replace(" ", "")))
+
+# The front-end shares SCENARIO_PIC_LOAD and outlives the in-game HUD, so the
+# tier must not outlive it either. Every GUI script load goes through
+# 0x004AEDF0 (thiscall gui, name): from 0x004E3C98 (a screen's first load)
+# and 0x004E3A69 (a reload). Any name other than the getter's six resets the
+# tier to 0; the getter sets it again right before each in-game load.
+GUI_LOAD_VA = 0x004AEDF0
+GUI_LOAD_ORIG = bytes.fromhex("6aff" "683b134f00")        # push -1; push 0x4F133B
+GUI_LOAD_RESUME_VA = 0x004AEDF7
+
+
+def _jabs(a, op, target):
+    """Emit a rel32 jump/call/jcc (op: e9, e8 or 0f8x) to an absolute VA."""
+    op = bytes.fromhex(op)
+    a.b += op + struct.pack("<i", target - (a.va + len(a.b) + len(op) + 4))
+
+
+def build_hud_lookup_stub(va):
+    """Two entries, (va of the 0x417C20 entry, va of the 0x417C30 entry), and
+    the code. Each is a drop-in for the lookup it replaces."""
+    a = _Asm(va)
+    a.label("e20")
+    a.emit("833d", HUD_TIER_STATE)
+    a.emit("00")                                # cmp dword [tier],0
+    _jabs(a, "0f84", LOOKUP_FWD_VA)             # je 0x417C20: the stock call
+    a.jcc8(0xEB, "scaled")
+    a.label("e30")
+    a.emit("833d", HUD_TIER_STATE)
+    a.emit("00")
+    _jabs(a, "0f84", LOOKUP_VA)                 # je 0x417C30
+    a.label("scaled")
+    a.emit("53" "56" "57")                      # push ebx/esi/edi
+    a.emit("8bd9")                              # mov ebx,ecx       the archive
+    a.emit("83ec40")                            # sub esp,64        name buffer
+    a.emit("8b742450")                          # mov esi,[esp+0x50] the stock name
+    a.emit("a1", HUD_TIER_STATE)                # mov eax,[tier]
+    a.emit("ba", 0x5F353175)                    # mov edx,"u15_"
+    a.emit("83f80f")                            # cmp eax,15
+    a.jcc8(0x74, "prefix")
+    a.emit("ba", 0x5F303275)                    # mov edx,"u20_"
+    a.emit("83f814")                            # cmp eax,20
+    a.jcc8(0x75, "stock")                       # neither: stock
+    a.label("prefix")
+    a.emit("8bfc")                              # mov edi,esp
+    a.emit("8917")                              # mov [edi],edx
+    a.emit("83c704")                            # add edi,4
+    a.emit("8b06")                              # mov eax,[esi]
+    a.emit("0d", 0x00002020)                    # or eax,0x2020  "UI"/"ui" -> "ui"
+    a.emit("3d", 0x5F336975)                    # cmp eax,"ui3_"
+    a.jcc8(0x75, "copy")
+    a.emit("83c604")                            # add esi,4: drop "ui3_"
+    a.label("copy")
+    a.emit("b9", 59)                            # mov ecx,59: 4 + 59 <= 64
+    a.label("byte")
+    a.emit("ac")                                # lodsb
+    a.emit("aa")                                # stosb
+    a.emit("84c0")                              # test al,al
+    a.jcc8(0x74, "built")
+    a.jcc8(0xE2, "byte")                        # loop
+    a.jcc8(0xEB, "stock")                       # too long: stock
+    a.label("built")
+    a.emit("33f6")                              # xor esi,esi
+    a.label("find")
+    a.emit("3b730c")                            # cmp esi,[ebx+0xC]  count
+    a.jcc8(0x7D, "stock")                       # jge: not in the archive
+    a.emit("8b4310")                            # mov eax,[ebx+0x10] entries
+    a.emit("8b04b0")                            # mov eax,[eax+esi*4]
+    a.emit("8bcc")                              # mov ecx,esp
+    a.emit("51")                                # push ecx        the scaled name
+    a.emit("ff30")                              # push [eax]      the entry's name
+    a.emit("ff15", STRICMP_IAT)                 # call [_stricmp]
+    a.emit("83c408")                            # add esp,8
+    a.emit("85c0")                              # test eax,eax
+    a.jcc8(0x74, "found")
+    a.emit("46")                                # inc esi
+    a.jcc8(0xEB, "find")
+    a.label("found")
+    a.emit("8bc4")                              # mov eax,esp
+    a.emit("50")                                # push eax
+    a.emit("8bcb")                              # mov ecx,ebx
+    a.call(LOOKUP_VA)                           # the scaled sprite
+    a.emit("83c440")                            # add esp,64
+    a.emit("5f" "5e" "5b")                      # pop edi/esi/ebx
+    a.emit("c20400")                            # ret 4
+    a.label("stock")
+    a.emit("8bcb")                              # mov ecx,ebx
+    a.emit("83c440")
+    a.emit("5f" "5e" "5b")
+    _jabs(a, "e9", LOOKUP_VA)                   # tail call, stock name on the stack
+    code = a.bytes()
+    return va + a.labels["e20"], va + a.labels["e30"], code
+
+
+def build_hud_repeat_stub(va):
+    """The UI3_PANEL_REPEAT tiler, by the drawn sprite's width at tier 15/20.
+    Entered by a jmp from REPEAT_SITE_VA with eax = the sprite instance."""
+    a = _Asm(va)
+    a.emit("833d", HUD_TIER_STATE)
+    a.emit("00")                                # cmp dword [tier],0
+    a.jcc8(0x75, "scaled")
+    a.emit(REPEAT_SITE_ORIG.hex())              # the replaced instructions
+    _jabs(a, "e9", REPEAT_RESUME_VA)
+    a.label("scaled")
+    a.emit("894364")                            # mov [ebx+0x64],eax
+    a.emit("8b4830")                            # mov ecx,[eax+0x30]   archive entry
+    a.emit("8b490c")                            # mov ecx,[ecx+0xC]    frame table
+    a.emit("8b5010")                            # mov edx,[eax+0x10]   stream index
+    a.emit("8b0c91")                            # mov ecx,[ecx+edx*4]
+    a.emit("0fb7790e")                          # movzx edi,word [ecx+0xE]  width
+    a.emit("85ff")                              # test edi,edi
+    a.jcc8(0x75, "w")
+    a.emit("bf", 32)                            # mov edi,32: never loop on 0
+    a.label("w")
+    a.emit("8b7304")                            # mov esi,[ebx+4]      x1
+    a.label("loop")
+    a.emit("8b430c")                            # mov eax,[ebx+0xC]    x2
+    a.emit("2bc7")                              # sub eax,edi
+    a.emit("3bf0")                              # cmp esi,eax
+    a.jcc8(0x7D, "last")                        # jge
+    a.emit("68", 0x497423F0)
+    a.emit("68", 0xFFFF)
+    a.emit("ff7308")                            # push [ebx+8]         y1
+    a.emit("56")                                # push esi
+    a.emit("8b4b64")                            # mov ecx,[ebx+0x64]
+    a.call(BLIT_VA)
+    a.emit("03f7")                              # add esi,edi
+    a.jcc8(0xEB, "loop")
+    a.label("last")
+    a.emit("8b530c")                            # mov edx,[ebx+0xC]
+    a.emit("2bd7")                              # sub edx,edi          x2 - width
+    a.emit("68", 0x497423F0)
+    a.emit("68", 0xFFFF)
+    a.emit("ff7308")                            # push [ebx+8]
+    _jabs(a, "e9", REPEAT_TAIL_VA)              # push edx; blit; release; ret
+    return a.bytes()
+
+
+def build_hud_reset_stub(va, names):
+    """GUI script load: reset the tier unless the name is one of the getter's."""
+    a = _Asm(va)
+    a.emit("8b442404")                          # mov eax,[esp+4]  the script name
+    for n in names:
+        a.emit("3d", n)                         # cmp eax,name
+        a.jcc8(0x74, "keep")
+    a.emit("8325", HUD_TIER_STATE)
+    a.emit("00")                                # and dword [tier],0
+    a.label("keep")
+    a.emit(GUI_LOAD_ORIG.hex())                 # the replaced instructions
+    _jabs(a, "e9", GUI_LOAD_RESUME_VA)
+    return a.bytes()
+
+
+def hud_section(data):
+    """(file_off, va, raw size) of .hudsc, adding it after the last section if
+    the image has none yet. Task 6 owns 0..HUDSC_PICTURES_END."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    optsz = struct.unpack_from("<H", data, pe + 20)[0]
+    base = struct.unpack_from("<I", data, pe + 24 + 28)[0]
+    table = pe + 24 + optsz
+    for i in range(nsec):
+        o = table + i * 40
+        if data[o:o + 8].rstrip(b"\0") == HUDSC_NAME:
+            _, va, rs, rp = struct.unpack_from("<4I", data, o + 8)
+            return rp, base + va, rs
+    off, va = add_section(data, HUDSC_NAME, HUDSC_SIZE)
+    return off, va, HUDSC_SIZE
+
+
+def _site_calls(data, va, target):
+    off = va - 0x400000
+    return (data[off] == 0xE8
+            and struct.unpack_from("<i", data, off + 1)[0] + va + 5 == target)
+
+
+def apply_hud_pictures(data):
+    """Hook the VariableImage lookups, the PANEL_REPEAT tiler and the GUI
+    script load (see above). Code goes in .hudsc at 0. Raises ValueError,
+    writing nothing, if any site is not as expected. Needs apply_hud_scale
+    first (its script names). Returns the bytes of .hudsc used."""
+    names = hud_script_names(data)
+    for va, target, _, what in HUD_PICTURE_SITES:
+        if not _site_calls(data, va, target):
+            raise ValueError(f"0x{va:08X} ({what}) is not a call to 0x{target:08X}")
+        off = va - 0x400000
+        if b"\x8b\x0d" + struct.pack("<I", SPRITE_ARCHIVE_PTR) not in data[off - 24:off]:
+            raise ValueError(f"0x{va:08X} ({what}): no archive load before the call")
+    for va, orig, what in ((REPEAT_BLOCK[0], REPEAT_BLOCK[1], "PANEL_REPEAT block"),
+                           (GUI_LOAD_VA, GUI_LOAD_ORIG, "GUI script load")):
+        off = va - 0x400000
+        if bytes(data[off:off + len(orig)]) != orig:
+            raise ValueError(f"0x{va:08X}: the {what} does not hold its pristine bytes")
+
+    sec_off, sec_va, sec_len = hud_section(data)
+    if any(data[sec_off:sec_off + HUDSC_PICTURES_END]):
+        raise ValueError(".hudsc's picture slot is not all zeros")
+    e20, e30, lookup = build_hud_lookup_stub(sec_va)
+    repeat_va = sec_va + len(lookup)
+    repeat = build_hud_repeat_stub(repeat_va)
+    reset_va = repeat_va + len(repeat)
+    reset = build_hud_reset_stub(reset_va, names)
+    code = lookup + repeat + reset
+    if len(code) > HUDSC_PICTURES_END:
+        raise ValueError(f"picture stubs are {len(code)} bytes, slot holds "
+                         f"{HUDSC_PICTURES_END}")
+
+    data[sec_off:sec_off + len(code)] = code
+    for va, target, _, _ in HUD_PICTURE_SITES:
+        entry = e20 if target == LOOKUP_FWD_VA else e30
+        struct.pack_into("<i", data, va - 0x400000 + 1, entry - (va + 5))
+    off = REPEAT_SITE_VA - 0x400000
+    data[off:off + 6] = b"\xe9" + _rel32(repeat_va, REPEAT_SITE_VA + 5) + b"\x90"
+    off = GUI_LOAD_VA - 0x400000
+    data[off:off + 7] = b"\xe9" + _rel32(reset_va, GUI_LOAD_VA + 5) + b"\x90\x90"
+    print(f"  {len(HUD_PICTURE_SITES)} VariableImage sprite lookups -> scaled-name "
+          f"stub at 0x{e30:08X} (0x417C20 sites: 0x{e20:08X})")
+    print(f"  0x{REPEAT_SITE_VA - 0x400000:06X}  UI3_PANEL_REPEAT tiles by the "
+          f"sprite's width at 0x{repeat_va:08X}")
+    print(f"  0x{GUI_LOAD_VA - 0x400000:06X}  GUI script load resets the tier for "
+          f"non-HUD scripts at 0x{reset_va:08X}")
+    print(f"  section {HUDSC_NAME.decode()} at file 0x{sec_off:X} / VA 0x{sec_va:08X}, "
+          f"{len(code)} bytes used")
+    return len(code)
+
+
+# --------------------------------------------------------------------------
+# Exe code that assumes stock HUD sizes (--hud-scale). The audit, with every
+# site looked at and its verdict, is docs/reference/hud.md, "Fixed HUD sizes
+# in the exe (audit)". apply_hud_geometry patches what must follow the tier;
+# its code goes in .hudsc from HUDSC_PICTURES_END.
+#
+#   - saved dialog positions: GUI::OpenDialog (0x004B1320) drops a saved
+#     [Dialog] position that runs off the right/bottom edge. At 15/20 it is
+#     clamped on screen instead (a position saved at 1x commonly overflows
+#     once the dialog is 1.25x / 1.75x bigger); tier 0 keeps the stock test.
+#   - MP3_VOL_PIPS steps a fixed 12 px; at 15/20 it steps by the pip's height.
+#   - the tooltip box (0x004C1170) is measured from the text, but its line
+#     height, padding, inset and wrap width are stock constants.
+#   - toolbar buttons whose picture the exe swaps (UI3_sc_in/out, the ticker
+#     history arrow, the ferry/coach blobs) are handed a stock name; a button
+#     the tier script scaled takes the scaled copy instead.
+#   - the build palette (ImageList) builds its items from stock names: the
+#     items and the cell size take the scaled copies; the highlight frame's
+#     (-2, -2) offset and the item label box (x+3, 50 x 15) scale.
+#   - the progress panel (PROGRESS_DIALOG) is created once, at start-up (so
+#     at tier 0), at (9, screenH - 190) from stock ui3_progress_* art, into a
+#     surface sized then. Its reposition (0x004B0D80, run on every GUI load
+#     and resolution change) re-applies the current tier first: x, the frame
+#     (released and looked up again), the button's picture, size and x, the
+#     hit rect, and the surface size. Its y and offsets scale in place.
+#   - the toolbar is drawn into a surface screenW x [gui+0xA8] at
+#     (0, screenH - [gui+0xA8]); 0x004B2600 sets [gui+0xA8] = 94 on every GUI
+#     load and resizes the surface to it. At 15/20 it is sc(94, f), or the
+#     scaled toolbar overruns the surface. The save-game loader's 0x004B2470
+#     also writes 94, without the resize: at 15/20 it runs 0x004B2600.
+# The drawing code clips to the screen only, never to its target surface, so
+# every one of these keeps "what is drawn fits the surface it is drawn into".
+# At tier 0 the stubs replay the original bytes, except the progress panel's
+# re-apply, which must also run at tier 0 (the tier can drop from 20 to 0 at
+# run time) and there computes the stock values: see its comment.
+HUDSC_GEOMETRY_END = 0x1000          # .hudsc: Task 7's code, HUDSC_PICTURES_END..here
+
+DIALOG_CLAMP_VA = 0x004B148A         # after GetDialogPos (0x004E68B0) returned true
+DIALOG_CLAMP_ORIG = bytes.fromhex("8b4c2418" "8d1439")    # mov ecx,[esp+0x18]; lea edx,[ecx+edi]
+DIALOG_MOVE_VA = 0x004B14B3          # move the dialog to ([esp+0x18], [esp+0x14])
+
+PIPS_A = (0x004CCF34, bytes.fromhex("83ee0c" "dfe0"))     # sub esi,12; fnstsw ax
+PIPS_A_RESUME = 0x004CCF39
+PIPS_B = (0x004CCF9C, bytes.fromhex("83ee0c" "4d" "75e6"))  # sub esi,12; dec ebp; jne
+PIPS_B_LOOP, PIPS_B_EXIT = 0x004CCF88, 0x004CCFA2
+PIPS_C = (0x004CCFC4, bytes.fromhex("83ee0c" "4f" "75e6"))  # sub esi,12; dec edi; jne
+PIPS_C_LOOP, PIPS_C_EXIT = 0x004CCFB0, 0x004CCFCA
+PIPS_STOCK_STEP = 12
+
+TIP_SIZE_VA = 0x004C119B             # in Tooltip::SetText, eax = the measured width
+TIP_SIZE_ORIG = bytes.fromhex("3da0000000" "7640")         # cmp eax,160; jbe one-line
+TIP_ONE_LINE_VA, TIP_WRAPPED_VA = 0x004C11E2, 0x004C11A2
+TIP_WRAP_VA = 0x0049FBC0             # thiscall font (text, width, 5) -> wrapped width
+TIP_LINES_VA = 0x0049FAA0            # thiscall font (text, width, 5) -> lines
+TIP_INSET_VA = 0x004C1276            # in Tooltip::Draw: DrawText(5, 3, text)
+TIP_INSET_ORIG = bytes.fromhex("8b4608" "50" "6a03" "6a05")
+TIP_INSET_RESUME = 0x004C127E
+# the stock constants, scaled with sc(v, f) at tier 15/20
+TIP_WRAP_W, TIP_PAD, TIP_LINE_H, TIP_VPAD, TIP_TEXT_H, TIP_BOX_H = 160, 10, 12, 6, 15, 21
+TIP_INSET = (5, 3)
+
+SET_IMAGE_VA = 0x004A15C0            # Button::SetImage(command, sprite name), ret 8
+SET_IMAGE_ORIG = bytes.fromhex("51" "8b542408")             # push ecx; mov edx,[esp+8]
+SET_IMAGE_RESUME = 0x004A15C5
+
+IMAGE_CTOR_VA = 0x004C3BB0           # Image::Image(rect by value, name), ret 0x14
+IMAGE_SET_NAME_VA = 0x004C3E30       # Image::SetName(name), ret 4
+PALETTE_ITEM_CALL = 0x004B47D0       # ImageList layout: an Image per item
+PALETTE_NAME_CALL = 0x004B4AC6       # ImageList refresh: SetName per item
+PALETTE_CELL_CALL = 0x004B46E9       # ImageList layout: the first item's size
+
+PROGRESS_LOOKUP_CALLS = [0x004B1061, 0x004B10AA]  # the toggle (0x004B1010): its frame
+PROGRESS_FRAME_CELL = 0x0057FB7C     # -> "ui3_progress_paneldown" (expanded)
+PROGRESS_UP_FRAME_CELL = 0x0057FB80  # -> "ui3_progress_panelup"   (collapsed)
+PROGRESS_UP_BUTTON_CELL = 0x0057FB84     # -> "ui3_progress_upbutton"   (collapsed)
+PROGRESS_DOWN_BUTTON_CELL = 0x0057FB88   # -> "ui3_progress_downbutton" (expanded)
+PROGRESS_TOGGLE_COMMAND = 0x0057E110     # "ToggleProgressSize", the button's command
+PROGRESS_APPLY_VA = 0x004B0D80       # the panel's reposition, entry
+PROGRESS_APPLY_ORIG = bytes.fromhex("83ec10" "56" "8bf1")   # sub esp,0x10; push esi; mov esi,ecx
+PROGRESS_APPLY_RESUME = 0x004B0D86
+TOOLBAR_RELOAD_VA = 0x004B2470       # the save-game loader's [gui+0xA8] = 94, entry
+TOOLBAR_RELOAD_ORIG = bytes.fromhex("8bc1" "83b82801000006")  # mov eax,ecx; cmp [eax+0x128],6
+TOOLBAR_RELOAD_RESUME = 0x004B2479
+GUI_LAYOUT_VA = 0x004B2600           # [gui+0xA8], then the toolbar surface resized to it
+RELEASE_VA = 0x00417D10              # thiscall archive (instance), ret 4
+RESIZE_SURFACE_VA = 0x0040E3D0       # thiscall display (index, w, h), ret 0xC
+
+
+def _call_bytes(va, target):
+    return b"\xe8" + struct.pack("<i", target - (va + 5))
+
+
+def _i8(v):
+    return struct.pack("<b", v)
+
+
+def _i32(v):
+    return struct.pack("<i", v)
+
+
+# Constants in place: (VA, original bytes, resume VA, bytes for scale f, what).
+# The stub replays the original bytes at tier 0 and the f bytes at 15/20,
+# then jumps to the resume VA. None of the replaced instructions is a branch
+# or a branch target, and none reads flags.
+HUD_CONST_SITES = [
+    (0x004B0D98, bytes.fromhex("05be000000"), 0x004B0D9D,
+     lambda f: b"\x05" + _i32(hud_sc(190, f)),
+     "progress panel (reposition): y = screenH - 190"),
+    (0x004B0DBF, bytes.fromhex("8d4745" "50" "8d4c240c"), 0x004B0DC7,
+     lambda f: bytes.fromhex("8d87") + _i32(hud_sc(0x45, f)) + bytes.fromhex("50" "8d4c240c"),
+     "progress panel (reposition): button at y + 69"),
+    (0x004B0DEC, bytes.fromhex("b809000000"), 0x004B0DF1,
+     lambda f: b"\xb8" + _i32(hud_sc(9, f)),
+     "progress panel (reposition): surface at x 9"),
+    (0x004B0EE6, bytes.fromhex("83c306" "83c105"), 0x004B0EEC,
+     lambda f: bytes.fromhex("83c3") + _i8(hud_sc(6, f)) + bytes.fromhex("83c1") + _i8(hud_sc(5, f)),
+     "progress panel: its dialog at (x + 5, y + 6)"),
+    (0x004B0F9E, bytes.fromhex("83c141" "51" "52"), 0x004B0FA3,
+     lambda f: bytes.fromhex("81c1") + _i32(hud_sc(84, f) - hud_sc(19, f)) + bytes.fromhex("5152"),
+     "progress panel: collapsed bar at y + 65 (paneldown - panelup height)"),
+    (0x004B3A98, bytes.fromhex("83c1fe" "51" "8b4d50" "83c0fe" "50" "89742424"), 0x004B3AA7,
+     lambda f: bytes.fromhex("83c1") + _i8(-hud_sc(2, f)) + bytes.fromhex("51" "8b4d50" "83c0")
+     + _i8(-hud_sc(2, f)) + bytes.fromhex("50" "89742424"),
+     "build palette: highlight frame at item - (2, 2)"),
+    (0x004B494D, bytes.fromhex("c7869000000032000000"), 0x004B4957,
+     lambda f: bytes.fromhex("c78690000000") + _i32(hud_sc(50, f)),
+     "build palette: item label 50 wide"),
+    (0x004B4963, bytes.fromhex("83c103" "8d542460"), 0x004B496A,
+     lambda f: bytes.fromhex("83c1") + _i8(hud_sc(3, f)) + bytes.fromhex("8d542460"),
+     "build palette: item label at x + 3"),
+    (0x004B3B0A, bytes.fromhex("6a0f" "51" "52" "50"), 0x004B3B0F,
+     lambda f: b"\x6a" + _i8(hud_sc(15, f)) + bytes.fromhex("515250"),
+     "build palette: item label 15 high"),
+    (0x004B2617, bytes.fromhex("c786a80000005e000000"), 0x004B2621,
+     lambda f: bytes.fromhex("c786a8000000") + _i32(hud_sc(94, f)),
+     "toolbar surface: screenW x 94 at screenH - 94"),
+]
+
+
+# (file offset, original bytes, what). The call sites keep their length and
+# change only their target; the others become a jmp plus nops.
+HUD_GEOMETRY_SITES = [
+    (DIALOG_CLAMP_VA - 0x400000, DIALOG_CLAMP_ORIG,
+     "GUI::OpenDialog: clamp the saved [Dialog] position on screen"),
+    (PIPS_A[0] - 0x400000, PIPS_A[1], "MP3_VOL_PIPS: first pip, y2 - pip height"),
+    (PIPS_B[0] - 0x400000, PIPS_B[1], "MP3_VOL_PIPS: lit pips step by the pip height"),
+    (PIPS_C[0] - 0x400000, PIPS_C[1], "MP3_VOL_PIPS: unlit pips step by the pip height"),
+    (TIP_SIZE_VA - 0x400000, TIP_SIZE_ORIG,
+     "Tooltip::SetText: wrap width, padding, line and box heights"),
+    (TIP_INSET_VA - 0x400000, TIP_INSET_ORIG, "Tooltip::Draw: text inset (5, 3)"),
+    (SET_IMAGE_VA - 0x400000, SET_IMAGE_ORIG,
+     "Button::SetImage: a scaled button takes the scaled copy"),
+    (PALETTE_ITEM_CALL - 0x400000, _call_bytes(PALETTE_ITEM_CALL, IMAGE_CTOR_VA),
+     "ImageList: build palette items use the scaled copy"),
+    (PALETTE_NAME_CALL - 0x400000, _call_bytes(PALETTE_NAME_CALL, IMAGE_SET_NAME_VA),
+     "ImageList: an item's picture change uses the scaled copy"),
+    (PALETTE_CELL_CALL - 0x400000, _call_bytes(PALETTE_CELL_CALL, LOOKUP_FWD_VA),
+     "ImageList: the cell size is the scaled copy's"),
+    (PROGRESS_APPLY_VA - 0x400000, PROGRESS_APPLY_ORIG,
+     "progress panel: re-apply the tier (x, frame, button, surface) on every GUI load"),
+    (TOOLBAR_RELOAD_VA - 0x400000, TOOLBAR_RELOAD_ORIG,
+     "save-game load: [gui+0xA8] with the toolbar surface resized (0x004B2600)"),
+] + [(va - 0x400000, _call_bytes(va, LOOKUP_FWD_VA), "progress panel: its frame is the scaled copy")
+     for va in PROGRESS_LOOKUP_CALLS] + [
+    (va - 0x400000, orig, what) for va, orig, _, _, what in HUD_CONST_SITES]
+
+# Original addresses the geometry stubs may branch to.
+HUD_GEOMETRY_TARGETS = [DIALOG_MOVE_VA, PIPS_A_RESUME, PIPS_B_LOOP, PIPS_B_EXIT,
+                        PIPS_C_LOOP, PIPS_C_EXIT, TIP_ONE_LINE_VA, TIP_WRAPPED_VA,
+                        TIP_WRAP_VA, TIP_LINES_VA, TIP_INSET_RESUME, SET_IMAGE_RESUME,
+                        IMAGE_CTOR_VA, IMAGE_SET_NAME_VA, DIALOG_CLAMP_VA + 7,
+                        LOOKUP_FWD_VA, LOOKUP_VA, RELEASE_VA, RESIZE_SURFACE_VA, SET_IMAGE_VA,
+                        PROGRESS_APPLY_RESUME, TOOLBAR_RELOAD_RESUME, GUI_LAYOUT_VA,
+                        ] + [r for _, _, r, _, _ in HUD_CONST_SITES]
+
+# Every stock name the SetImage and palette hooks can be handed (lower case):
+# the toggles the exe pushes for MainItem buttons (0x004A2519, 0x004A255A,
+# 0x004A26BE/C5, 0x004AE868, 0x004AEAD0, 0x004AF149.., UI2_ ones are the
+# 640 toolbar, tier 0 only) and the ImageList item names (cells
+# 0x0057FD30..0x0057FD54). make_hud_tier.RUNTIME_SPRITES includes them.
+HUD_SWAP_SPRITES = sorted([
+    "ui3_bar_blob_coach", "ui3_bar_blob_ship", "ui3_bar_message_down",
+    "ui3_bar_message_up", "ui3_bp_thumb", "ui3_bp_thumb_grey", "ui3_sc_in",
+    "ui3_sc_out", "ui3_sc_thumb_bill", "ui3_sc_thumb_flower", "ui3_sc_thumb_furn",
+    "ui3_sc_thumb_grass", "ui3_sc_thumb_orn", "ui3_sc_thumb_path",
+    "ui3_sc_thumb_plant", "ui3_sc_thumb_tree",
+])
+
+# The progress panel's art (cells 0x0057FB7C..0x0057FB88): its frame
+# expanded/collapsed and its button down/up. Also in RUNTIME_SPRITES.
+# Stock sizes: paneldown 103 x 84, panelup 103 x 19, the buttons 95 x 13.
+PROGRESS_FRAME_W, PROGRESS_FRAME_H, PROGRESS_UP_H = 103, 84, 19
+HUD_PROGRESS_SPRITES = ["ui3_progress_downbutton", "ui3_progress_paneldown",
+                        "ui3_progress_panelup", "ui3_progress_upbutton"]
+
+
+def _call_label(a, label):
+    a.b += b"\xe8"
+    a.fix.append((len(a.b), label, 4))
+    a.b += bytes(4)
+
+
+def _jcc_label32(a, op, label):
+    """A rel32 jmp (e9) or jcc (0f8x) to a label."""
+    a.b += bytes.fromhex(op)
+    a.fix.append((len(a.b), label, 4))
+    a.b += bytes(4)
+
+
+def _emit_scaled_name(a):
+    """scaled_name: esi = a stock sprite name, edi = a 64-byte buffer. Returns
+    eax = the buffer holding hud_tier.scaled_sprite_name(name, tier) if the
+    archive has that sprite (the lookup's _stricmp walk), else esi. Keeps
+    ebx, esi, edi, ebp; clobbers ecx, edx."""
+    a.label("scaled_name")
+    a.emit("53" "56" "57" "55")                 # push ebx/esi/edi/ebp
+    a.emit("a1", HUD_TIER_STATE)                # mov eax,[tier]
+    a.emit("ba", 0x5F353175)                    # mov edx,"u15_"
+    a.emit("83f80f")                            # cmp eax,15
+    a.jcc8(0x74, "sn_prefix")
+    a.emit("ba", 0x5F303275)                    # mov edx,"u20_"
+    a.emit("83f814")                            # cmp eax,20
+    a.jcc8(0x75, "sn_stock")
+    a.label("sn_prefix")
+    a.emit("8bef")                              # mov ebp,edi        the buffer
+    a.emit("8917")                              # mov [edi],edx
+    a.emit("83c704")                            # add edi,4
+    a.emit("8b06")                              # mov eax,[esi]
+    a.emit("0d", 0x00002020)                    # or eax,0x2020      "UI"/"ui" -> "ui"
+    a.emit("3d", 0x5F336975)                    # cmp eax,"ui3_"
+    a.jcc8(0x75, "sn_copy")
+    a.emit("83c604")                            # add esi,4: drop "ui3_"
+    a.label("sn_copy")
+    a.emit("b9", 59)                            # mov ecx,59: 4 + 59 + nul <= 64
+    a.label("sn_byte")
+    a.emit("ac" "aa")                           # lodsb; stosb
+    a.emit("84c0")                              # test al,al
+    a.jcc8(0x74, "sn_built")
+    a.jcc8(0xE2, "sn_byte")                     # loop
+    a.jcc8(0xEB, "sn_stock")                    # too long: stock
+    a.label("sn_built")
+    a.emit("8b1d", SPRITE_ARCHIVE_PTR)          # mov ebx,[archive]
+    a.emit("33f6")                              # xor esi,esi
+    a.label("sn_find")
+    a.emit("3b730c")                            # cmp esi,[ebx+0xC]  count
+    a.jcc8(0x7D, "sn_stock")                    # jge: not in the archive
+    a.emit("8b4310")                            # mov eax,[ebx+0x10] entries
+    a.emit("8b04b0")                            # mov eax,[eax+esi*4]
+    a.emit("55")                                # push ebp           the scaled name
+    a.emit("ff30")                              # push [eax]         the entry's name
+    a.emit("ff15", STRICMP_IAT)                 # call [_stricmp]
+    a.emit("83c408")                            # add esp,8
+    a.emit("85c0")                              # test eax,eax
+    a.jcc8(0x74, "sn_found")
+    a.emit("46")                                # inc esi
+    a.jcc8(0xEB, "sn_find")
+    a.label("sn_found")
+    a.emit("8bc5")                              # mov eax,ebp
+    a.jcc8(0xEB, "sn_out")
+    a.label("sn_stock")
+    a.emit("8b442408")                          # mov eax,[esp+8]    the saved esi
+    a.label("sn_out")
+    a.emit("5d" "5f" "5e" "5b")                 # pop ebp/edi/esi/ebx
+    a.emit("c3")
+
+
+def _emit_tip_size(a, tier):
+    """Tooltip::SetText's tail with every constant scaled for tier 15/20.
+    eax = the measured width, esi = the tooltip, edi = its font."""
+    f = hud_factor(tier)
+    wrap, pad, line, vpad, text_h, box_h = (hud_sc(v, f) for v in (
+        TIP_WRAP_W, TIP_PAD, TIP_LINE_H, TIP_VPAD, TIP_TEXT_H, TIP_BOX_H))
+    one = f"tip_one{tier}"
+    a.label(f"tip{tier}")
+    a.emit("3d", wrap)                          # cmp eax,wrap
+    a.jcc8(0x76, one)                           # jbe: one line
+    a.emit("8b4608")                            # mov eax,[esi+8]    the text
+    a.emit("6a05")                              # push 5             at most 5 lines
+    a.emit("68", wrap)                          # push wrap
+    a.emit("50")                                # push eax
+    a.emit("8bcf")                              # mov ecx,edi
+    a.call(TIP_WRAP_VA)                         # -> the wrapped width
+    a.emit("8b4e08")                            # mov ecx,[esi+8]
+    a.emit("05", pad)                           # add eax,pad
+    a.emit("6a05")                              # push 5
+    a.emit("50")                                # push eax
+    a.emit("51")                                # push ecx
+    a.emit("8bcf")                              # mov ecx,edi
+    a.emit("89460c")                            # mov [esi+0xC],eax
+    a.call(TIP_LINES_VA)                        # -> lines
+    a.emit("8b560c")                            # mov edx,[esi+0xC]
+    a.emit("69c0", line)                        # imul eax,eax,line
+    a.emit("894610")                            # mov [esi+0x10],eax text height
+    a.emit("05", vpad)                          # add eax,vpad
+    a.emit("895614")                            # mov [esi+0x14],edx box width
+    a.emit("894618")                            # mov [esi+0x18],eax box height
+    a.emit("5f" "5e" "c20400")                  # pop edi; pop esi; ret 4
+    a.label(one)
+    a.emit("89460c")                            # mov [esi+0xC],eax
+    a.emit("05", pad)                           # add eax,pad
+    a.emit("c74610", text_h)                    # mov dword [esi+0x10],text_h
+    a.emit("894614")                            # mov [esi+0x14],eax
+    a.emit("c74618", box_h)                     # mov dword [esi+0x18],box_h
+    a.emit("5f" "5e" "c20400")
+
+
+def hud_sc(v, f):
+    """hud_tier.sc: floor(v * f + 0.5), also for a negative v (int() would
+    truncate toward zero). hud_factor already imports hud_tier."""
+    import hud_tier
+    return hud_tier.sc(v, f)
+
+
+def hud_factor(tier):
+    """The scale of tier 15 or 20. hud_tier.TIERS is the one source: the
+    stubs never derive it from the tier id."""
+    import hud_tier
+    return hud_tier.TIERS[str(tier)]
+
+
+def _emit_tier_mov(a, reg, value, tag, state=HUD_TIER_STATE):
+    """mov reg, value(f) for the tier in `state` (the current tier unless
+    given): value(1) at tier 0, else value(hud_factor(tier)). Clobbers the
+    flags."""
+    op = {"eax": "b8", "ecx": "b9", "edx": "ba", "ebx": "bb",
+          "ebp": "bd", "esi": "be", "edi": "bf"}[reg]
+    a.emit(op, value(1))
+    for t in HUD_TIERS:
+        a.emit("833d", state)
+        a.emit(f"{t:02x}")                      # cmp dword [tier],15|20
+        a.jcc8(0x75, f"{tag}_{t}")
+        a.emit(op, value(hud_factor(t)))
+        a.label(f"{tag}_{t}")
+
+
+_REG = {"eax": 0, "ecx": 1, "edx": 2, "ebx": 3, "ebp": 5, "esi": 6, "edi": 7}
+
+
+def _emit_const_sites(a, sites, prefix, tier_at=None):
+    """One stub per constant site (VA, orig, resume, scaled(f), what), entry
+    label f"{prefix}{k}": the tier's scaled(f) bytes at 15/20, the original
+    bytes at tier 0, then a jmp to the resume VA. tier_at: {site VA: (reg,
+    offset)}, a site that reads its tier from [reg + offset] (the widget's
+    build tier) instead of HUD_TIER_STATE."""
+    for k, (site, orig, resume, scaled, _) in enumerate(sites):
+        a.label(f"{prefix}{k}")
+        for t in HUD_TIERS:
+            if tier_at and site in tier_at:
+                reg, off = tier_at[site]
+                a.emit(f"83{0xB8 | _REG[reg]:02x}", off)   # cmp dword [reg+off],15|20
+            else:
+                a.emit("833d", HUD_TIER_STATE)
+            a.emit(f"{t:02x}")                  # cmp dword [tier],15|20
+            a.jcc8(0x74, f"{prefix}{k}_{t}")
+        a.emit(orig.hex())                      # tier 0: the stock bytes
+        _jabs(a, "e9", resume)
+        for t in HUD_TIERS:
+            a.label(f"{prefix}{k}_{t}")
+            a.emit(scaled(hud_factor(t)).hex())
+            _jabs(a, "e9", resume)
+
+
+def _emit_name_wrapper(a, label, target, nargs, name_arg):
+    """A drop-in for `call target` (thiscall, nargs dword arguments, the
+    name_arg-th of them a sprite name): at tier 15/20 it calls target with
+    the name's tier copy if the archive has one (scaled_name)."""
+    a.label(label)
+    a.emit("833d", HUD_TIER_STATE)
+    a.emit("00")
+    _jabs(a, "0f84", target)                    # tier 0: the call as it was
+    a.emit("53" "56" "57" "8bd9" "83ec40")      # push ebx/esi/edi; ebx = this; 64 bytes
+    base = 0x4C                                 # arg k is at [esp + base + 4k]
+    a.emit("8b7424" + f"{base + 4 * name_arg:02x}")   # mov esi,[esp+..]  the name
+    a.emit("8bfc")                              # mov edi,esp
+    _call_label(a, "scaled_name")
+    for pushed, k in enumerate(range(nargs, 0, -1)):
+        if k == name_arg:
+            a.emit("50")                        # push eax: the name to use
+        else:
+            a.emit("ff7424" + f"{base + 4 * k + 4 * pushed:02x}")   # push the argument
+    a.emit("8bcb")                              # mov ecx,ebx
+    a.call(target)
+    a.emit("83c440" "5f" "5e" "5b")             # add esp,64; pop edi/esi/ebx
+    a.emit("c2" + struct.pack("<H", 4 * nargs).hex())
+
+
+def build_hud_geometry(va, e20):
+    """The geometry stubs at va; e20 is Task 6's tier lookup (the 0x417C20
+    entry). Returns (code, {site VA: entry VA})."""
+    a = _Asm(va)
+    tier = HUD_TIER_STATE
+    a.labels["e20"] = e20 - va                  # an outside label, for rel32 calls
+
+    # -- saved dialog position: x = max(0, min(x, W - w)), y likewise ------
+    # Tier 0 replays the stock test (it drops an overflowing position).
+    a.label("clamp")
+    a.emit("833d", tier)
+    a.emit("00")                                # cmp dword [tier],0
+    a.jcc8(0x75, "clamp_scaled")
+    a.emit(DIALOG_CLAMP_ORIG.hex())             # the stock bytes
+    _jabs(a, "e9", DIALOG_CLAMP_VA + len(DIALOG_CLAMP_ORIG))
+    a.label("clamp_scaled")
+    a.emit("8b0d", DISPLAY_OBJ)                 # mov ecx,[display]
+    for slot, size_reg, off in (("x", "c7", 0x18), ("y", "c3", 0x14)):
+        a.emit("8b41" + ("04" if slot == "x" else "08"))   # mov eax,[ecx+4|8]  W|H
+        a.emit("2b" + size_reg)                 # sub eax,edi|ebx    - w|h
+        a.emit("8b5424" + f"{off:02x}")         # mov edx,[esp+off]  saved x|y
+        a.emit("3bd0")                          # cmp edx,eax
+        a.jcc8(0x7E, f"c_{slot}1")              # jle
+        a.emit("8bd0")                          # mov edx,eax
+        a.label(f"c_{slot}1")
+        a.emit("85d2")                          # test edx,edx
+        a.jcc8(0x7D, f"c_{slot}2")              # jge
+        a.emit("33d2")                          # xor edx,edx
+        a.label(f"c_{slot}2")
+        a.emit("895424" + f"{off:02x}")         # mov [esp+off],edx
+    _jabs(a, "e9", DIALOG_MOVE_VA)
+
+    # -- MP3_VOL_PIPS: step = the pip's height at 15/20, 12 at 0 ----------
+    a.label("pipstep")
+    a.emit("b8", PIPS_STOCK_STEP)               # mov eax,12
+    a.emit("833d", tier)
+    a.emit("00")                                # cmp dword [tier],0
+    a.jcc8(0x74, "ps_done")
+    a.emit("51" "52")                           # push ecx/edx
+    a.emit("8b4364")                            # mov eax,[ebx+0x64]  the pip instance
+    a.emit("8b4830")                            # mov ecx,[eax+0x30]  archive entry
+    a.emit("8b490c")                            # mov ecx,[ecx+0xC]   frame table
+    a.emit("8b5010")                            # mov edx,[eax+0x10]  stream index
+    a.emit("8b0c91")                            # mov ecx,[ecx+edx*4]
+    a.emit("0fb74110")                          # movzx eax,word [ecx+0x10]  height
+    a.emit("5a" "59")                           # pop edx/ecx
+    a.emit("85c0")                              # test eax,eax
+    a.jcc8(0x75, "ps_done")
+    a.emit("b8", PIPS_STOCK_STEP)               # never step 0
+    a.label("ps_done")
+    a.emit("c3")
+    a.label("pips_a")
+    _call_label(a, "pipstep")
+    a.emit("2bf0")                              # sub esi,eax
+    a.emit("dfe0")                              # fnstsw ax
+    _jabs(a, "e9", PIPS_A_RESUME)
+    for name, dec, loop, exit_ in (("pips_b", "4d", PIPS_B_LOOP, PIPS_B_EXIT),
+                                   ("pips_c", "4f", PIPS_C_LOOP, PIPS_C_EXIT)):
+        a.label(name)
+        _call_label(a, "pipstep")
+        a.emit("2bf0")                          # sub esi,eax
+        a.emit(dec)                             # dec ebp|edi
+        _jabs(a, "0f85", loop)                  # jne the loop
+        _jabs(a, "e9", exit_)
+
+    # -- tooltip box ------------------------------------------------------
+    a.label("tip")
+    a.emit("833d", tier)
+    a.emit("0f")                                # cmp dword [tier],15
+    _jcc_label32(a, "0f84", "tip15")
+    a.emit("833d", tier)
+    a.emit("14")                                # cmp dword [tier],20
+    _jcc_label32(a, "0f84", "tip20")
+    a.emit("3d", TIP_WRAP_W)                    # the stock bytes
+    _jabs(a, "0f86", TIP_ONE_LINE_VA)
+    _jabs(a, "e9", TIP_WRAPPED_VA)
+    _emit_tip_size(a, 15)
+    _emit_tip_size(a, 20)
+    a.label("inset")
+    a.emit("8b4608" "50")                       # mov eax,[esi+8]; push eax
+    for t in (15, 20):
+        a.emit("833d", tier)
+        a.emit(f"{t:02x}")
+        a.jcc8(0x74, f"inset{t}")
+    a.emit("6a%02x" % TIP_INSET[1] + "6a%02x" % TIP_INSET[0])
+    _jabs(a, "e9", TIP_INSET_RESUME)
+    for t in (15, 20):
+        a.label(f"inset{t}")
+        a.emit("6a%02x" % hud_sc(TIP_INSET[1], hud_factor(t))
+               + "6a%02x" % hud_sc(TIP_INSET[0], hud_factor(t)))
+        _jabs(a, "e9", TIP_INSET_RESUME)
+
+    # -- Button::SetImage on a scaled button ------------------------------
+    a.label("setimg")
+    a.emit("833d", tier)
+    a.emit("00")
+    a.jcc8(0x74, "si_orig")
+    a.emit("8b4170")                            # mov eax,[ecx+0x70]  current name
+    a.emit("85c0")
+    a.jcc8(0x74, "si_orig")
+    a.emit("8b00")                              # mov eax,[eax]
+    a.emit("83c820")                            # or eax,0x20         "U" -> "u"
+    a.emit("3d", 0x5F353175)                    # cmp eax,"u15_"
+    a.jcc8(0x74, "si_scale")
+    a.emit("3d", 0x5F303275)                    # cmp eax,"u20_"
+    a.jcc8(0x75, "si_orig")
+    a.label("si_scale")
+    a.emit("53" "56" "57")                      # push ebx/esi/edi
+    a.emit("8bd9")                              # mov ebx,ecx
+    a.emit("83ec40")                            # sub esp,64
+    a.emit("8b742454")                          # mov esi,[esp+0x54]  the sprite name
+    a.emit("8bfc")                              # mov edi,esp
+    _call_label(a, "scaled_name")
+    a.emit("50")                                # push eax            sprite
+    a.emit("ff742454")                          # push [esp+0x54]     command
+    a.emit("8bcb")                              # mov ecx,ebx
+    _call_label(a, "si_orig")
+    a.emit("83c440" "5f" "5e" "5b")             # add esp,64; pop edi/esi/ebx
+    a.emit("c20800")                            # ret 8
+    a.label("si_orig")
+    a.emit(SET_IMAGE_ORIG.hex())
+    _jabs(a, "e9", SET_IMAGE_RESUME)
+
+    # -- calls handed a stock sprite name: the build palette's items. Tier 0
+    # jumps to the original, stack untouched.
+    _emit_name_wrapper(a, "item", IMAGE_CTOR_VA, 5, 5)
+    _emit_name_wrapper(a, "itemname", IMAGE_SET_NAME_VA, 1, 1)
+
+    # -- the save-game loader's [gui+0xA8] = 94 (0x004B2470) ----------------
+    # It writes the toolbar surface's height without resizing the surface.
+    # At 15/20 it runs 0x004B2600 instead: the same writes (with the tier's
+    # height, by the const site there), then the resize, which does nothing
+    # when the surface already has that height. Tier 0: the stock code.
+    a.label("tbreload")
+    a.emit("833d", tier)
+    a.emit("00")                                # cmp dword [tier],0
+    a.jcc8(0x75, "tb_scaled")
+    a.emit(TOOLBAR_RELOAD_ORIG.hex())           # mov eax,ecx; cmp [eax+0x128],6
+    _jabs(a, "e9", TOOLBAR_RELOAD_RESUME)       # flags from the replayed cmp
+    a.label("tb_scaled")
+    _jabs(a, "e9", GUI_LAYOUT_VA)               # tail call, ecx = the GUI
+
+    # -- the progress panel: re-apply the tier, entry of 0x004B0D80 --------
+    # The panel is created once, at start-up, so at tier 0; every GUI load
+    # and resolution change runs 0x004B0D80. Here, for the current tier:
+    #   [gui+0x14C] x = sc(9);
+    #   [gui+0x164] the frame: released, looked up again (Task 6's lookup)
+    #     for the state, expanded (paneldown) or collapsed (panelup);
+    #   [gui+0x154] the hit rect's right edge = x + paneldown height (the
+    #     stock code's own w/h mix-up, kept);
+    #   the button: its picture (SetImage, when the name changes), its rect
+    #     = (x + sc(4), y1) + the picture's size; 0x004B0D80 then moves it to
+    #     y + sc(69), keeping the size;
+    #   the surface [gui+0xB8]: resized to cover everything drawn into it,
+    #     max(both frames, the button, sc(103) x sc(84)); [gui+0x15E] = 1
+    #     (redraw) when that changed its size.
+    # It runs at every tier: after a drop from tier 20 to 0 the panel must
+    # go back. At tier 0 it computes the stock values: x 9, the stock frame
+    # and button, rect 95 x 13 at x 13, hit edge 93, surface 103 x 84 (the
+    # start-up size, so the resize does nothing).
+    a.label("progapply")
+    a.emit("53" "56" "57" "55")                 # push ebx/esi/edi/ebp
+    a.emit("8bf1")                              # mov esi,ecx        the GUI
+    a.emit("83ec40")                            # sub esp,64         a name buffer
+    _emit_tier_mov(a, "ebx", lambda f: hud_sc(9, f), "pa_x")
+    a.emit("899e4c010000")                      # mov [esi+0x14C],ebx  x
+    a.emit("8b8664010000")                      # mov eax,[esi+0x164]  the frame
+    a.emit("85c0")
+    a.jcc8(0x74, "pa_up")
+    a.emit("50" "8b0d", SPRITE_ARCHIVE_PTR)     # push eax; mov ecx,[archive]
+    a.call(RELEASE_VA)
+    a.label("pa_up")
+    a.emit("ff35", PROGRESS_UP_FRAME_CELL)      # push [panelup]
+    a.emit("8b0d", SPRITE_ARCHIVE_PTR)
+    _jcc_label32(a, "e8", "e20")                # the tier lookup
+    _call_label(a, "pa_dims")                   # ecx = w, edx = h
+    a.emit("8bf9")                              # mov edi,ecx        surface w
+    _emit_tier_mov(a, "ebp", lambda f: hud_sc(PROGRESS_FRAME_H, f) - hud_sc(PROGRESS_UP_H, f),
+                   "pa_upy")
+    a.emit("03ea")                              # add ebp,edx        surface h
+    a.emit("80be5d01000000")                    # cmp byte [esi+0x15D],0  expanded?
+    a.jcc8(0x75, "pa_up_drop")
+    a.emit("898664010000")                      # mov [esi+0x164],eax  collapsed: keep it
+    a.jcc8(0xEB, "pa_down")
+    a.label("pa_up_drop")
+    a.emit("50" "8b0d", SPRITE_ARCHIVE_PTR)
+    a.call(RELEASE_VA)
+    a.label("pa_down")
+    a.emit("ff35", PROGRESS_FRAME_CELL)         # push [paneldown]
+    a.emit("8b0d", SPRITE_ARCHIVE_PTR)
+    _jcc_label32(a, "e8", "e20")
+    _call_label(a, "pa_dims")
+    a.emit("3bcf" "7e02" "8bf9")                # edi = max(edi, w)
+    a.emit("3bd5" "7e02" "8bea")                # ebp = max(ebp, h)
+    a.emit("8d0c13")                            # lea ecx,[ebx+edx]
+    a.emit("898e54010000")                      # mov [esi+0x154],ecx  hit rect right
+    a.emit("80be5d01000000")
+    a.jcc8(0x74, "pa_down_drop")
+    a.emit("898664010000")                      # expanded: keep it
+    a.jcc8(0xEB, "pa_button")
+    a.label("pa_down_drop")
+    a.emit("50" "8b0d", SPRITE_ARCHIVE_PTR)
+    a.call(RELEASE_VA)
+
+    a.label("pa_button")
+    a.emit("8b8e60010000")                      # mov ecx,[esi+0x160]  the button
+    a.emit("85c9")
+    a.jcc32(0x74, "pa_surface")
+    a.emit("a1", PROGRESS_DOWN_BUTTON_CELL)     # mov eax,[downbutton]  expanded
+    a.emit("80be5d01000000")
+    a.jcc8(0x75, "pa_named")
+    a.emit("a1", PROGRESS_UP_BUTTON_CELL)       # mov eax,[upbutton]    collapsed
+    a.label("pa_named")
+    a.emit("56" "57")                           # push esi/edi
+    a.emit("8bf0" "8d7c2408")                   # mov esi,eax; lea edi,[esp+8]  the buffer
+    _call_label(a, "scaled_name")               # eax = the tier copy's name, or the stock
+    a.emit("5f" "5e")                           # pop edi/esi
+    a.emit("8bd8")                              # mov ebx,eax        the name
+    a.emit("8b8e60010000" "8b4170")             # mov ecx,[esi+0x160]; mov eax,[ecx+0x70]
+    a.emit("85c0")
+    a.jcc8(0x74, "pa_set")
+    a.emit("53" "50" "ff15", STRICMP_IAT)       # _stricmp(current, name)
+    a.emit("83c408" "85c0")
+    a.jcc8(0x74, "pa_size")                     # the same: leave the button alone
+    a.label("pa_set")
+    a.emit("53" "68", PROGRESS_TOGGLE_COMMAND)  # push name; push "ToggleProgressSize"
+    a.emit("8b8e60010000")
+    a.call(SET_IMAGE_VA)                        # Button::SetImage (hooked above)
+    a.label("pa_size")
+    a.emit("53" "8b0d", SPRITE_ARCHIVE_PTR)     # push name; mov ecx,[archive]
+    a.call(LOOKUP_VA)
+    _call_label(a, "pa_dims")                   # ecx = w, edx = h
+    a.emit("52" "51" "50" "8b0d", SPRITE_ARCHIVE_PTR)
+    a.call(RELEASE_VA)                          # release it (ret 4 takes the eax push)
+    a.emit("59" "5a")                           # pop ecx/edx
+    _emit_tier_mov(a, "ebx", lambda f: hud_sc(4, f), "pa_bx")
+    a.emit("8d0419" "3bc7" "7e02" "8bf8")       # edi = max(edi, sc(4) + w)
+    a.emit("039e4c010000")                      # add ebx,[esi+0x14C]  x1
+    a.emit("8b8660010000")                      # mov eax,[esi+0x160]
+    a.emit("895804")                            # mov [eax+4],ebx    x1
+    a.emit("03d9" "89580c")                     # x2 = x1 + w
+    a.emit("8b5808" "03da" "895810")            # y2 = y1 + h
+    _emit_tier_mov(a, "ebx", lambda f: hud_sc(69, f), "pa_by")
+    a.emit("03da" "3bdd" "7e02" "8beb")         # ebp = max(ebp, sc(69) + h)
+
+    a.label("pa_surface")
+    _emit_tier_mov(a, "eax", lambda f: hud_sc(PROGRESS_FRAME_W, f), "pa_fw")
+    a.emit("3bf8" "7d02" "8bf8")                # edi = max(edi, sc(103))
+    _emit_tier_mov(a, "eax", lambda f: hud_sc(PROGRESS_FRAME_H, f), "pa_fh")
+    a.emit("3be8" "7d02" "8be8")                # ebp = max(ebp, sc(84))
+    a.emit("55" "57" "ffb6b8000000")            # push h; push w; push [esi+0xB8]
+    a.emit("8b0e")                              # mov ecx,[esi]      the display
+    a.call(RESIZE_SURFACE_VA)                   # al = 0 when the size is unchanged
+    a.emit("84c0")
+    a.jcc8(0x74, "pa_done")
+    a.emit("c6865e01000001")                    # mov byte [esi+0x15E],1  redraw
+    a.label("pa_done")
+    a.emit("8bce")                              # mov ecx,esi
+    a.emit("83c440" "5d" "5f" "5e" "5b")        # add esp,64; pop ebp/edi/esi/ebx
+    a.emit(PROGRESS_APPLY_ORIG.hex())           # the replaced instructions
+    _jabs(a, "e9", PROGRESS_APPLY_RESUME)
+    a.label("pa_dims")                          # eax = a sprite instance
+    a.emit("8b4830" "8b490c" "8b5010" "8b0c91")   # its frame record
+    a.emit("0fb75110")                          # movzx edx,word [ecx+0x10]  height
+    a.emit("0fb7490e")                          # movzx ecx,word [ecx+0xE]   width
+    a.emit("c3")
+
+    # -- constants in place ------------------------------------------------
+    _emit_const_sites(a, HUD_CONST_SITES, "const")
+
+    _emit_scaled_name(a)
+    code = a.bytes()
+    L = a.labels
+    entries = {DIALOG_CLAMP_VA: va + L["clamp"], PIPS_A[0]: va + L["pips_a"],
+               PIPS_B[0]: va + L["pips_b"], PIPS_C[0]: va + L["pips_c"],
+               TIP_SIZE_VA: va + L["tip"], TIP_INSET_VA: va + L["inset"],
+               SET_IMAGE_VA: va + L["setimg"], PALETTE_ITEM_CALL: va + L["item"],
+               PALETTE_NAME_CALL: va + L["itemname"],
+               PROGRESS_APPLY_VA: va + L["progapply"],
+               TOOLBAR_RELOAD_VA: va + L["tbreload"]}
+    for k, (site, _, _, _, _) in enumerate(HUD_CONST_SITES):
+        entries[site] = va + L[f"const{k}"]
+    # helpers the radar's stubs call (apply_hud_radar)
+    entries["scaled_name"] = va + L["scaled_name"]
+    entries["item"] = va + L["item"]
+    return code, entries
+
+
+def _find_section(data, name):
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    optsz = struct.unpack_from("<H", data, pe + 20)[0]
+    base = struct.unpack_from("<I", data, pe + 24 + 28)[0]
+    for i in range(nsec):
+        o = pe + 24 + optsz + i * 40
+        if data[o:o + 8].rstrip(b"\0") == name:
+            _, va, rs, rp = struct.unpack_from("<4I", data, o + 8)
+            return rp, base + va, rs
+    return None
+
+
+def apply_hud_geometry(data):
+    """The geometry hooks above. Needs apply_hud_pictures first (its .hudsc
+    and lookup stub). Raises ValueError, writing nothing, if any site does
+    not hold its pristine bytes. Returns the bytes of .hudsc used."""
+    sec = _find_section(data, HUDSC_NAME)
+    if sec is None or not any(data[sec[0]:sec[0] + HUDSC_PICTURES_END]):
+        raise ValueError("no .hudsc picture stubs (apply_hud_pictures first)")
+    sec_off, sec_va, sec_len = sec
+    if sec_len < HUDSC_GEOMETRY_END:
+        raise ValueError(f".hudsc is {sec_len} bytes, the geometry slot ends at "
+                         f"{HUDSC_GEOMETRY_END}")
+    for off, orig, what in HUD_GEOMETRY_SITES:
+        if bytes(data[off:off + len(orig)]) != orig:
+            raise ValueError(f"0x{off + 0x400000:08X} ({what}) does not hold its "
+                             "pristine bytes")
+    if any(data[sec_off + HUDSC_PICTURES_END:sec_off + HUDSC_GEOMETRY_END]):
+        raise ValueError(".hudsc's geometry slot is not all zeros")
+    e20, _, _ = build_hud_lookup_stub(sec_va)
+    if not _site_calls(data, PALETTE_CELL_CALL, LOOKUP_FWD_VA):
+        raise ValueError("the ImageList cell-size lookup is not a call to 0x417C20")
+
+    code_va = sec_va + HUDSC_PICTURES_END
+    code, entries = build_hud_geometry(code_va, e20)
+    if len(code) > HUDSC_GEOMETRY_END - HUDSC_PICTURES_END:
+        raise ValueError(f"geometry stubs are {len(code)} bytes, slot holds "
+                         f"{HUDSC_GEOMETRY_END - HUDSC_PICTURES_END}")
+
+    o = sec_off + HUDSC_PICTURES_END
+    data[o:o + len(code)] = code
+    for off, orig, what in HUD_GEOMETRY_SITES:
+        va = off + 0x400000
+        if orig[0] == 0xE8:                     # a call: re-point it
+            target = (e20 if va in (PALETTE_CELL_CALL, *PROGRESS_LOOKUP_CALLS)
+                      else entries[va])
+            data[off:off + 5] = _call_bytes(va, target)
+        else:                                   # jmp to the stub, then nops
+            data[off:off + len(orig)] = (b"\xe9" + _rel32(entries[va], va + 5)
+                                         + b"\x90" * (len(orig) - 5))
+        print(f"  0x{off:06X}  {what}")
+    print(f"  {len(code)} bytes of geometry stubs at 0x{code_va:08X} (.hudsc)")
+    return len(code)
+
+
+# --------------------------------------------------------------------------
+# THE MINIMAP (radar) follows the tier (--hud-scale). docs/reference/hud.md,
+# "Radar (minimap)"; tests/test_hud_radar.py runs every hook below.
+#
+# The scenario loader (0x0043B520, the call at 0x0043C1E0) builds the radar
+# with 0x004AFC90 (thiscall gui, RADAR_POSX, RADAR_POSY, RADAR_IMAGE):
+#   - the frame ui3_scanner_paneldown at (x, y): [gui+0x104], rect
+#     [gui+0xE8..0xF4];
+#   - an Image of the RADAR_IMAGE picture (scannerN, 128 x 128: the map
+#     averaged down) at (x + 5, y + 0x13): [gui+0xFC];
+#   - the button ui3_scanner_upbutton at (x + 4, y): [gui+0x100];
+#   - the camera rectangle [gui+0x108..0x114], from the Image's rect.
+# Its offscreen surface [gui+0xB0] is made once, at start-up (0x004B2578), the
+# frame's size, and positioned at (x, y) by the create. The camera rectangle,
+# the dots and a click's world point are all proportional to the Image's own
+# rect, so they follow the picture's size by themselves.
+#
+# The scenario loader runs BEFORE the in-game GUI load sets the tier, so a
+# create-time patch alone would build the radar at the front end's tier 0.
+# So:
+#   - the create's entry records the radar's tier (the current one) and its
+#     stock arguments, and scales the position; its frame lookup, picture,
+#     button and offsets take the tier; its end resizes the surface to cover
+#     everything ever drawn into it (frames up and down, both buttons, the
+#     picture), and clears it when the size changed;
+#   - every GUI load (the call at 0x004AF1E4) re-creates the radar from the
+#     recorded stock arguments when the tier differs from the radar's and a
+#     game is running ([0x005BABA8], the loader's own in-game test), and
+#     collapses it again if it was;
+#   - the toggle (0x004B0050) runs at the radar's tier: its frames and its
+#     button's picture always match what the surface was sized for;
+#   - the dots (FillRect, PutPixel; drawn on the screen) grow about their
+#     centre by the radar's tier, clipped to the picture.
+# At tier 0 every hook takes the stock path; the create's end then resizes
+# the surface to the stock frame's size, which does nothing unless the radar
+# was bigger before.
+HUDSC_RADAR_END = 0x2000             # .hudsc: the radar's code, HUDSC_GEOMETRY_END..here
+
+RADAR_CREATE_VA = 0x004AFC90
+RADAR_CREATE_ORIG = bytes.fromhex("64a100000000")          # mov eax,fs:[0]
+RADAR_CREATE_RESUME = 0x004AFC96
+RADAR_FRAME_CALL = 0x004AFCED        # the create: call 0x417C20 (paneldown)
+RADAR_IMAGE_SITE = 0x004AFD89        # the picture at (x + 5, y + 0x13)
+RADAR_IMAGE_ORIG = bytes.fromhex("8d4d05" "890a" "8d4b13" "894a04")
+RADAR_IMAGE_RESUME = 0x004AFD94
+RADAR_IMAGE_CALL = 0x004AFDA4        # the create: call Image::Image
+RADAR_BUTTON_SITE = 0x004AFFAD       # the button at x + 4 (edi: y2 + 4, unused)
+RADAR_BUTTON_ORIG = bytes.fromhex("83c304" "83c704")
+RADAR_BUTTON_RESUME = 0x004AFFB3
+RADAR_BUTTON_CALL = 0x004AFFF7       # the create: call Button::Button
+RADAR_END_SITE = 0x004B0038          # the create's end, esi = the GUI
+RADAR_END_ORIG = bytes.fromhex("c6862201000000")           # mov byte [esi+0x122],0
+RADAR_END_RESUME = 0x004B003F
+RADAR_TOGGLE_VA = 0x004B0050
+RADAR_TOGGLE_ORIG = bytes.fromhex("56" "8bf1" "8a86f8000000")
+RADAR_TOGGLE_RESUME = 0x004B0059
+RADAR_TOGGLE_LOOKUPS = [0x004B00A1, 0x004B00D8]            # call 0x417C20: up, down
+RADAR_RELOAD_CALL = 0x004AF1E4       # the GUI load: call 0x004B0E40
+PROGRESS_LOAD_VA = 0x004B0E40
+# The dots (0x004B08D0, on the screen). A building is FillRect(X - B/4,
+# Y - A, X + B/4, Y - A/2) from its footprint A x B (cells, [type+0x1D8] /
+# [type+0x1D4]), not centred on (X, Y): its footprint is scaled where it is
+# read, so the rect is the stock rect of a building sc(A) x sc(B). Staff are
+# (X - 1, Y - 1, X + 1, Y + 1): the rect grows about its centre. Guests and
+# kind 13 are one PutPixel: a sc(1)-square rect.
+RADAR_FOOTPRINT_SITE = 0x004B09F1    # mov [esp+0x28],ecx; mov dword [esp+0x2C],0
+RADAR_FOOTPRINT_ORIG = bytes.fromhex("894c2428" "c744242c00000000")
+RADAR_FOOTPRINT_RESUME = 0x004B09FD  # ecx = A, edi = B (used at 0x004B0A1D)
+RADAR_FILL_CALLS = [0x004B0B60]                            # staff
+RADAR_PIXEL_CALLS = [0x004B0AE4, 0x004B0BC0]               # kind 13, guests
+BUTTON_CTOR_VA = 0x004A0B40          # thiscall (rect by value, name, 3 more), ret 0x20
+FILL_RECT_VA = 0x0040C0F0            # thiscall display (rect*, colour), ret 8
+PUT_PIXEL_VA = 0x00410C40            # thiscall display (x, y, colour), ret 0xC
+SURFACE_CLEAR_VA = 0x0040E0D0        # thiscall display (index), ret 4
+SIM_PTR = 0x005BABA8                 # the running scenario; 0 outside a game
+RADAR_UP_BUTTON_CELL = 0x0057FB68    # -> "ui3_scanner_upbutton"   (expanded)
+RADAR_DOWN_BUTTON_CELL = 0x0057FB6C  # -> "ui3_scanner_downbutton" (collapsed)
+RADAR_UP_FRAME_CELL = 0x0057FB70     # -> "ui3_scanner_panelup"    (collapsed)
+RADAR_FRAME_CELL = 0x0057FB74        # -> "ui3_scanner_paneldown"  (expanded)
+RADAR_IMAGE_DX, RADAR_IMAGE_DY, RADAR_BUTTON_DX = 5, 0x13, 4
+
+# .data tail, below HUD_TIER_STATE: the radar's tier and its stock arguments
+RADAR_TIER_STATE = 0x0060BFB0        # 0 / 15 / 20: the tier the radar was built at
+RADAR_VALID_STATE = 0x0060BFB4       # 1 when the name below is whole
+RADAR_POSX_STATE = 0x0060BFB8        # RADAR_POSX, stock
+RADAR_POSY_STATE = 0x0060BFBC        # RADAR_POSY, stock
+RADAR_NAME_STATE = 0x0060BFC0        # RADAR_IMAGE, a copy
+RADAR_NAME_LEN = 32
+
+# The radar's art: its frame and button (cells above), and the twelve
+# scenarios' RADAR_IMAGE pictures. Also in make_hud_tier.RUNTIME_SPRITES;
+# radar_art renders the pictures' copies from the maps.
+HUD_RADAR_SPRITES = ["ui3_scanner_downbutton", "ui3_scanner_paneldown",
+                     "ui3_scanner_panelup", "ui3_scanner_upbutton"]
+RADAR_PICTURES = sorted(f"scanner{n}" for n in range(1, 13))
+
+HUD_RADAR_SITES = [
+    (RADAR_CREATE_VA - 0x400000, RADAR_CREATE_ORIG,
+     "radar create: record the tier and stock arguments, scale the position"),
+    (RADAR_FRAME_CALL - 0x400000, _call_bytes(RADAR_FRAME_CALL, LOOKUP_FWD_VA),
+     "radar create: the frame is the tier copy"),
+    (RADAR_IMAGE_SITE - 0x400000, RADAR_IMAGE_ORIG,
+     "radar create: the picture at (x + sc(5), y + sc(19))"),
+    (RADAR_IMAGE_CALL - 0x400000, _call_bytes(RADAR_IMAGE_CALL, IMAGE_CTOR_VA),
+     "radar create: the picture is the tier copy"),
+    (RADAR_BUTTON_SITE - 0x400000, RADAR_BUTTON_ORIG,
+     "radar create: the button at x + sc(4)"),
+    (RADAR_BUTTON_CALL - 0x400000, _call_bytes(RADAR_BUTTON_CALL, BUTTON_CTOR_VA),
+     "radar create: the button's picture is the tier copy"),
+    (RADAR_END_SITE - 0x400000, RADAR_END_ORIG,
+     "radar create: the surface covers the radar"),
+    (RADAR_TOGGLE_VA - 0x400000, RADAR_TOGGLE_ORIG,
+     "radar toggle: runs at the radar's tier"),
+    (RADAR_FOOTPRINT_SITE - 0x400000, RADAR_FOOTPRINT_ORIG,
+     "radar dots: a building's footprint is sc(A) x sc(B)"),
+] + [(va - 0x400000, _call_bytes(va, LOOKUP_FWD_VA), "radar toggle: the frame is the tier copy")
+     for va in RADAR_TOGGLE_LOOKUPS] + [
+    (RADAR_RELOAD_CALL - 0x400000, _call_bytes(RADAR_RELOAD_CALL, PROGRESS_LOAD_VA),
+     "GUI load: re-create the radar when the tier changed"),
+] + [(va - 0x400000, _call_bytes(va, FILL_RECT_VA), "radar dots: a rect grows by the tier")
+     for va in RADAR_FILL_CALLS] + [
+    (va - 0x400000, _call_bytes(va, PUT_PIXEL_VA), "radar dots: a pixel becomes a sc(1) rect")
+    for va in RADAR_PIXEL_CALLS]
+
+# Original addresses the radar's stubs may branch to.
+HUD_RADAR_TARGETS = [RADAR_CREATE_VA, RADAR_CREATE_RESUME, RADAR_IMAGE_RESUME,
+                     RADAR_BUTTON_RESUME, RADAR_END_RESUME, RADAR_TOGGLE_VA,
+                     RADAR_FOOTPRINT_RESUME,
+                     RADAR_TOGGLE_RESUME, PROGRESS_LOAD_VA, BUTTON_CTOR_VA,
+                     FILL_RECT_VA, PUT_PIXEL_VA, SURFACE_CLEAR_VA, RESIZE_SURFACE_VA,
+                     RELEASE_VA]
+
+
+def radar_q10(tier):
+    """The tier's factor in 1/1024ths: the stubs scale a run-time value v as
+    (v * q + 512) >> 10, which is hud_tier.sc(v, f) exactly when f * 1024 is
+    an integer (1.25, 1.5, 1.75, 2 all are)."""
+    q = hud_factor(tier) * 1024
+    if q != int(q):
+        raise ValueError(f"tier {tier}: factor {hud_factor(tier)} is not a multiple of 1/1024")
+    return int(q)
+
+
+_REG = {"eax": 0, "ecx": 1, "edx": 2, "ebx": 3, "esp": 4, "ebp": 5, "esi": 6, "edi": 7}
+
+
+def _emit_radar_scale(a, reg, tag):
+    """reg = sc(reg, f) for the radar's tier (unchanged at tier 0). Flags clobbered."""
+    r = _REG[reg]
+    for t in HUD_TIERS:
+        a.emit("833d", RADAR_TIER_STATE)
+        a.emit(f"{t:02x}")                      # cmp dword [radar tier],t
+        a.jcc8(0x75, f"{tag}_n{t}")
+        a.emit("69" + f"{0xC0 | r << 3 | r:02x}", radar_q10(t))   # imul reg,reg,q
+        a.jcc8(0xEB, f"{tag}_q")
+        a.label(f"{tag}_n{t}")
+    a.jcc8(0xEB, f"{tag}_end")                  # tier 0: as it is
+    a.label(f"{tag}_q")
+    a.emit("81" + f"{0xC0 | r:02x}", 512)       # add reg,512
+    a.emit("c1" + f"{0xF8 | r:02x}" + "0a")     # sar reg,10
+    a.label(f"{tag}_end")
+
+
+def _emit_max(a, dst, src):
+    """dst = max(dst, src), signed."""
+    d, s = _REG[dst], _REG[src]
+    a.emit("3b" + f"{0xC0 | d << 3 | s:02x}")   # cmp dst,src
+    a.emit("7d02")                              # jge +2
+    a.emit("8b" + f"{0xC0 | d << 3 | s:02x}")   # mov dst,src
+
+
+def build_hud_radar(va, e20, sn, item):
+    """The radar's stubs at va. e20: Task 6's tier lookup (the 0x417C20
+    entry); sn, item: the geometry stubs' scaled_name helper and Image
+    wrapper. Returns (code, {site VA: entry VA})."""
+    a = _Asm(va)
+    for name, at in (("e20", e20), ("scaled_name", sn), ("item", item)):
+        a.labels[name] = at - va                # outside labels, for rel32 calls
+
+    def const_site(label, orig, resume, scaled):
+        """Tier 0 replays orig; the radar's tier its scaled(f) bytes."""
+        a.label(label)
+        for t in HUD_TIERS:
+            a.emit("833d", RADAR_TIER_STATE)
+            a.emit(f"{t:02x}")
+            a.jcc8(0x74, f"{label}_{t}")
+        a.emit(orig.hex())
+        _jabs(a, "e9", resume)
+        for t in HUD_TIERS:
+            a.label(f"{label}_{t}")
+            a.emit(scaled(hud_factor(t)).hex())
+            _jabs(a, "e9", resume)
+
+    # -- the create's entry (thiscall gui, x, y, name; ret 0xC) -------------
+    a.label("create")
+    a.emit("a1", HUD_TIER_STATE)                # mov eax,[tier]
+    a.emit("a3", RADAR_TIER_STATE)              # the radar's tier
+    a.emit("8b442404" "a3", RADAR_POSX_STATE)   # stock x
+    a.emit("8b442408" "a3", RADAR_POSY_STATE)   # stock y
+    a.emit("56" "57")                           # push esi/edi
+    a.emit("8b742414")                          # mov esi,[esp+0x14]  the name
+    a.emit("bf", RADAR_NAME_STATE)              # mov edi,name copy
+    a.emit("8325", RADAR_VALID_STATE)
+    a.emit("00")                                # valid = 0
+    a.emit("3bf7")                              # cmp esi,edi: the re-create's own copy
+    a.jcc8(0x74, "cr_whole")
+    a.emit("51" "b9", RADAR_NAME_LEN)           # push ecx; mov ecx,32
+    a.label("cr_copy")
+    a.emit("ac" "aa" "84c0")                    # lodsb; stosb; test al,al
+    a.jcc8(0x74, "cr_copied")
+    a.jcc8(0xE2, "cr_copy")                     # loop
+    a.emit("c605", RADAR_NAME_STATE + RADAR_NAME_LEN - 1)
+    a.emit("00")                                # too long: cut, and never re-create
+    a.emit("59")
+    a.jcc8(0xEB, "cr_named")
+    a.label("cr_copied")
+    a.emit("59")                                # pop ecx
+    a.label("cr_whole")
+    a.emit("c705", RADAR_VALID_STATE, 1)
+    a.label("cr_named")
+    a.emit("5f" "5e")                           # pop edi/esi
+    for k, arg in enumerate((4, 8)):            # the position, scaled
+        a.emit(f"8b4424{arg:02x}")              # mov eax,[esp+arg]
+        _emit_radar_scale(a, "eax", f"cr_pos{k}")
+        a.emit(f"894424{arg:02x}")              # mov [esp+arg],eax
+    a.emit(RADAR_CREATE_ORIG.hex())             # mov eax,fs:[0]
+    _jabs(a, "e9", RADAR_CREATE_RESUME)
+
+    # -- offsets in the create ---------------------------------------------
+    const_site("img", RADAR_IMAGE_ORIG, RADAR_IMAGE_RESUME, lambda f: (
+        bytes.fromhex("8d8d") + _i32(hud_sc(RADAR_IMAGE_DX, f)) + bytes.fromhex("890a")
+        + bytes.fromhex("8d8b") + _i32(hud_sc(RADAR_IMAGE_DY, f)) + bytes.fromhex("894a04")))
+    const_site("btn", RADAR_BUTTON_ORIG, RADAR_BUTTON_RESUME, lambda f: (
+        bytes.fromhex("81c3") + _i32(hud_sc(RADAR_BUTTON_DX, f))
+        + bytes.fromhex("81c7") + _i32(hud_sc(RADAR_BUTTON_DX, f))))
+
+    # -- the create's button: Button::Button's 5th argument is its picture --
+    _emit_name_wrapper(a, "button", BUTTON_CTOR_VA, 8, 5)
+
+    # -- the create's end: size the surface to everything drawn into it ------
+    # esi = the GUI. Tier 0: the frame's size (the start-up size). Otherwise
+    # the largest of: both frames at (0, 0), the picture, the button, and the
+    # other button picture at the button's origin, all relative to (x, y).
+    a.label("end")
+    a.emit("60")                                # pushad
+    a.emit("8b8604010000")                      # mov eax,[esi+0x104]  the frame
+    _call_label(a, "dims")
+    a.emit("8bf9" "8bea")                       # edi = w, ebp = h
+    a.emit("833d", RADAR_TIER_STATE)
+    a.emit("00")
+    a.jcc32(0x74, "end_resize")
+    a.emit("ff35", RADAR_UP_FRAME_CELL)         # the other frame (collapsed)
+    a.emit("8b0d", SPRITE_ARCHIVE_PTR)
+    _jcc_label32(a, "e8", "e20")
+    a.emit("50")                                # keep the instance
+    _call_label(a, "dims")
+    _emit_max(a, "edi", "ecx")
+    _emit_max(a, "ebp", "edx")
+    a.emit("8b0d", SPRITE_ARCHIVE_PTR)          # its instance is on the stack
+    a.call(RELEASE_VA)
+    a.emit("8b86fc000000")                      # mov eax,[esi+0xFC]  the picture
+    a.emit("85c0")
+    a.jcc8(0x74, "end_button")
+    a.emit("8b480c" "2b8ee8000000")             # ecx = x2 - x
+    a.emit("8b5010" "2b96ec000000")             # edx = y2 - y
+    _emit_max(a, "edi", "ecx")
+    _emit_max(a, "ebp", "edx")
+    a.label("end_button")
+    a.emit("8b9e00010000")                      # mov ebx,[esi+0x100]  the button
+    a.emit("85db")
+    a.jcc8(0x74, "end_resize")
+    a.emit("8b4b0c" "2b8ee8000000")             # ecx = x2 - x
+    a.emit("8b5310" "2b96ec000000")             # edx = y2 - y
+    _emit_max(a, "edi", "ecx")
+    _emit_max(a, "ebp", "edx")
+    a.emit("ff35", RADAR_DOWN_BUTTON_CELL)      # the other picture at its origin
+    a.emit("8b0d", SPRITE_ARCHIVE_PTR)
+    _jcc_label32(a, "e8", "e20")
+    a.emit("50")
+    _call_label(a, "dims")
+    a.emit("034b04" "2b8ee8000000")             # ecx += x1 - x
+    a.emit("035308" "2b96ec000000")             # edx += y1 - y
+    _emit_max(a, "edi", "ecx")
+    _emit_max(a, "ebp", "edx")
+    a.emit("8b0d", SPRITE_ARCHIVE_PTR)
+    a.call(RELEASE_VA)
+    a.label("end_resize")
+    a.emit("55" "57" "ffb6b0000000")            # push h; push w; push [esi+0xB0]
+    a.emit("8b0e")                              # mov ecx,[esi]  the display
+    a.call(RESIZE_SURFACE_VA)                   # al = 0 when the size is unchanged
+    a.emit("84c0")
+    a.jcc8(0x74, "end_done")
+    a.emit("ffb6b0000000" "8b0e")               # a new size: clear it, as start-up does
+    a.call(SURFACE_CLEAR_VA)
+    a.label("end_done")
+    a.emit("61")                                # popad
+    a.emit(RADAR_END_ORIG.hex())
+    _jabs(a, "e9", RADAR_END_RESUME)
+    a.label("dims")                             # eax = a sprite instance
+    a.emit("8b4830" "8b490c" "8b5010" "8b0c91")   # its frame record
+    a.emit("0fb75110")                          # movzx edx,word [ecx+0x10]  height
+    a.emit("0fb7490e")                          # movzx ecx,word [ecx+0xE]   width
+    a.emit("c3")
+
+    # -- the toggle, at the radar's tier ------------------------------------
+    a.label("toggle")
+    a.emit("ff35", HUD_TIER_STATE)              # push [tier]
+    a.emit("ff35", RADAR_TIER_STATE)
+    a.emit("8f05", HUD_TIER_STATE)              # tier = the radar's
+    _call_label(a, "toggle_body")
+    a.emit("8f05", HUD_TIER_STATE)              # pop [tier]
+    a.emit("c3")
+    a.label("toggle_body")
+    a.emit(RADAR_TOGGLE_ORIG.hex())             # push esi; mov esi,ecx; mov al,[esi+0xF8]
+    _jabs(a, "e9", RADAR_TOGGLE_RESUME)
+
+    # -- every GUI load: re-create the radar when the tier changed -----------
+    a.label("reload")
+    a.emit("56" "8bf1")                         # push esi; mov esi,ecx  the GUI
+    a.call(PROGRESS_LOAD_VA)                    # the call it replaces
+    a.emit("a1", HUD_TIER_STATE)
+    a.emit("3b05", RADAR_TIER_STATE)            # the radar's tier already?
+    a.jcc8(0x74, "rl_out")
+    a.emit("833d", SIM_PTR)
+    a.emit("00")                                # no game running
+    a.jcc8(0x74, "rl_out")
+    a.emit("83befc00000000")                    # no radar
+    a.jcc8(0x74, "rl_out")
+    a.emit("833d", RADAR_VALID_STATE)
+    a.emit("00")
+    a.jcc8(0x74, "rl_out")
+    a.emit("0fb686f9000000" "50")               # push the expanded flag
+    a.emit("0fb686f8000000" "50")               # push the shown flag
+    a.emit("68", RADAR_NAME_STATE)              # push name
+    a.emit("ff35", RADAR_POSY_STATE)
+    a.emit("ff35", RADAR_POSX_STATE)
+    a.emit("8bce")                              # mov ecx,esi
+    a.call(RADAR_CREATE_VA)                     # through its hooked entry
+    # the create sets +0xF8..+0xFA to 1. The toggle does nothing while the
+    # radar is hidden (+0xF8 == 0), so collapse first, then hide it again:
+    # photo mode (0x004A63B0) hides the radar with +0xF8 = 0
+    a.emit("807c240400")                        # cmp byte [esp+4],0: expanded?
+    a.jcc8(0x75, "rl_shown")
+    a.emit("8bce")
+    a.call(RADAR_TOGGLE_VA)                     # collapse it again
+    a.label("rl_shown")
+    a.emit("58" "8886f8000000")                 # pop eax; mov [esi+0xF8],al
+    a.emit("58")                                # drop the expanded flag
+    a.label("rl_out")
+    a.emit("5e" "c3")
+
+    # -- the dots: drawn on the screen, esi = the GUI -----------------------
+    # a building's footprint: ecx = A, edi = B, scaled (as they are at tier 0)
+    a.label("footprint")
+    _emit_radar_scale(a, "ecx", "fp_a")
+    _emit_radar_scale(a, "edi", "fp_b")
+    a.emit(RADAR_FOOTPRINT_ORIG.hex())
+    _jabs(a, "e9", RADAR_FOOTPRINT_RESUME)
+
+    # clip: the rect at ebx to the picture's rect. Keeps ecx.
+    a.label("clip")
+    a.emit("8bbefc000000")                      # mov edi,[esi+0xFC]
+    a.emit("85ff")
+    a.jcc8(0x74, "clip_out")
+    for slot, (lo, cmp_) in enumerate(((0x0, "7d"), (0x4, "7d"), (0x8, "7e"), (0xC, "7e"))):
+        a.emit(f"8b43{lo:02x}")                 # mov eax,[ebx+lo]
+        a.emit(f"3b47{lo + 4:02x}")             # cmp eax,[edi+4+lo]
+        a.emit(cmp_ + "06")                     # jge / jle: inside, skip 6 bytes
+        a.emit(f"8b47{lo + 4:02x}")             # mov eax,[edi+4+lo]
+        a.emit(f"8943{lo:02x}")                 # mov [ebx+lo],eax
+    a.label("clip_out")
+    a.emit("c3")
+
+    # FillRect(rect*, colour): w' = sc(w), centred, clipped
+    a.label("fill")
+    a.emit("833d", RADAR_TIER_STATE)
+    a.emit("00")
+    _jabs(a, "0f84", FILL_RECT_VA)              # tier 0: the call as it was
+    a.emit("50" "52" "53" "57")                 # push eax/edx/ebx/edi
+    a.emit("8b5c2414")                          # mov ebx,[esp+0x14]  the rect
+    for k, (lo, hi) in enumerate(((0, 8), (4, 0xC))):
+        a.emit(f"8b43{hi:02x}" f"2b43{lo:02x}")   # eax = w
+        a.emit("8bd0")                          # edx = w
+        _emit_radar_scale(a, "edx", f"fill{k}")   # edx = sc(w)
+        a.emit("2bc2" "d1f8")                   # eax = (w - w') >> 1
+        a.emit(f"0143{lo:02x}")                 # lo += it
+        a.emit(f"8b43{lo:02x}" "03c2" f"8943{hi:02x}")   # hi = lo + w'
+    _call_label(a, "clip")
+    a.emit("5f" "5b" "5a" "58")
+    _jabs(a, "e9", FILL_RECT_VA)
+
+    # PutPixel(x, y, colour) -> FillRect of sc(1) square, centred, clipped
+    a.label("pixel")
+    a.emit("833d", RADAR_TIER_STATE)
+    a.emit("00")
+    _jabs(a, "0f84", PUT_PIXEL_VA)
+    a.emit("53" "57" "50" "52")                 # push ebx/edi/eax/edx
+    a.emit("83ec10" "8bdc")                     # sub esp,16; mov ebx,esp  the rect
+    _emit_tier_mov(a, "edx", lambda f: hud_sc(1, f), "px_n", state=RADAR_TIER_STATE)
+    a.emit("8d7aff" "d1ff")                     # edi = (n - 1) >> 1
+    for lo, arg in ((0, 0x24), (4, 0x28)):
+        a.emit(f"8b4424{arg:02x}" "2bc7")       # eax = x|y - (n - 1) / 2
+        a.emit(f"8943{lo:02x}" "03c2" f"8943{lo + 8:02x}")
+    _call_label(a, "clip")
+    a.emit("ff74242c" "53")                     # push colour; push rect
+    a.call(FILL_RECT_VA)                        # ecx: the display, kept
+    a.emit("83c410" "5a" "58" "5f" "5b")
+    a.emit("c20c00")
+
+    code = a.bytes()
+    L = a.labels
+    entries = {RADAR_CREATE_VA: va + L["create"], RADAR_FRAME_CALL: e20,
+               RADAR_IMAGE_SITE: va + L["img"], RADAR_IMAGE_CALL: item,
+               RADAR_BUTTON_SITE: va + L["btn"], RADAR_BUTTON_CALL: va + L["button"],
+               RADAR_END_SITE: va + L["end"], RADAR_TOGGLE_VA: va + L["toggle"],
+               RADAR_RELOAD_CALL: va + L["reload"],
+               RADAR_FOOTPRINT_SITE: va + L["footprint"]}
+    for site in RADAR_TOGGLE_LOOKUPS:
+        entries[site] = e20
+    for site in RADAR_FILL_CALLS:
+        entries[site] = va + L["fill"]
+    for site in RADAR_PIXEL_CALLS:
+        entries[site] = va + L["pixel"]
+    # the Button::Button name wrapper, for the child widgets (apply_hud_controls)
+    entries["button"] = va + L["button"]
+    return code, entries
+
+
+def apply_hud_radar(data):
+    """The radar hooks above. Needs apply_hud_geometry first (its .hudsc, the
+    lookup and the name helpers). Raises ValueError, writing nothing, if any
+    site does not hold its pristine bytes. Returns the bytes of .hudsc used."""
+    sec = _find_section(data, HUDSC_NAME)
+    if sec is None:
+        raise ValueError("no .hudsc section (apply_hud_pictures first)")
+    sec_off, sec_va, sec_len = sec
+    e20, _, _ = build_hud_lookup_stub(sec_va)
+    geo, gent = build_hud_geometry(sec_va + HUDSC_PICTURES_END, e20)
+    o = sec_off + HUDSC_PICTURES_END
+    if bytes(data[o:o + len(geo)]) != geo:
+        raise ValueError("no geometry stubs in .hudsc (apply_hud_geometry first)")
+    if sec_len < HUDSC_RADAR_END:
+        raise ValueError(f".hudsc is {sec_len} bytes, the radar slot ends at "
+                         f"{HUDSC_RADAR_END}")
+    for off, orig, what in HUD_RADAR_SITES:
+        if bytes(data[off:off + len(orig)]) != orig:
+            raise ValueError(f"0x{off + 0x400000:08X} ({what}) does not hold its "
+                             "pristine bytes")
+    if any(data[sec_off + HUDSC_GEOMETRY_END:sec_off + HUDSC_RADAR_END]):
+        raise ValueError(".hudsc's radar slot is not all zeros")
+    tail = data_tail_padding(data)
+    lo = wide_state_va(data) + ST_SIZE
+    if (tail is None or RADAR_TIER_STATE < lo
+            or RADAR_NAME_STATE + RADAR_NAME_LEN > HUD_TIER_STATE
+            or HUD_TIER_STATE + 8 > tail[0] + tail[1]):
+        raise ValueError("the radar's state is outside .data's free tail")
+
+    code_va = sec_va + HUDSC_GEOMETRY_END
+    code, entries = build_hud_radar(code_va, e20, gent["scaled_name"], gent["item"])
+    if len(code) > HUDSC_RADAR_END - HUDSC_GEOMETRY_END:
+        raise ValueError(f"radar stubs are {len(code)} bytes, slot holds "
+                         f"{HUDSC_RADAR_END - HUDSC_GEOMETRY_END}")
+
+    o = sec_off + HUDSC_GEOMETRY_END
+    data[o:o + len(code)] = code
+    for off, orig, what in HUD_RADAR_SITES:
+        va = off + 0x400000
+        if orig[0] == 0xE8:                     # a call: re-point it
+            data[off:off + 5] = _call_bytes(va, entries[va])
+        else:                                   # jmp to the stub, then nops
+            data[off:off + len(orig)] = (b"\xe9" + _rel32(entries[va], va + 5)
+                                         + b"\x90" * (len(orig) - 5))
+        print(f"  0x{off:06X}  {what}")
+    print(f"  {len(code)} bytes of radar stubs at 0x{code_va:08X} (.hudsc); its "
+          f"state at 0x{RADAR_TIER_STATE:08X} (.data tail)")
+    return len(code)
+
+
+# --------------------------------------------------------------------------
+# THE CONTROLS THE EXE BUILDS INSIDE WIDGETS follow the tier (--hud-scale,
+# Task 11). docs/reference/hud.md, "Exe-built controls"; the tests are
+# tests/test_hud_controls.py.
+#
+# The tier scripts scale every widget's rect, but some widgets build their
+# small controls themselves, from stock sprite names and stock pixel offsets:
+#   - ComboBox (0x004A3360): its arrow, a Button of UI3_combobox_button[_w|_b]
+#     (names in a table at 0x005BAEBC) at x2 - the arrow's width; its text
+#     area, a Panel (style 1) to the arrow's left; the drop-down list, a
+#     Panel (style 2 below, 3 above) of rows 2 x the font size, with a
+#     scrollbar at x2 - 15 when the items do not fit;
+#   - the scrollbar (0x004B4EE0, Table / ListBox / the drop-down): Buttons of
+#     UI3_scrollbar_up/down (sized by a lookup), a track Panel (style 4,
+#     UI3_scrollbar_back caps) and a thumb Panel (style 5,
+#     UI3_SCROLLBAR_SLIDER caps) at x1 + 1 .. x1 + 13, at least 6 high;
+#   - Slider (0x004B5B00): a track Panel (style 6) at y1 + 5, 3 high, and an
+#     Image of UI3_slider_button (7 x 13) at the centre - 5, dragged up to x2 - 7;
+#   - NumberAdjust (0x004C5E00, also every NUMADJ_ table cell): Images of
+#     UI3_field_n_left (and _right) and Buttons of UI3_dec_flat / inc_flat at
+#     x1 + 33 (+ 24), + 10; its value text boxes 23 x 13 (and 15 x 13);
+#   - Table row cells (0x004B7250): Buttons of UI3_ob_goto, UI3_dec_flat and
+#     UI3_inc_flat; a FILTER_ cell's bar 13 high;
+#   - the MP3 playlist (0x004C2D90), the ticker history (0x004C8820) and
+#     the load / save lists (0x004E4F00..0x004E5354): ListBox cells in
+#     columns at stock x / widths, UI3_mp3_icon_* Images and the
+#     UI3_bar_message_goto Button.
+# The Panel class (0x004C73D0, vtable 0x004F4B60) draws its styles
+# procedurally, from 1-px lines and fills at stock offsets
+# (0x004C7990..0x004C8247). At 15/20 each style runs a replacement instead:
+# the same stripes as bands [sc(r), sc(r + 1)) of the stock row/column r,
+# from a table built here (PANEL_OPS), with its caps looked up by the tier
+# lookup. Everything else is the patterns of the tasks before: the tier
+# lookup (Task 6) for a size the code reads from a sprite, the Button /
+# Image name wrappers (Tasks 7 and 9) for a child's picture, and constant
+# sites for the offsets. A child built at tier t holds its tier's sizes. The
+# code that runs after the build (draws, SetRange, the drop-down's open, a
+# drag) uses the widget's recorded build tier, not the tier of the moment:
+# see BUILD-TIER CONSISTENCY below.
+HUDSC_CONTROLS_END = 0x3C00          # .hudsc: Task 11's code, HUDSC_RADAR_END..here
+COLOUR_VA = 0x00411A60               # thiscall display (a, b, c) -> colour, ret 0xC
+TEXTAREA_CAPS = 0x005BAEE0           # .bss: the text area's caps by style (0x004C73A0)
+SCROLL_SLIDER_CELL = 0x00581670      # -> "UI3_SCROLLBAR_SLIDER" (the thumb's caps)
+SCROLL_BACK_CELL = 0x00581674        # -> "UI3_scrollbar_back"   (the track's caps)
+
+# Calls handed a sprite size: re-pointed at Task 6's tier lookup.
+HUD_CONTROL_LOOKUPS = [
+    (0x004A359A, "ComboBox: the arrow's width, for its x (x2 - w)"),
+    (0x004B4F67, "scrollbar: the arrow's size, for the track and the buttons"),
+]
+# Calls handed a stock sprite name: (VA, constructor, what). Button::Button
+# through the radar's name wrapper, Image::Image through the palette's.
+HUD_CONTROL_NAMED = [
+    (0x004A3625, BUTTON_CTOR_VA, "ComboBox: the arrow"),
+    (0x004B5035, BUTTON_CTOR_VA, "scrollbar: the up arrow"),
+    (0x004B509F, BUTTON_CTOR_VA, "scrollbar: the down arrow"),
+    (0x004B75CD, BUTTON_CTOR_VA, "Table cell GOTO: ob_goto"),
+    (0x004B7675, BUTTON_CTOR_VA, "Table cell GOTO_THOUGHT: ob_goto"),
+    (0x004B771D, BUTTON_CTOR_VA, "Table cell GOTO_HOME: ob_goto"),
+    (0x004B77C5, BUTTON_CTOR_VA, "Table cell STAFF_HOUR_DEC: dec_flat"),
+    (0x004B786D, BUTTON_CTOR_VA, "Table cell STAFF_HOUR_INC: inc_flat"),
+    (0x004C5FA0, BUTTON_CTOR_VA, "NumberAdjust: dec_flat"),
+    (0x004C6018, BUTTON_CTOR_VA, "NumberAdjust: inc_flat"),
+    (0x004C4FF3, BUTTON_CTOR_VA, "ticker history: the goto button"),
+    (0x004C5ECA, IMAGE_CTOR_VA, "NumberAdjust: field_n_left"),
+    (0x004C5F28, IMAGE_CTOR_VA, "NumberAdjust: field_n_right"),
+    (0x004B5C0B, IMAGE_CTOR_VA, "Slider: the thumb"),
+    (0x004C4DA4, IMAGE_CTOR_VA, "MP3 playlist: a cell's icon"),
+]
+
+
+def _i8b(v):
+    return struct.pack("<b", v).hex()
+
+
+def _i32b(v):
+    return struct.pack("<i", v).hex()
+
+
+# Constants in place, as HUD_CONST_SITES: (VA, original bytes, resume VA,
+# bytes for scale f, what). tests/test_hud_controls.py checks that no branch
+# lands inside one and that none holds a branch leaving it.
+HUD_CONTROL_CONST_SITES = [
+    # ComboBox: its text, the drop-down's rows, frame and scrollbar
+    (0x004A4665, bytes.fromhex("83c006" "50" "8bcf"), 0x004A466B,
+     lambda f: bytes.fromhex("83c0" + _i8b(hud_sc(6, f)) + "50" "8bcf"),
+     "ComboBox: its text at x1 + 6"),
+    (0x004A4677, bytes.fromhex("6a01" "6a00" "8bcf"), 0x004A467D,
+     lambda f: bytes.fromhex("6a" + _i8b(hud_sc(1, f)) + "6a00" "8bcf"),
+     "ComboBox: its text at y + 1"),
+    (0x004A479A, bytes.fromhex("83c202" "50" "89542430"), 0x004A47A2,
+     lambda f: bytes.fromhex("83c2" + _i8b(hud_sc(2, f)) + "50" "89542430"),
+     "ComboBox list: the highlighted row from x1 + 2"),
+    (0x004A47AD, bytes.fromhex("83e902" "894c2434"), 0x004A47B4,
+     lambda f: bytes.fromhex("83e9" + _i8b(hud_sc(2, f)) + "894c2434"),
+     "ComboBox list: the highlighted row to x2 - 2"),
+    (0x004A481C, bytes.fromhex("6a01" "6a04" "8bcf"), 0x004A4822,
+     lambda f: bytes.fromhex("6a" + _i8b(hud_sc(1, f)) + "6a" + _i8b(hud_sc(4, f)) + "8bcf"),
+     "ComboBox list: the highlighted row's text at (4, 1)"),
+    (0x004A4872, bytes.fromhex("6a01" "6a04" "8bcf"), 0x004A4878,
+     lambda f: bytes.fromhex("6a" + _i8b(hud_sc(1, f)) + "6a" + _i8b(hud_sc(4, f)) + "8bcf"),
+     "ComboBox list: a row's text at (4, 1)"),
+    (0x004A4108, bytes.fromhex("8d44245c" "50" "83ed0f"), 0x004A4110,
+     lambda f: bytes.fromhex("8d44245c" "50" "83ed" + _i8b(hud_sc(15, f))),
+     "ComboBox list: its scrollbar at x2 - 15"),
+    (0x004A41F3, bytes.fromhex("6a50" "8d7c1a02"), 0x004A41F9,
+     lambda f: bytes.fromhex("6a50" "8d7c1a" + _i8b(hud_sc(2, f))),
+     "ComboBox list (below): its frame the rows + 2 high"),
+    (0x004A4240, bytes.fromhex("6a50" "83ef02"), 0x004A4245,
+     lambda f: bytes.fromhex("6a50" "83ef" + _i8b(hud_sc(2, f))),
+     "ComboBox list (above): its frame the rows + 2 high"),
+    (0x004A4991, bytes.fromhex("83ee08" "85c0" "7403" "83ee0f"), 0x004A499B,
+     lambda f: bytes.fromhex("83ee" + _i8b(hud_sc(8, f)) + "85c0" "7403"
+                             "83ee" + _i8b(hud_sc(15, f))),
+     "ComboBox list: a separator 8 narrower (and 15 with a scrollbar)"),
+    (0x004A49AD, bytes.fromhex("83c004" "8944240c"), 0x004A49B4,
+     lambda f: bytes.fromhex("83c0" + _i8b(hud_sc(4, f)) + "8944240c"),
+     "ComboBox list: a separator at x + 4"),
+    (0x004A49D2, bytes.fromhex("c744242402000000"), 0x004A49DA,
+     lambda f: bytes.fromhex("c7442424" + _i32b(hud_sc(2, f))),
+     "ComboBox list: a separator 2 high"),
+    # the scrollbar's thumb
+    (0x004B50B8, bytes.fromhex("47" "8d570c" "6a50"), 0x004B50BE,
+     lambda f: bytes.fromhex("83c7" + _i8b(hud_sc(1, f))
+                             + "8d57" + _i8b(hud_sc(13, f) - hud_sc(1, f)) + "6a50"),
+     "scrollbar: the thumb from x1 + 1 to x1 + 13"),
+    (0x004B5923, bytes.fromhex("83f806" "894674"), 0x004B5929,
+     lambda f: bytes.fromhex("83f8" + _i8b(2 * hud_sc(3, f)) + "894674"),
+     "scrollbar: the thumb at least 6 high (its two 3-px caps)"),
+    (0x004B592B, bytes.fromhex("b906000000" "2bc8" "894e70" "c7467406000000"), 0x004B593C,
+     lambda f: bytes.fromhex("b9" + _i32b(2 * hud_sc(3, f)) + "2bc8" "894e70"
+                             "c74674" + _i32b(2 * hud_sc(3, f))),
+     "scrollbar: the thumb at least 6 high (its two 3-px caps)"),
+    # Slider
+    (0x004B5B5A, bytes.fromhex("83c605" "8d5603"), 0x004B5B60,
+     lambda f: bytes.fromhex("83c6" + _i8b(hud_sc(5, f)) + "8d56" + _i8b(hud_sc(3, f))),
+     "Slider: its track at y1 + 5, 3 high"),
+    (0x004B5BC4, bytes.fromhex("8d7c01fb" "8d4707"), 0x004B5BCB,
+     lambda f: bytes.fromhex("8d7c01" + _i8b(-hud_sc(5, f)) + "8d47" + _i8b(hud_sc(7, f))),
+     "Slider: its thumb at the centre - 5, 7 wide"),
+    (0x004B5BD2, bytes.fromhex("8d5e0d" "89442440"), 0x004B5BD9,
+     lambda f: bytes.fromhex("8d5e" + _i8b(hud_sc(13, f)) + "89442440"),
+     "Slider: its thumb 13 high"),
+    (0x004B5DCA, bytes.fromhex("83c0f9" "3bf8"), 0x004B5DCF,
+     lambda f: bytes.fromhex("83c0" + _i8b(-hud_sc(7, f)) + "3bf8"),
+     "Slider: a drag stops at x2 - 7 (the thumb's width)"),
+    # NumberAdjust
+    (0x004C5EE5, bytes.fromhex("83c621" "83f801"), 0x004C5EEB,
+     lambda f: bytes.fromhex("83c6" + _i8b(hud_sc(33, f)) + "83f801"),
+     "NumberAdjust: the next child at x1 + 33"),
+    (0x004C5EED, bytes.fromhex("6a68" "8d7e11"), 0x004C5EF2,
+     lambda f: bytes.fromhex("6a68" "8d7e" + _i8b(hud_sc(17, f))),
+     "NumberAdjust: field_n_right's box 17 wide"),
+    (0x004C5F43, bytes.fromhex("83c618" "3bc3"), 0x004C5F48,
+     lambda f: bytes.fromhex("83c6" + _i8b(hud_sc(24, f)) + "3bc3"),
+     "NumberAdjust: after field_n_right, + 24"),
+    (0x004C5F53, bytes.fromhex("6880000000" "8d7e08"), 0x004C5F5B,
+     lambda f: bytes.fromhex("6880000000" "8d7e" + _i8b(hud_sc(8, f))),
+     "NumberAdjust: the dec button's box 8 wide"),
+    (0x004C5FC8, bytes.fromhex("83c60a" "6880000000" "8d7e08"), 0x004C5FD3,
+     lambda f: bytes.fromhex("83c6" + _i8b(hud_sc(10, f)) + "6880000000"
+                             "8d7e" + _i8b(hud_sc(8, f))),
+     "NumberAdjust: the inc button 10 to the right, its box 8 wide"),
+    (0x004C655B, bytes.fromhex("6a0d" "6a17" "55"), 0x004C6560,
+     lambda f: bytes.fromhex("6a" + _i8b(hud_sc(13, f)) + "6a" + _i8b(hud_sc(23, f)) + "55"),
+     "NumberAdjust: the value's text box 23 x 13"),
+    (0x004C65B1, bytes.fromhex("6a0d" "6a17" "83c502" "55" "83c309" "53"), 0x004C65BD,
+     lambda f: bytes.fromhex("6a" + _i8b(hud_sc(13, f)) + "6a" + _i8b(hud_sc(23, f))
+                             + "83c5" + _i8b(hud_sc(2, f)) + "55"
+                             + "83c3" + _i8b(hud_sc(9, f)) + "53"),
+     "NumberAdjust: the second text box at (x + 9, y + 2), 23 x 13"),
+    (0x004C6616, bytes.fromhex("6a0d" "6a0f" "51" "50"), 0x004C661C,
+     lambda f: bytes.fromhex("6a" + _i8b(hud_sc(13, f)) + "6a" + _i8b(hud_sc(15, f)) + "5150"),
+     "NumberAdjust: field_n_right's text box 15 x 13"),
+    # Table cells
+    (0x004B64E2, bytes.fromhex("8d570d" "894c2424"), 0x004B64E9,
+     lambda f: bytes.fromhex("8d57" + _i8b(hud_sc(13, f)) + "894c2424"),
+     "Table FILTER_ cell: its bar 13 high"),
+    # The ListBox columns the exe fills: SetCell (0x004C4780 / 0x004C4A40:
+    # row, x, w, an unused 15, ...) and SetIcon (0x004C4CF0: row, x, name).
+    # A column's edges scale, x' = sc(x) and w' = sc(x + w) - sc(x), so it
+    # ends where the scaled list's stock edge is.
+    # the MP3 playlist (PlayList, 318 wide): title 0..240, icons at 240 / 255,
+    # the time 285..320
+    (0x004C2E67, bytes.fromhex("6a0f" "68f0000000"), 0x004C2E6E,
+     lambda f: bytes.fromhex("6a0f" "68" + _i32b(hud_sc(240, f))),
+     "MP3 playlist: the title 240 wide"),
+    (0x004C2E80, bytes.fromhex("68f0000000" "57"), 0x004C2E86,
+     lambda f: bytes.fromhex("68" + _i32b(hud_sc(240, f)) + "57"),
+     "MP3 playlist: the repeat icon at x 240"),
+    (0x004C2E99, bytes.fromhex("6a0f" "68f0000000"), 0x004C2EA0,
+     lambda f: bytes.fromhex("6a0f" "68" + _i32b(hud_sc(240, f))),
+     "MP3 playlist: the title 240 wide"),
+    (0x004C2ECE, bytes.fromhex("68ff000000" "57"), 0x004C2ED4,
+     lambda f: bytes.fromhex("68" + _i32b(hud_sc(255, f)) + "57"),
+     "MP3 playlist: the sun / moon icon at x 255"),
+    (0x004C2F3E, bytes.fromhex("6a0f" "6a23" "681d010000"), 0x004C2F47,
+     lambda f: bytes.fromhex("6a0f" "68" + _i32b(hud_sc(320, f) - hud_sc(285, f))
+                             + "68" + _i32b(hud_sc(285, f))),
+     "MP3 playlist: the time at x 285, 35 wide"),
+    # the ticker history (TickerListBox800, 434 wide; the 640 list is tier 0):
+    # the text 5..405, the goto button at 410
+    (0x004C8848, bytes.fromhex("bd90010000" "c74424109a010000"), 0x004C8855,
+     lambda f: bytes.fromhex("bd" + _i32b(hud_sc(405, f) - hud_sc(5, f))
+                             + "c7442410" + _i32b(hud_sc(410, f))),
+     "ticker history: the text 400 wide, the goto button at x 410"),
+    (0x004C8913, bytes.fromhex("6a0f" "55" "6a05" "50"), 0x004C8919,
+     lambda f: bytes.fromhex("6a0f" "55" "6a" + _i8b(hud_sc(5, f)) + "50"),
+     "ticker history: the text at x 5"),
+    # the load / save lists (Load/SaveListBox, 505 wide): the empty slot
+    # 0..260, the name 0..300, the date 279..385, the time 390..505; the
+    # save's details (LoadInfoBox), five rows 0..350
+    (0x004E4F34, bytes.fromhex("6a0f" "6804010000"), 0x004E4F3B,
+     lambda f: bytes.fromhex("6a0f" "68" + _i32b(hud_sc(260, f))),
+     "save list: an empty slot 260 wide"),
+    (0x004E500C, bytes.fromhex("6a0f" "682c010000"), 0x004E5013,
+     lambda f: bytes.fromhex("6a0f" "68" + _i32b(hud_sc(300, f))),
+     "load / save list: the name 300 wide"),
+    (0x004E5057, bytes.fromhex("6a0f" "6a6a" "6817010000"), 0x004E5060,
+     lambda f: bytes.fromhex("6a0f" "68" + _i32b(hud_sc(385, f) - hud_sc(279, f))
+                             + "68" + _i32b(hud_sc(279, f))),
+     "load / save list: the date at x 279, 106 wide"),
+    (0x004E50C4, bytes.fromhex("6a0f" "6a73" "6886010000"), 0x004E50CD,
+     lambda f: bytes.fromhex("6a0f" "68" + _i32b(hud_sc(505, f) - hud_sc(390, f))
+                             + "68" + _i32b(hud_sc(390, f))),
+     "load / save list: the time at x 390, 115 wide"),
+] + [(va, bytes.fromhex("6a0f" "685e010000"), va + 7,
+      lambda f: bytes.fromhex("6a0f" "68" + _i32b(hud_sc(350, f))),
+      f"save details: row {k} 350 wide")
+     for k, va in enumerate((0x004E518F, 0x004E5256, 0x004E5296, 0x004E52FD, 0x004E5338))]
+
+# The Panel's procedural styles: (entry VA, the bytes the jmp replaces).
+# Each is cdecl (rect *, [style 1: the text area's style]).
+PANEL_STYLE_SITES = {
+    1: (0x004C7F50, bytes.fromhex("83ec10" "8b442418")),   # ComboBox text area
+    2: (0x004C7990, bytes.fromhex("83ec10" "53" "56")),    # drop-down list, below
+    3: (0x004C7A70, bytes.fromhex("83ec10" "53" "56")),    # drop-down list, above
+    4: (0x004C7D20, bytes.fromhex("83ec10" "8b442414")),   # scrollbar track
+    5: (0x004C7B50, bytes.fromhex("83ec18" "a170165800")),  # scrollbar thumb
+    6: (0x004C7EC0, bytes.fromhex("8b442404" "53")),       # Slider track
+    7: (0x004C8150, bytes.fromhex("83ec10" "53" "56")),    # tooltip box
+}
+
+# Each style's stripes, in the stock order: (colour, x0, y0, x1, y1), a
+# FillRect [x0, x1) x [y0, y1) in the colour (the three arguments of
+# 0x00411A60). A coordinate is (anchor, stock offset, raw offset): anchor +
+# sc(stock) + raw. Anchors: the rect, and A / B, the edges a style's caps
+# leave (style 1: A = x1 + the cap's width; style 5: A = y1 + the cap's
+# height, B = A + the middle's height). A stock 1-px line at offset r is the
+# band [r, r + 1), so it scales to [sc(r), sc(r + 1)); the raw +1 is a
+# DrawLine's inclusive end. Read from 0x004C7990..0x004C8247.
+PX1, PY1, PX2, PY2, PA, PB = range(6)
+
+
+def _LINE_ROWS(c, r, x0, x1):
+    """A horizontal stock line at row y1 + r, from x0 to x1."""
+    return (c, x0, (PY1, r, 0), x1, (PY1, r + 1, 0))
+
+
+def _COL(c, k, k2, y0, y1):
+    """Stock columns x1 + k .. x1 + k2 - 1, rows y0 to y1."""
+    return (c, (PX1, k, 0), y0, (PX1, k2, 0), y1)
+
+
+_TRACK_LINE, _TRACK_FILL = ((PY1, 0, 0), (PY2, 0, 0)), ((PY1, 0, 0), (PY2, 0, -1))
+_THUMB_LINE, _THUMB_FILL = ((PA, 0, 0), (PB, 0, 1)), ((PA, 0, 0), (PB, 0, 0))
+PANEL_OPS = {
+    1: [_LINE_ROWS((0x6D, 0x6B, 0x82), 0, (PA, 0, 0), (PX2, 0, 1)),
+        _LINE_ROWS((0x9F, 0x9D, 0xB1), 1, (PA, 0, 0), (PX2, 0, 1)),
+        _LINE_ROWS((0xD7, 0xD5, 0xE7), 2, (PA, 0, 0), (PX2, 0, 1)),
+        ((0xEB, 0xE9, 0xF9), (PA, 0, 0), (PY1, 3, 0), (PX2, 0, -1), (PY1, 13, 0)),
+        _LINE_ROWS((0xEE, 0xEC, 0xFA), 13, (PA, 0, 0), (PX2, 0, 1)),
+        _LINE_ROWS((0xF2, 0xF0, 0xFB), 14, (PA, 0, 0), (PX2, 0, 1)),
+        _LINE_ROWS((0xF3, 0xF2, 0xFB), 15, (PA, 0, 0), (PX2, 0, 1))],
+    2: [((0x7A, 0x98, 0xFA), (PX1, 0, 0), (PY1, 0, 0), (PX1, 2, 0), (PY2, 0, 0)),
+        ((0x7A, 0x98, 0xFA), (PX2, -2, 0), (PY1, 0, 0), (PX2, 0, 0), (PY2, 0, 0)),
+        ((0x7A, 0x98, 0xFA), (PX1, 0, 0), (PY2, -2, 0), (PX2, 0, 0), (PY2, 0, 0)),
+        ((0xEB, 0xE9, 0xF9), (PX1, 2, 0), (PY1, 0, 0), (PX2, -2, 0), (PY2, -2, 0))],
+    3: [((0x7A, 0x98, 0xFA), (PX1, 0, 0), (PY1, 0, 0), (PX1, 2, 0), (PY2, 0, 0)),
+        ((0x7A, 0x98, 0xFA), (PX2, -2, 0), (PY1, 0, 0), (PX2, 0, 0), (PY2, 0, 0)),
+        ((0x7A, 0x98, 0xFA), (PX1, 0, 0), (PY1, -2, 0), (PX2, 0, 0), (PY1, 0, 0)),
+        ((0xEB, 0xE9, 0xF9), (PX1, 2, 0), (PY1, 0, 0), (PX2, -2, 0), (PY2, -2, 0))],
+    4: [_COL((0xB7, 0xCE, 0xFE), 0, 1, *_TRACK_LINE),
+        _COL((0xB2, 0xC9, 0xFE), 1, 2, *_TRACK_LINE),
+        _COL((0xA0, 0xBC, 0xFD), 2, 3, *_TRACK_LINE),
+        _COL((0x93, 0xB2, 0xFD), 3, 11, *_TRACK_FILL),
+        _COL((0x83, 0xA2, 0xFA), 11, 12, *_TRACK_LINE),
+        _COL((0x5A, 0x7B, 0xF2), 12, 13, *_TRACK_LINE),
+        _COL((0x2E, 0x51, 0xE9), 13, 14, *_TRACK_LINE)],
+    5: [_COL((0x68, 0xA5, 0x7A), 0, 1, *_THUMB_LINE),
+        _COL((0x42, 0x9F, 0x5A), 1, 2, *_THUMB_LINE),
+        _COL((0x39, 0xB6, 0x64), 2, 3, *_THUMB_LINE),
+        _COL((0x43, 0xC5, 0x73), 3, 9, *_THUMB_FILL),
+        _COL((0x7A, 0xD8, 0x9E), 9, 10, *_THUMB_LINE),
+        _COL((0xB3, 0xEB, 0xCB), 10, 11, *_THUMB_LINE),
+        _COL((0x68, 0xA5, 0x7A), 11, 12, *_THUMB_LINE)],
+    6: [_LINE_ROWS((0x25, 0x42, 0xBD), 0, (PX1, 1, 0), (PX2, -2, 1)),
+        _LINE_ROWS((0x93, 0xB2, 0xFD), 1, (PX1, 1, 0), (PX2, -2, 1)),
+        _LINE_ROWS((0xBB, 0xD0, 0xFF), 2, (PX1, 1, 0), (PX2, -2, 1))],
+    7: [((0x7A, 0x98, 0xFA), (PX1, 0, 0), (PY1, 0, 0), (PX1, 2, 0), (PY2, 0, 0)),
+        ((0x7A, 0x98, 0xFA), (PX2, -2, 0), (PY1, 0, 0), (PX2, 0, 0), (PY2, 0, 0)),
+        ((0x7A, 0x98, 0xFA), (PX1, 0, 0), (PY2, -2, 0), (PX2, 0, 0), (PY2, 0, 0)),
+        ((0x7A, 0x98, 0xFA), (PX1, 0, 0), (PY1, 0, 0), (PX2, 0, 0), (PY1, 2, 0)),
+        ((0xEB, 0xE9, 0xF9), (PX1, 2, 0), (PY1, 2, 0), (PX2, -2, 0), (PY2, -2, 0))],
+}
+PANEL_OP_SIZE, PANEL_OPS_END = 12, 0xFF
+
+# Their pictures: the arrows, buttons and caps above, and the MP3 icons. All
+# in make_hud_tier.RUNTIME_SPRITES; a missing copy falls back to the stock one.
+HUD_CONTROL_SPRITES = sorted([
+    "ui3_bar_message_goto", "ui3_combobox_button", "ui3_combobox_button_b",
+    "ui3_combobox_button_w", "ui3_combobox_textarea", "ui3_combobox_textarea_b",
+    "ui3_combobox_textarea_w", "ui3_dec_flat", "ui3_field_n_left",
+    "ui3_field_n_right", "ui3_inc_flat", "ui3_mp3_icon_moon",
+    "ui3_mp3_icon_repeat", "ui3_mp3_icon_sun", "ui3_ob_goto",
+    "ui3_scrollbar_back", "ui3_scrollbar_down", "ui3_scrollbar_slider",
+    "ui3_scrollbar_up", "ui3_slider_button",
+])
+
+# BUILD-TIER CONSISTENCY. A widget's geometry is fixed when it is built,
+# but some of the code above runs later (a draw, a drag, the drop-down's
+# open, SetRange). If it read HUD_TIER_STATE then, a widget built at one tier
+# and drawn after the tier changed (a GUI load, a resolution change) would
+# draw at the other: a stock Panel drawn at 1.75x paints sc(16) rows into a
+# 16-row rect, past its surface. So every widget class whose later code is
+# tier-dependent records its build tier, and that code uses it:
+#   - the record: operator new at each allocation of the class asks 4 more
+#     bytes and writes the tier into the last 4 ([object + stock size]).
+#     These allocations are the only constructor calls of the classes (every
+#     direct caller of each constructor; no class derives from them);
+#   - draws and SetRange run inside a scope: on entry HUD_TIER_STATE is set to
+#     the object's build tier, on return it is restored. None of them can load
+#     a GUI script (they draw, or move the thumb), so nothing inside sets the
+#     tier;
+#   - the ComboBox's and Slider's mouse handlers are not scoped (a selection
+#     calls the GUI's settings, which may reach anything): their sites read the
+#     build tier directly, and the drop-down's allocations and its scrollbar's
+#     constructor take the ComboBox's;
+#   - the tooltip is created once at start-up but sized by SetText at the
+#     tier of the moment, so SetText re-records its Panel's tier, and its draw
+#     is scoped by it.
+NEW_VA = 0x004EE6FC                  # operator new (cdecl size), a jmp to the import
+STAMPED = {"Panel": 0x50, "ComboBox": 0x90, "scrollbar": 0x78, "Slider": 0x64,
+           "NumberAdjust": 0x70}     # the classes' stock sizes: the record's offset
+COMBO_TIER = ("esi", STAMPED["ComboBox"])    # the ComboBox's, in its mouse handler
+
+# (VA of the call to operator new, class, tier: None = HUD_TIER_STATE, else
+# (reg, offset) of the owner's record, what)
+HUD_CONTROL_ALLOCS = [
+    (0x004A3651, "Panel", None, "ComboBox: its text area"),
+    (0x004A41F9, "Panel", COMBO_TIER, "ComboBox: the drop-down below"),
+    (0x004A4245, "Panel", COMBO_TIER, "ComboBox: the drop-down above"),
+    (0x004A57C8, "Panel", None, "a DialogItem's panel"),
+    (0x004ABA21, "Panel", None, "the script parser: a Panel"),
+    (0x004ABB61, "Panel", None, "the script parser: a Panel"),
+    (0x004B50CC, "Panel", None, "scrollbar: its track"),
+    (0x004B5179, "Panel", None, "scrollbar: its thumb"),
+    (0x004B5B7B, "Panel", None, "Slider: its track"),
+    (0x004C110F, "Panel", None, "the tooltip's box (start-up; re-recorded by SetText)"),
+    (0x004AC232, "ComboBox", None, "the script parser: a ComboBox"),
+    (0x004A414C, "scrollbar", COMBO_TIER, "ComboBox: the drop-down's scrollbar"),
+    (0x004B8407, "scrollbar", None, "Table: its scrollbar"),
+    (0x004C565E, "scrollbar", None, "ListBox: its scrollbar"),
+    (0x004ACA0F, "Slider", None, "the script parser: a Slider"),
+    (0x004AD390, "NumberAdjust", None, "the script parser: a NumberAdjust"),
+    (0x004B731C, "NumberAdjust", None, "a NUMADJ_ table cell"),
+    (0x004B7372, "NumberAdjust", None, "a NUMADJ_ table cell"),
+]
+# Scoped functions, entered by a jmp at their first bytes: (entry VA, the
+# bytes the jmp replaces, stack arguments (thiscall, callee pops), the build
+# tier (reg, offset[, offset]): a chain of loads from the object, what).
+HUD_CONTROL_SCOPES = [
+    (0x004C7890, bytes.fromhex("56" "57" "8bf9" "8a4743"), 0, ("ecx", 0x50),
+     "Panel: draw (its style's function, then its children)"),
+    (0x004A45D0, bytes.fromhex("83ec24" "56" "8bf1"), 0, ("ecx", 0x90), "ComboBox: draw"),
+    (0x004A46C0, bytes.fromhex("83ec6c" "56" "8bf1"), 0, ("ecx", 0x90),
+     "ComboBox: the drop-down's draw (and its separators, 0x004A4940)"),
+    (0x004C64C0, bytes.fromhex("83ec6c" "53" "55"), 0, ("ecx", 0x70), "NumberAdjust: draw"),
+    (0x004B58E0, bytes.fromhex("83ec10" "55" "56"), 1, ("ecx", 0x78),
+     "scrollbar: SetRange (the thumb's size and place)"),
+    (0x004C1200, bytes.fromhex("64a100000000"), 0, ("ecx", 0x24, 0x50),
+     "tooltip: draw (its box, the text inset)"),
+]
+# Scoped calls: (call VA, target, stack arguments, the tier, what).
+HUD_CONTROL_SCOPED_CALLS = [
+    (0x004A4191, 0x004B4EE0, 8, COMBO_TIER,
+     "ComboBox: the drop-down's scrollbar, built at the ComboBox's tier"),
+]
+# Constant sites in the unscoped handlers: {VA: (reg, offset) of the tier}.
+HUD_CONTROL_TIER_AT = {
+    0x004A4108: COMBO_TIER, 0x004A41F3: COMBO_TIER, 0x004A4240: COMBO_TIER,
+    0x004B5DCA: ("esi", STAMPED["Slider"]),
+}
+# Tooltip::SetText's entry (ecx = the tooltip, [+0x24] its Panel).
+TIP_SET_TEXT = (0x004C1170, bytes.fromhex("8b442404" "56"))
+
+# Original addresses the control stubs may branch to.
+HUD_CONTROL_TARGETS = ([r for _, _, r, _, _ in HUD_CONTROL_CONST_SITES]
+                       + [va + len(o) for va, o in PANEL_STYLE_SITES.values()]
+                       + [va + len(o) for va, o, _, _, _ in HUD_CONTROL_SCOPES]
+                       + [t for _, t, _, _, _ in HUD_CONTROL_SCOPED_CALLS]
+                       + [TIP_SET_TEXT[0] + len(TIP_SET_TEXT[1]), NEW_VA]
+                       + [COLOUR_VA, FILL_RECT_VA, BLIT_VA, RELEASE_VA])
+
+
+def panel_ops(style, f):
+    """The style's stripe table at scale f: 12 bytes an op (colour, a pad
+    byte, then four (anchor, i8 offset) pairs), then an end marker."""
+    out = bytearray()
+    for colour, *coords in PANEL_OPS[style]:
+        out += bytes(colour) + b"\0"
+        for anchor, stock, raw in coords:
+            off = hud_sc(stock, f) + raw
+            if not -128 <= off <= 127:
+                raise ValueError(f"style {style}: offset {off} does not fit a byte")
+            out += struct.pack("<Bb", anchor, off)
+    return bytes(out + bytes([0, 0, 0, PANEL_OPS_END]) + bytes(8))
+
+
+def _emit_panel(a, style, tables):
+    """A Panel style at tier 15/20 (cdecl rect *[, style]): its caps through
+    the tier lookup, its stripes through panel_run. tables: {tier: VA}."""
+    site, orig = PANEL_STYLE_SITES[style]
+    p = f"pn{style}"
+    a.label(p)
+    a.emit("833d", HUD_TIER_STATE)
+    a.emit("00")                                # cmp dword [tier],0
+    a.jcc8(0x75, f"{p}_t")
+    a.emit(orig.hex())                          # tier 0: the stock function
+    _jabs(a, "e9", site + len(orig))
+    a.label(f"{p}_t")
+    a.emit("55" "8bec" "53" "56" "57")          # push ebp; mov ebp,esp; push ebx/esi/edi
+    a.emit("83ec18" "8bdc")                     # sub esp,24; mov ebx,esp  the anchors
+    a.emit("8b4508")                            # mov eax,[ebp+8]  the rect
+    for k in range(4):
+        a.emit(f"8b48{4 * k:02x}" f"894b{4 * k:02x}")   # anchors 0..3 = the rect
+    a.emit("be", tables[15])                    # mov esi,the tier 15 table
+    a.emit("833d", HUD_TIER_STATE)
+    a.emit("14")                                # cmp dword [tier],20
+    a.jcc8(0x75, f"{p}_ops")
+    a.emit("be", tables[20])
+    a.label(f"{p}_ops")
+    if style in (2, 3, 6, 7):
+        _call_label(a, "pn_run")
+    elif style == 1:
+        a.emit("56")                            # keep the table
+        a.emit("8b450c")                        # mov eax,[ebp+0xC]  the text area's style
+        a.emit("ff3485", TEXTAREA_CAPS)         # push [caps + eax*4]
+        a.emit("8b0d", SPRITE_ARCHIVE_PTR)
+        _jcc_label32(a, "e8", "e20")            # the tier lookup
+        a.emit("8bf8")                          # mov edi,eax  the caps
+        _call_label(a, "pn_dims")               # ecx = w
+        a.emit("8b03" "03c1" "894310")          # A = x1 + w
+        a.emit("33c0" "8b0b" "8b5304")          # frame 0 at (x1, y1)
+        _call_label(a, "pn_blit")
+        a.emit("5e")                            # pop esi  the table
+        _call_label(a, "pn_run")
+        _call_label(a, "pn_dims")
+        a.emit("8b4308" "2bc1" "40" "8bc8")     # ecx = x2 - w + 1
+        a.emit("8b5304" "b8", 1)                # frame 1 at (x2 - w + 1, y1)
+        _call_label(a, "pn_blit")
+        _call_label(a, "pn_release")
+    elif style == 4:
+        _call_label(a, "pn_run")
+        a.emit("ff35", SCROLL_BACK_CELL)
+        a.emit("8b0d", SPRITE_ARCHIVE_PTR)
+        _jcc_label32(a, "e8", "e20")
+        a.emit("8bf8")
+        a.emit("33c0" "8b0b" "8b5304")          # frame 0 at (x1, y1)
+        _call_label(a, "pn_blit")
+        _call_label(a, "pn_dims")               # edx = h
+        a.emit("8b430c" "2bc2" "8bd0")          # edx = y2 - h
+        a.emit("8b0b" "b8", 1)                  # frame 1 at (x1, y2 - h)
+        _call_label(a, "pn_blit")
+        _call_label(a, "pn_release")
+    elif style == 5:
+        a.emit("56")
+        a.emit("ff35", SCROLL_SLIDER_CELL)
+        a.emit("8b0d", SPRITE_ARCHIVE_PTR)
+        _jcc_label32(a, "e8", "e20")
+        a.emit("8bf8")
+        _call_label(a, "pn_dims")               # edx = h
+        a.emit("8b4304" "03c2" "894310")        # A = y1 + h
+        a.emit("8b4b0c" "2b4b04" "2bca" "2bca")  # ecx = y2 - y1 - 2h
+        a.emit("7902" "33c9")                   # never below 0
+        a.emit("03c8" "894b14")                 # B = A + the middle
+        a.emit("33c0" "8b0b" "8b5304")          # frame 0 at (x1, y1)
+        _call_label(a, "pn_blit")
+        a.emit("5e")
+        a.emit("8b4310" "3b4314")               # no middle: no stripes (as stock)
+        a.jcc8(0x74, f"{p}_bottom")
+        _call_label(a, "pn_run")
+        a.label(f"{p}_bottom")
+        a.emit("8b0b" "8b5314" "b8", 1)         # frame 1 at (x1, B)
+        _call_label(a, "pn_blit")
+        _call_label(a, "pn_release")
+    a.emit("83c418" "5f" "5e" "5b" "5d" "c3")   # add esp,24; pop edi/esi/ebx/ebp; ret
+
+
+def _emit_panel_helpers(a):
+    # pn_run: esi = a stripe table, ebx = the six anchors. FillRect of each
+    # op, in its colour. Keeps ebx, edi, ebp.
+    a.label("pn_run")
+    a.emit("807e03" + f"{PANEL_OPS_END:02x}")   # cmp byte [esi+3],end
+    a.jcc8(0x74, "pr_done")
+    for k in (2, 1, 0):
+        a.emit(f"0fb646{k:02x}" "50")           # push the colour's arguments
+    a.emit("8b0d", DISPLAY_OBJ)
+    a.call(COLOUR_VA)                           # eax = the colour
+    a.emit("83ec10")                            # the rect
+    for k in range(4):
+        a.emit(f"0fb64e{4 + 2 * k:02x}")        # movzx ecx,byte [esi+anchor]
+        a.emit("8b148b")                        # mov edx,[ebx+ecx*4]
+        a.emit(f"0fbe4e{5 + 2 * k:02x}")        # movsx ecx,byte [esi+offset]
+        a.emit("03d1" + f"895424{4 * k:02x}")   # add edx,ecx; mov [esp+4k],edx
+    a.emit("8bd4" "50" "52")                    # push colour; push rect
+    a.emit("8b0d", DISPLAY_OBJ)
+    a.call(FILL_RECT_VA)
+    a.emit("83c410" "83c6" + f"{PANEL_OP_SIZE:02x}")
+    a.jcc8(0xEB, "pn_run")
+    a.label("pr_done")
+    a.emit("c3")
+    # pn_blit: edi = a sprite instance, eax = frame, ecx = x, edx = y
+    a.label("pn_blit")
+    a.emit("c7470803000000" "894714")           # mode 3; the frame
+    a.emit("68", 0x497423F0)
+    a.emit("6a00" "52" "51" "8bcf")
+    a.call(BLIT_VA)
+    a.emit("c3")
+    # pn_dims: edi = a sprite instance -> ecx = w, edx = h
+    a.label("pn_dims")
+    a.emit("8b4730" "8b480c" "8b5710" "8b0c91")   # its frame record
+    a.emit("0fb75110" "0fb7490e" "c3")
+    # pn_release: edi = a sprite instance
+    a.label("pn_release")
+    a.emit("57" "8b0d", SPRITE_ARCHIVE_PTR)
+    a.call(RELEASE_VA)
+    a.emit("c3")
+
+
+def _emit_load_tier(a, src, tag):
+    """eax = a build tier: [reg + off] (then [eax + off2], 0 if eax is 0),
+    and 0 unless it is 15 or 20. Clobbers eax and the flags only."""
+    reg, off, *more = src
+    a.emit(f"8b{0x80 | _REG[reg]:02x}", off)        # mov eax,[reg+off]
+    for k, o in enumerate(more):
+        a.emit("85c0")                              # test eax,eax
+        a.jcc8(0x74, f"{tag}_z")
+        a.emit("8b80", o)                           # mov eax,[eax+o]
+    a.label(f"{tag}_z")
+    a.emit("83f80f")                                # cmp eax,15
+    a.jcc8(0x74, f"{tag}_ok")
+    a.emit("83f814")                                # cmp eax,20
+    a.jcc8(0x74, f"{tag}_ok")
+    a.emit("33c0")
+    a.label(f"{tag}_ok")
+
+
+def _emit_scope(a, tag, nargs, src, target=None, orig=None, resume=None):
+    """HUD_TIER_STATE = the object's build tier around a call (thiscall,
+    nargs stack arguments): of target, or of the original function, whose
+    first bytes (orig) are replayed before a jmp to resume."""
+    a.label(tag)
+    a.emit("ff35", HUD_TIER_STATE)                  # push dword [tier]: the caller's
+    a.emit("50")
+    _emit_load_tier(a, src, tag)
+    a.emit("a3", HUD_TIER_STATE)                    # mov [tier],eax
+    a.emit("58")
+    for _ in range(nargs):
+        a.emit("ff7424" + f"{4 + 4 * nargs:02x}")   # push the arguments again
+    if target is None:
+        _call_label(a, f"{tag}_fn")
+    else:
+        a.call(target)
+    a.emit("8f05", HUD_TIER_STATE)                  # pop dword [tier]: restored
+    a.emit("c2" + struct.pack("<H", 4 * nargs).hex() if nargs else "c3")
+    if target is None:
+        a.label(f"{tag}_fn")
+        a.emit(orig.hex())
+        _jabs(a, "e9", resume)
+
+
+def _emit_stamps(a):
+    """operator new for the stamped classes (cdecl size): size + 4 bytes,
+    the tier in the last 4; at al_g HUD_TIER_STATE's, at al_combo the
+    ComboBox's (esi). Clobbers ecx and edx, as operator new does. And
+    tip_text: SetText's entry, which records the tier in the tooltip's Panel."""
+    a.label("al_g")
+    a.emit("a1", HUD_TIER_STATE)
+    a.jcc8(0xEB, "al_new")
+    a.label("al_combo")
+    reg, off = COMBO_TIER
+    a.emit(f"8b{0x80 | _REG[reg]:02x}", off)
+    a.label("al_new")
+    a.emit("50" "8b442408" "83c004" "50")           # push tier; push size + 4
+    a.call(NEW_VA)
+    a.emit("83c404" "5a" "85c0")                    # edx = the tier
+    a.jcc8(0x74, "al_done")
+    a.emit("8b4c2404" "891408")                     # mov [eax+size],edx
+    a.label("al_done")
+    a.emit("c3")
+    a.label("tip_text")
+    a.emit("50" "8b4124" "85c0")                    # eax = the tooltip's Panel
+    a.jcc8(0x74, "tip_none")
+    a.emit("52" "8b15", HUD_TIER_STATE)
+    a.emit("895050" "5a")                           # [Panel + 0x50] = the tier
+    a.label("tip_none")
+    a.emit("58")
+    a.emit(TIP_SET_TEXT[1].hex())
+    _jabs(a, "e9", TIP_SET_TEXT[0] + len(TIP_SET_TEXT[1]))
+
+
+def build_hud_controls(va, e20, item, button, tables_va=None):
+    """The control stubs at va, then the Panel stripe tables. e20: Task 6's
+    tier lookup; item, button: the Image / Button name wrappers. Returns
+    (code + tables, {site VA: entry VA})."""
+    def body(tvas):
+        a = _Asm(va)
+        a.labels["e20"] = e20 - va              # an outside label, for rel32 calls
+        _emit_const_sites(a, HUD_CONTROL_CONST_SITES, "cc", HUD_CONTROL_TIER_AT)
+        for style in sorted(PANEL_STYLE_SITES):
+            _emit_panel(a, style, tvas[style])
+        _emit_panel_helpers(a)
+        for k, (site, orig, nargs, src, _) in enumerate(HUD_CONTROL_SCOPES):
+            _emit_scope(a, f"sc{k}", nargs, src, orig=orig, resume=site + len(orig))
+        for k, (site, target, nargs, src, _) in enumerate(HUD_CONTROL_SCOPED_CALLS):
+            _emit_scope(a, f"scc{k}", nargs, src, target=target)
+        _emit_stamps(a)
+        return a
+    dummy = {s: {15: 0, 20: 0} for s in PANEL_STYLE_SITES}
+    n = len(body(dummy).bytes())                # every instruction is fixed-size
+    tables, tvas, at = b"", {}, va + n
+    for style in sorted(PANEL_STYLE_SITES):
+        tvas[style] = {}
+        for t in HUD_TIERS:
+            blob = panel_ops(style, hud_factor(t))
+            tvas[style][t] = at + len(tables)
+            tables += blob
+    a = body(tvas)
+    code = a.bytes()
+    assert len(code) == n
+    L = a.labels
+    entries = {}
+    for k, (site, _, _, _, _) in enumerate(HUD_CONTROL_CONST_SITES):
+        entries[site] = va + L[f"cc{k}"]
+    for style, (site, _) in PANEL_STYLE_SITES.items():
+        entries[site] = va + L[f"pn{style}"]
+    for site, _ in HUD_CONTROL_LOOKUPS:
+        entries[site] = e20
+    for site, ctor, _ in HUD_CONTROL_NAMED:
+        entries[site] = button if ctor == BUTTON_CTOR_VA else item
+    for k, (site, _, _, _, _) in enumerate(HUD_CONTROL_SCOPES):
+        entries[site] = va + L[f"sc{k}"]
+    for k, (site, _, _, _, _) in enumerate(HUD_CONTROL_SCOPED_CALLS):
+        entries[site] = va + L[f"scc{k}"]
+    for site, _, src, _ in HUD_CONTROL_ALLOCS:
+        entries[site] = va + L["al_g" if src is None else "al_combo"]
+    entries[TIP_SET_TEXT[0]] = va + L["tip_text"]
+    return code + tables, entries
+
+
+# (file offset, original bytes, what), as HUD_GEOMETRY_SITES.
+HUD_CONTROL_SITES = (
+    [(va - 0x400000, _call_bytes(va, LOOKUP_FWD_VA), what) for va, what in HUD_CONTROL_LOOKUPS]
+    + [(va - 0x400000, _call_bytes(va, ctor), what) for va, ctor, what in HUD_CONTROL_NAMED]
+    + [(va - 0x400000, orig, what) for va, orig, _, _, what in HUD_CONTROL_CONST_SITES]
+    + [(va - 0x400000, orig, f"Panel style {s}: its stripes and caps at the tier")
+       for s, (va, orig) in sorted(PANEL_STYLE_SITES.items())]
+    + [(va - 0x400000, _call_bytes(va, NEW_VA), f"{cls}: record its build tier ({what})")
+       for va, cls, _, what in HUD_CONTROL_ALLOCS]
+    + [(va - 0x400000, orig, f"scope: {what}") for va, orig, _, _, what in HUD_CONTROL_SCOPES]
+    + [(va - 0x400000, _call_bytes(va, t), f"scope: {what}")
+       for va, t, _, _, what in HUD_CONTROL_SCOPED_CALLS]
+    + [(TIP_SET_TEXT[0] - 0x400000, TIP_SET_TEXT[1],
+        "tooltip: SetText records its Panel's tier")])
+# The sites re-pointed by a call (the others are a jmp, then nops).
+HUD_CONTROL_CALL_SITES = ({va for va, _ in HUD_CONTROL_LOOKUPS}
+                          | {va for va, _, _ in HUD_CONTROL_NAMED}
+                          | {va for va, _, _, _ in HUD_CONTROL_ALLOCS}
+                          | {va for va, _, _, _, _ in HUD_CONTROL_SCOPED_CALLS})
+
+
+def apply_hud_controls(data):
+    """The child-widget hooks above. Needs apply_hud_radar first (its .hudsc
+    slot and the Button wrapper). Raises ValueError, writing nothing, if any
+    site does not hold its pristine bytes. Returns the bytes of .hudsc used."""
+    sec = _find_section(data, HUDSC_NAME)
+    if sec is None:
+        raise ValueError("no .hudsc section (apply_hud_pictures first)")
+    sec_off, sec_va, sec_len = sec
+    e20, _, _ = build_hud_lookup_stub(sec_va)
+    geo, gent = build_hud_geometry(sec_va + HUDSC_PICTURES_END, e20)
+    radar, rent = build_hud_radar(sec_va + HUDSC_GEOMETRY_END, e20,
+                                  gent["scaled_name"], gent["item"])
+    o = sec_off + HUDSC_GEOMETRY_END
+    if bytes(data[o:o + len(radar)]) != radar:
+        raise ValueError("no radar stubs in .hudsc (apply_hud_radar first)")
+    if sec_len < HUDSC_CONTROLS_END:
+        raise ValueError(f".hudsc is {sec_len} bytes, the controls' slot ends at "
+                         f"{HUDSC_CONTROLS_END}")
+    for off, orig, what in HUD_CONTROL_SITES:
+        if bytes(data[off:off + len(orig)]) != orig:
+            raise ValueError(f"0x{off + 0x400000:08X} ({what}) does not hold its "
+                             "pristine bytes")
+    if any(data[sec_off + HUDSC_RADAR_END:sec_off + HUDSC_CONTROLS_END]):
+        raise ValueError(".hudsc's controls slot is not all zeros")
+
+    code_va = sec_va + HUDSC_RADAR_END
+    code, entries = build_hud_controls(code_va, e20, gent["item"], rent["button"])
+    if len(code) > HUDSC_CONTROLS_END - HUDSC_RADAR_END:
+        raise ValueError(f"control stubs are {len(code)} bytes, slot holds "
+                         f"{HUDSC_CONTROLS_END - HUDSC_RADAR_END}")
+
+    o = sec_off + HUDSC_RADAR_END
+    data[o:o + len(code)] = code
+    for off, orig, what in HUD_CONTROL_SITES:
+        va = off + 0x400000
+        if va in HUD_CONTROL_CALL_SITES:        # a call: re-point it
+            data[off:off + 5] = _call_bytes(va, entries[va])
+        else:                                   # jmp to the stub, then nops
+            data[off:off + len(orig)] = (b"\xe9" + _rel32(entries[va], va + 5)
+                                         + b"\x90" * (len(orig) - 5))
+    print(f"  {len(HUD_CONTROL_LOOKUPS)} sprite-size lookups -> the tier lookup; "
+          f"{len(HUD_CONTROL_NAMED)} child constructors -> the name wrappers")
+    print(f"  {len(HUD_CONTROL_CONST_SITES)} constant sites (ComboBox, scrollbar, "
+          f"Slider, NumberAdjust, Table, MP3 playlist, ticker history, load / save lists)")
+    print(f"  {len(PANEL_STYLE_SITES)} Panel styles draw their stripes and caps at "
+          "the tier")
+    print(f"  {len(HUD_CONTROL_ALLOCS)} allocations record their widget's build tier; "
+          f"{len(HUD_CONTROL_SCOPES) + len(HUD_CONTROL_SCOPED_CALLS)} draws / calls run "
+          "at it")
+    print(f"  {len(code)} bytes of control stubs and tables at 0x{code_va:08X} (.hudsc)")
+    return len(code)
+
+
+# --------------------------------------------------------------------------
+# BeachLife.ini [Video] HudScale survives the game's own settings saves
+# (--hud-scale). docs/reference/hud.md, "HUD scale tiers": the override.
+#
+# The settings object ([[0x5BB02C]+0x54]) has two routines that rewrite the
+# whole INI: Settings::Save 0x004E6760 and the settings destructor
+# 0x004E6540. Each fopen()s [this+4] (the INI's full path) "wt", which
+# truncates it, closes it, then writes every key the 2002 game knows with
+# WritePrivateProfileStringA, and nothing else. They are the only users of
+# the "wt" string (0x00573644). Save is called at 0x004E9AD7 (the in-game
+# screen's setup, right after SetResolution and before its GUI load, so
+# before the HUD getter), 0x004C2840 (Options) and 0x004A1CA9 (a tail jmp);
+# the destructor at 0x004E2E67 (the app's shutdown 0x004E2E00, from WinMain
+# 0x004A0ADE).
+#
+# The order that matters: WinMain creates the app (0x004A09F1 -> 0x004E2530),
+# whose constructor creates the settings object (0x004E2605 -> 0x004E6330)
+# and only then stores it at [app+0x54] (0x004E260E), the pointer every saver
+# call goes through. The settings constructor's last call is Settings::Load
+# 0x004E6D10 (at 0x004E651F), the startup INI load: every
+# GetPrivateProfileStringA site from 0x004E6D20 to 0x004E7C50 is in it or
+# the loaders it calls (0x004E7430 Sound, 0x004E6FE0 Dialog, 0x004E7C40
+# Video). So the startup load runs before any rewrite, on every launch path
+# -- first run, front end -> scenario, loading a save -- because all of them
+# run inside WinMain's loop, after the app exists.
+#
+# So:
+#   load     the constructor's `call Settings::Load` calls a stub that runs the
+#            load, then reads [Video] HudScale ONCE into HUD_INI_VALUE (8
+#            bytes, GetPrivateProfileStringA's nSize) with an lpDefault no
+#            INI line can hold ("\x01"), and sets HUD_INI_STATE to 2
+#            (present) or 1 (absent; the value is then zeroed, ""). It
+#            returns Load's al, as the constructor expects.
+#   save     Save's epilogue (0x004E681E) jumps to a stub that writes
+#            [Video] HudScale=<stored value> back when the state is 2, then
+#            runs the epilogue.
+#   dtor     the destructor's first instruction after its last INI write
+#            (0x004E6623, push 0x4209C0) jumps to the same write, then
+#            resumes at 0x004E6628. That is before it frees [this+4].
+# The getter (build_hud_getter_stub) matches HUD_INI_VALUE instead of reading
+# the file. So an INI edited while the game runs counts from the next launch,
+# and the game's next save (at the latest, its exit) writes back the value
+# read at launch. With no key at launch the files the savers write are the
+# stock game's, byte for byte (the installer adds HudScale=auto).
+SETTINGS_LOAD_VA = 0x004E6D10        # thiscall Settings::Load(), no arguments, al
+SETTINGS_LOAD_SITE = 0x004E651F      # the settings constructor's call to it
+SETTINGS_SAVE_VA = 0x004E6760
+SAVE_TAIL_VA = 0x004E681E            # Save's epilogue, after its last INI write
+SAVE_TAIL_ORIG = bytes.fromhex("5f" "5e" "5b" "81c480000000" "c3")
+SETTINGS_DTOR_VA = 0x004E6540
+DTOR_SITE_VA = 0x004E6623            # the destructor, after its last INI write
+DTOR_SITE_ORIG = bytes.fromhex("68c0094200")                # push 0x4209C0
+DTOR_RESUME_VA = 0x004E6628
+WRITE_PROFILE_STRING_IAT = 0x004F3070   # KERNEL32!WritePrivateProfileStringA
+HUDSC_INI_END = 0x4000               # .hudsc: these stubs, HUDSC_CONTROLS_END..here
+HUD_INI_SITES = [(SETTINGS_LOAD_SITE, _call_bytes(SETTINGS_LOAD_SITE, SETTINGS_LOAD_VA)),
+                 (SAVE_TAIL_VA, SAVE_TAIL_ORIG),
+                 (DTOR_SITE_VA, DTOR_SITE_ORIG)]
+CALL_EDI = bytes.fromhex("ffd7")     # each saver's last WritePrivateProfileStringA
+
+
+def build_hud_ini_stubs(va, key_va, absent_va):
+    """The load hook, the shared write-back and the two saver tails (see
+    above). Returns (code, {"load", "writeback", "save", "dtor": va})."""
+    a = _Asm(va)
+    # load: in place of `call Settings::Load`, ecx = the settings object
+    a.label("load")
+    a.emit("51")                                # push ecx         this
+    a.call(SETTINGS_LOAD_VA)                    # the startup INI load
+    a.emit("59")                                # pop ecx
+    a.emit("50")                                # push eax         its result (al)
+    a.emit("833d", HUD_INI_STATE)
+    a.emit("00")                                # cmp dword [state],0
+    a.jcc8(0x75, "loaded")                      # jne: read once
+    # GetPrivateProfileStringA("Video", "HudScale", "\x01", value, 8, [ecx+4])
+    a.emit("ff7104")                            # push [ecx+4]     the INI's full path
+    a.emit("6a" + f"{HUD_INI_BUF:02x}")         # push 8
+    a.emit("68", HUD_INI_VALUE)                 # push value
+    a.emit("68", absent_va)                     # push "\x01"
+    a.emit("68", key_va)                        # push "HudScale"
+    a.emit("68", HUD_VIDEO_VA)                  # push "Video"
+    a.emit("ff15", GET_PROFILE_STRING_IAT)      # call [GetPrivateProfileStringA]
+    a.emit("b8", 1)                             # mov eax,1        absent
+    a.emit("66813d", HUD_INI_VALUE)
+    a.emit("0100")                              # cmp word [value],"\x01",NUL
+    a.jcc8(0x75, "present")
+    a.emit("8325", HUD_INI_VALUE)
+    a.emit("00")                                # and dword [value],0: ""
+    a.jcc8(0xEB, "state")
+    a.label("present")
+    a.emit("40")                                # inc eax          2: present
+    a.label("state")
+    a.emit("a3", HUD_INI_STATE)                 # mov [state],eax
+    a.label("loaded")
+    a.emit("58")                                # pop eax
+    a.emit("c3")                                # ret
+    # writeback: esi = the settings object. Every register kept.
+    a.label("writeback")
+    a.emit("833d", HUD_INI_STATE)
+    a.emit("02")                                # cmp dword [state],2
+    a.jcc8(0x75, "kept")                        # absent: the stock file
+    a.emit("60")                                # pushad
+    a.emit("ff7604")                            # push [esi+4]     the INI's full path
+    a.emit("68", HUD_INI_VALUE)                 # push value
+    a.emit("68", key_va)                        # push "HudScale"
+    a.emit("68", HUD_VIDEO_VA)                  # push "Video"
+    a.emit("ff15", WRITE_PROFILE_STRING_IAT)    # call [WritePrivateProfileStringA]
+    a.emit("61")                                # popad
+    a.label("kept")
+    a.emit("c3")                                # ret
+    # save: jmp from SAVE_TAIL_VA, esi = this
+    a.label("save")
+    a.call(va + a.labels["writeback"])
+    a.emit(SAVE_TAIL_ORIG.hex())                # pop edi/esi/ebx; add esp,0x80; ret
+    # dtor: jmp from DTOR_SITE_VA, esi = this
+    a.label("dtor")
+    a.call(va + a.labels["writeback"])
+    a.emit(DTOR_SITE_ORIG.hex())                # push 0x4209C0
+    _jabs(a, "e9", DTOR_RESUME_VA)
+    code = a.bytes()
+    return code, {k: va + a.labels[k] for k in ("load", "writeback", "save", "dtor")}
+
+
+def apply_hud_ini(data):
+    """HudScale read once at the startup INI load and written back by both
+    settings savers (see above). Needs apply_hud_scale (its strings) and
+    apply_hud_controls (the .hudsc slot before this one) first. Raises
+    ValueError, writing nothing, if any site is not as expected. Returns the
+    bytes of .hudsc used."""
+    sec = _find_section(data, HUDSC_NAME)
+    if sec is None:
+        raise ValueError("no .hudsc section (apply_hud_pictures first)")
+    sec_off, sec_va, sec_len = sec
+    if sec_len < HUDSC_INI_END:
+        raise ValueError(f".hudsc is {sec_len} bytes, the INI slot ends at "
+                         f"{HUDSC_INI_END}")
+    hud_script_names(data)                      # the getter's strings are there
+    _, _, key_va, absent_va = _hud_name_blob(data, text_tail_padding(data)[1])
+    for va, orig in HUD_INI_SITES:
+        off = va - 0x400000
+        if bytes(data[off:off + len(orig)]) != orig:
+            raise ValueError(f"0x{va:08X} does not hold its pristine bytes")
+    for va in (SAVE_TAIL_VA, DTOR_SITE_VA):
+        if bytes(data[va - 0x400000 - 2:va - 0x400000]) != CALL_EDI:
+            raise ValueError(f"0x{va:08X} does not follow the last INI write")
+    for iat, name in ((GET_PROFILE_STRING_IAT, b"GetPrivateProfileStringA"),
+                      (WRITE_PROFILE_STRING_IAT, b"WritePrivateProfileStringA")):
+        hint = struct.unpack_from("<I", data, iat - 0x400000)[0]
+        if _cstr_at(data, 0x400000 + hint + 2) != name:
+            raise ValueError(f"IAT 0x{iat:08X} is not {name.decode()}")
+    if any(data[sec_off + HUDSC_CONTROLS_END:sec_off + HUDSC_INI_END]):
+        raise ValueError(".hudsc's INI slot is not all zeros")
+
+    code_va = sec_va + HUDSC_CONTROLS_END
+    code, ent = build_hud_ini_stubs(code_va, key_va, absent_va)
+    if len(code) > HUDSC_INI_END - HUDSC_CONTROLS_END:
+        raise ValueError(f"INI stubs are {len(code)} bytes, slot holds "
+                         f"{HUDSC_INI_END - HUDSC_CONTROLS_END}")
+
+    o = sec_off + HUDSC_CONTROLS_END
+    data[o:o + len(code)] = code
+    off = SETTINGS_LOAD_SITE - 0x400000
+    data[off:off + 5] = _call_bytes(SETTINGS_LOAD_SITE, ent["load"])
+    off = SAVE_TAIL_VA - 0x400000
+    data[off:off + len(SAVE_TAIL_ORIG)] = (b"\xe9" + _rel32(ent["save"], SAVE_TAIL_VA + 5)
+                                           + b"\x90" * (len(SAVE_TAIL_ORIG) - 5))
+    off = DTOR_SITE_VA - 0x400000
+    data[off:off + 5] = b"\xe9" + _rel32(ent["dtor"], DTOR_SITE_VA + 5)
+    print(f"  0x{SETTINGS_LOAD_SITE - 0x400000:06X}  the startup INI load reads "
+          f"[Video] HudScale once, at 0x{ent['load']:08X}")
+    print(f"  0x{SAVE_TAIL_VA - 0x400000:06X}  Settings::Save writes it back "
+          f"(0x{ent['save']:08X})")
+    print(f"  0x{DTOR_SITE_VA - 0x400000:06X}  the exit save writes it back "
+          f"(0x{ent['dtor']:08X})")
+    print(f"  value at 0x{HUD_INI_VALUE:08X}, state at 0x{HUD_INI_STATE:08X} (.data "
+          f"tail); {len(code)} bytes at 0x{code_va:08X} (.hudsc)")
+    return len(code)
+
+
 def parse_res(s):
     try:
         w, h = s.lower().split("x")
@@ -2357,7 +5059,7 @@ def check_constraints(t):
 def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
           camera_fix=False, frontend=None, loading_bar=None,
           loading_screens=None, photo_mode=False, credits_font=None,
-          cursors=None, controls=False, wide_zoom=False):
+          cursors=None, controls=False, wide_zoom=False, hud_scale=False):
     data = bytearray(open(src, "rb").read())
     md5 = hashlib.md5(data).hexdigest()
     if md5 != EXPECTED_MD5:
@@ -2469,6 +5171,14 @@ def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
         if not apply_controls(data):
             return False
 
+    if hud_scale:
+        print("HUD scale (the in-game HUD script follows the resolution):")
+        try:
+            apply_hud_scale(data)
+        except ValueError as e:
+            print(f"  {e}")
+            return False
+
     if wide_zoom:
         print("wide zoom (zoom level 2 on screens wider than the map):")
         # The sea blocks are chosen from the maps beside the pristine exe --
@@ -2509,6 +5219,39 @@ def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
               f"({picked} bytes)")
         print(f"  minimap: the camera rectangle's 12 DrawLine calls are clamped "
               f"to the minimap ({radar} bytes)")
+
+    if hud_scale:
+        # After --wide-zoom, so .wzoom keeps its VA and .hudsc goes last.
+        print("HUD scale (run-time pictures use their scaled copies):")
+        try:
+            apply_hud_pictures(data)
+        except ValueError as e:
+            print(f"  {e}")
+            return False
+        print("HUD scale (exe code that assumes stock HUD sizes):")
+        try:
+            apply_hud_geometry(data)
+        except ValueError as e:
+            print(f"  {e}")
+            return False
+        print("HUD scale (the minimap follows the tier):")
+        try:
+            apply_hud_radar(data)
+        except ValueError as e:
+            print(f"  {e}")
+            return False
+        print("HUD scale (the controls the exe builds inside widgets):")
+        try:
+            apply_hud_controls(data)
+        except ValueError as e:
+            print(f"  {e}")
+            return False
+        print("HUD scale (BeachLife.ini HudScale survives the game's settings saves):")
+        try:
+            apply_hud_ini(data)
+        except ValueError as e:
+            print(f"  {e}")
+            return False
 
     if dry_run:
         print("\n(dry run - nothing written)")
@@ -2596,6 +5339,18 @@ def main():
                          "same map past its side edges. Needs --camera-fix; "
                          "adds a fifth section, .wzoom. Run from the game "
                          "root: the sea blocks are chosen from Data/Scenario.")
+    ap.add_argument("--hud-scale", action="store_true",
+                    help="in-game HUD at 1.25x from 1920x1080 and 1.75x from "
+                         "2560x1440: the HUD loads GUI[_Polish]15/20.PIS by "
+                         "the current resolution, capped by BeachLife.ini "
+                         "[Video] HudScale=auto|1|1.25|1.75; the pictures "
+                         "VariableImage widgets pick at run time use their "
+                         "u15_/u20_ copies (adds a section, .hudsc), as do "
+                         "the build palette and swapped toolbar buttons; "
+                         "tooltips and MP3 pips scale; saved dialog "
+                         "positions are clamped on screen. Needs "
+                         "the tier scripts, sprites and fonts "
+                         "(make_hud_tier.py).")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
@@ -2650,7 +5405,7 @@ def main():
     return 0 if patch(a.src, a.dst, targets, a.dry_run,
                       a.cap_zoom, a.zoom_fix, a.camera_fix, fe, lb,
                       a.loading_screens, a.photo_mode, cf, a.cursors,
-                      a.controls, a.wide_zoom) else 1
+                      a.controls, a.wide_zoom, a.hud_scale) else 1
 
 
 if __name__ == "__main__":

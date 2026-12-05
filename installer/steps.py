@@ -115,6 +115,8 @@ def build(game_dir, payload_dir, options, log=None,
         # zoom level 2 on screens wider than the map: centred, sea past the
         # sides. Reads the twelve maps beside --src to choose the sea blocks.
         "--wide-zoom",
+        # the in-game HUD at 1.25x / 1.75x; needs the tier files built below
+        "--hud-scale",
     ]
     if options.cursors:
         patch_argv += ["--cursors", str(CURSOR_SIZE)]
@@ -191,11 +193,22 @@ def build(game_dir, payload_dir, options, log=None,
              ["--import", name, "--indir", "modding/fe_buttons/new",
               "--resize"])
 
+    # The HUD tiers. AFTER every step above, for three reasons: it derives
+    # GUI15/GUI20 (and GUI_Polish15/20) from the finished stock scripts, so the
+    # .ble patches must be in; it generates the x15/x20 fonts from the
+    # backed-up stock fonts, so the toolchain's reference copies must exist;
+    # and it APPENDS to the sprite archive, whose 467 MB backup the first
+    # `blsprite --import` makes. Run before that import, the backup would
+    # already hold the tier sprites. The verification (section 7) follows it.
+    tool("Building the 1.25x HUD", "make_hud_tier.py", ["--tier", "15"])
+    tool("Building the 1.75x HUD", "make_hud_tier.py", ["--tier", "20"])
+
     # --- 6. configuration --------------------------------------------------
     action("Writing the configuration",
            _config_writer(game_dir, payload_dir, options, edition))
 
     # --- 7. verification ---------------------------------------------------
+    tool("Verifying the HUD tiers", "make_hud_tier.py", ["--check"])
     tool("Verifying the GUI scripts", "check_gui.py", [])
     tool("Verifying the sprite archive", "blsprite.py", ["--check"])
 
@@ -317,6 +330,7 @@ def _config_writer(game_dir, payload_dir, options, edition=ENGLISH):
             # would point it at a text_uk.ble it does not have.
             set_language(ini, edition.index)
         set_resolution(ini, options.resolution)
+        set_hud_scale(ini)
     return run
 
 
@@ -354,6 +368,33 @@ def set_resolution(ini_path, resolution) -> None:
         out += ["[Video]", f"ResWidth={width}", f"ResHeight={height}"]
 
     path.write_bytes(("\r\n".join(out) + "\r\n").encode("latin-1"))
+
+
+def set_hud_scale(ini_path) -> None:
+    """Add `HudScale=auto` to [Video] when the key is absent.
+
+    A value the player set is never overwritten. Same binary / CRLF handling
+    as `set_resolution`.
+    """
+    path = Path(ini_path)
+    lines = path.read_bytes().decode("latin-1").splitlines()
+    section, last_video = None, None
+    for i, line in enumerate(lines):
+        stripped = line.strip().lower()
+        if stripped.startswith("["):
+            section = stripped
+            if section == "[video]":
+                last_video = i
+        elif section == "[video]":
+            if stripped.startswith("hudscale"):
+                return
+            if stripped:
+                last_video = i
+    if last_video is None:
+        lines += ["[Video]", "HudScale=auto"]
+    else:
+        lines.insert(last_video + 1, "HudScale=auto")
+    path.write_bytes(("\r\n".join(lines) + "\r\n").encode("latin-1"))
 
 
 def set_language(ini_path, index) -> None:

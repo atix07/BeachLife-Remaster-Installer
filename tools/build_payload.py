@@ -62,7 +62,7 @@ CONFIG_FILES = ["DDrawCompat-BeachLife.ini", "BeachLife.ini"]
 # returns None -- so leaving it out does not fail, it silently SKIPS the
 # check. That check caught a step-ordering bug during development; shipping
 # it disabled would be worse than not having it.
-SKIP_SCRIPTS = {"scale_hud.py", "test_blsprite.py", "make_loading_screens.py",
+SKIP_SCRIPTS = {"test_blsprite.py", "make_loading_screens.py",
                 "align_menu.py", "loading_frame.py", "screens_tool.py"}
 
 ALL_TOOL_NAMES = ({f[:-3] for f in os.listdir(os.path.join(ROOT, SCRIPTS_SRC))

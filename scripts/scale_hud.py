@@ -59,13 +59,20 @@ until you look:
                           args 5-6 are a font index and a flag, never scaled.
   Bar / Slider            args 0-3 only -- the pair after the rect is a value
                           RANGE (0,1), not coordinates
-  DialogItem              SIZE ONLY: x1,y1 keep their anchor and value, x2/y2
-                          become x1 + scale*(x2-x1). Proven in-game: the
-                          background sprite is blitted at its own size and the
-                          rect only has to agree with it.
+  DialogItem              the SIZE becomes sc(size); a floating dialog keeps
+                          x1,y1. Proven in-game: the background sprite is
+                          blitted at its own size and the rect only has to
+                          agree with it. Edge-anchored headers (R, B) scale
+                          about their edge -- see _header_axis.
+  RadioGroup, TabWindow   0-3, sized sc(x1) + sc(w) so their children fit.
 
 Coordinates may carry an anchor prefix -- B, R, BR, C, CY (bottom / right /
-bottom-right / centred). The prefix is preserved and only the number scales.
+bottom-right / centred), on the first argument only. The prefix is preserved
+and only the number scales.
+
+Every tier script must pass the game's own parser (gui_parse.py): a child
+past its parent's width/height makes the game exit silently, and the parser
+has no minus sign. make_tier_script checks both and refuses otherwise.
 
 ==========================================================================
 Known limitation
@@ -79,6 +86,7 @@ had to grow first, because 566 of 765 text boxes were 15px tall and GuiFont8
 ink is already 13px. Fonts are the next step, not this one.
 """
 import argparse
+import math
 import os
 import re
 import shutil
@@ -86,6 +94,8 @@ import struct
 import sys
 
 import blsprite as B
+import gui_parse
+import hud_tier as T
 
 GUI_BLE = os.path.join("Data", "Script", "GUI", "GUI.ble")
 GUI_BAK = os.path.join("modding", "backup", "Script", "GUI", "GUI.ble")
@@ -113,6 +123,15 @@ COORD_ARGS = {
     "ImageList": (0, 1, 2, 3, 4, 5),
     "Font": (),
 }
+# Widgets whose `{` makes them the parser's parent for the widgets inside
+# (gui_parse), and whose children must stay inside their width/height. Their
+# scaled rect is sc(x1) + sc(w), like a sprite-matched rect: per-value
+# sc(x2) - sc(x1) can come out 1 px smaller than sc(w), and a child that
+# fills the side exactly in stock then pokes out by 1 (GUI15 TowerInfo, the
+# silent exit). make_tier_script clamps whatever still does not fit.
+# Anchored ones (the toolbar's B-anchored speed group) keep per-value scaling.
+CONTAINERS = ("RadioGroup", "TabWindow")
+SCROLL_RECT_WIDGETS = ("Table", "ListBox")   # args 4-7: the scrollbar's rect
 COORD_TAB = (0, 1, 2, 3)         # <TABSomething(...)>
 COORD_COL = (3, 4)               # <COLn(...)>
 
@@ -125,15 +144,20 @@ NUM = re.compile(r"^(BC|BR|BS|CY|B|C|R)?(-?\d+)$")
 NUM_LEAD = re.compile(r"^(BC|BR|BS|CY|B|C|R)?(-?\d+)(\s+\S.*)$")
 
 
-def scale_token(tok, n):
-    """Scale one coordinate, preserving any anchor prefix. Non-numeric -> None."""
+def scale_token(tok, n, value=None, floor=False):
+    """Scale one coordinate by n (int or float, via hud_tier.sc), preserving
+    any anchor prefix. Non-numeric -> None. `value`, if given, replaces the
+    scaled number (used for rects that must stay equal to their sprite)."""
     t = tok.strip()
+    sc = (lambda v, f: math.floor(v * f)) if floor else T.sc
     m = NUM.match(t)
     if m:
-        return f"{m.group(1) or ''}{int(m.group(2)) * n}"
+        v = sc(int(m.group(2)), n) if value is None else value
+        return f"{m.group(1) or ''}{v}"
     m = NUM_LEAD.match(t)
     if m:
-        return f"{m.group(1) or ''}{int(m.group(2)) * n}{m.group(3)}"
+        v = sc(int(m.group(2)), n) if value is None else value
+        return f"{m.group(1) or ''}{v}{m.group(3)}"
     return None
 
 
@@ -142,8 +166,16 @@ def split_args(inner):
     return inner.split(",")
 
 
-def scale_line(line, n, stats):
-    """Rewrite one widget line. Returns the new line."""
+def scale_line(line, n, stats, matched=False, controls=False):
+    """Rewrite one widget line. Returns the new line.
+
+    matched: the widget's stock rect equals its sprite size, so x2/y2 are
+    written as sc(x1)+sc(w) / sc(y1)+sc(h), which keeps the rect equal to the
+    scaled sprite when n is not an integer.
+    controls: the HUD tiers, whose exe draws the controls it builds inside
+    widgets at the tier (patch_beachlife.apply_hud_controls): a Table /
+    ListBox scroll rect keeps its inclusive width scaled, and a ComboBox its
+    inclusive height, so the scaled arrows fit them."""
     m = re.match(r"^(\s*)(<?)([A-Za-z_]\w*)(\s*)\(([^()]*)\)(.*)$", line)
     if not m:
         return line
@@ -162,13 +194,44 @@ def scale_line(line, n, stats):
         return line
 
     args = split_args(inner)
+    over = {}
+    if (matched or kw in CONTAINERS) and len(args) >= 4:
+        p = [NUM.match(a.strip()) or NUM_LEAD.match(a.strip()) for a in args[:4]]
+        if all(p) and not (kw in CONTAINERS and not matched
+                           and any(q.group(1) for q in p)):
+            x1, y1, x2, y2 = (int(q.group(2)) for q in p)
+            over = {2: T.sc(x1, n) + T.sc(x2 - x1, n),
+                    3: T.sc(y1, n) + T.sc(y2 - y1, n)}
+    if controls and kw in SCROLL_RECT_WIDGETS and len(args) >= 8:
+        # The scrollbar (0x004B4EE0) draws its arrows, track and thumb
+        # sc(14) px wide from x1 (patch_beachlife.apply_hud_controls); the
+        # stock scroll rects are 14-17 px wide counting both edges. So the
+        # scaled rect keeps that inclusive width: x2 = sc(x1) + sc(w + 1) - 1
+        # (per-value sc(x2) can come out 1-2 px narrower than the arrows).
+        p = [NUM.match(a.strip()) for a in args[4:8]]
+        if all(p) and not any(q.group(1) for q in p):
+            sx1, _, sx2, _ = (int(q.group(2)) for q in p)
+            if sx2 > sx1:
+                over[6] = T.sc(sx1, n) + T.sc(sx2 - sx1 + 1, n) - 1
+    if controls and kw == "ComboBox" and len(args) >= 4:
+        # Its arrow and text area are 16 px high, the stock rect 15 (both
+        # edges counted, 16): the scaled rect keeps that inclusive height,
+        # y2 = sc(y1) + sc(h + 1) - 1, or the sc(16) arrow pokes out by 1.
+        p = [NUM.match(a.strip()) for a in args[:4]]
+        if all(p) and not any(q.group(1) for q in p):
+            _, cy1, _, cy2 = (int(q.group(2)) for q in p)
+            if cy2 > cy1:
+                over[3] = T.sc(cy1, n) + T.sc(cy2 - cy1 + 1, n) - 1
     for i in idx:
         if i >= len(args):
             continue
         raw = args[i]
         lead = raw[:len(raw) - len(raw.lstrip())]
         trail = raw[len(raw.rstrip()):]
-        new = scale_token(raw, n)
+        # row height (Table/ListBox arg 9) rounds DOWN so rows never
+        # overflow the rect: 15 -> 22 at 1.5x.
+        new = scale_token(raw, n, over.get(i),
+                          floor=(i == 9 and kw in ("Table", "ListBox")))
         if new is None:
             stats.setdefault("skipped", []).append((kw, i, raw.strip()))
             continue
@@ -177,8 +240,37 @@ def scale_line(line, n, stats):
     return f"{indent}{lt}{kw}{sp}({','.join(args)}){tail}"
 
 
+def _header_axis(v1, v2, n, edge, centred, framed):
+    """Scale one axis of a DialogItem header to its scaled SIZE.
+
+    edge     the axis is anchored to the far screen edge (R for x, B for y):
+             both values are distances from that edge (v1 the far side, v2
+             the near one). The dialog is scaled about the edge: the gap
+             becomes sc(v2) and the size sc(v1 - v2), the way the tier
+             toolbar's edge-anchored widgets scale, so a dialog that sits
+             over (or on) the toolbar stays where stock puts it relative to
+             the scaled toolbar.
+    centred  C for x, Y for y: the parser recentres, so v1 is irrelevant;
+             it is kept and only the size scales.
+    framed   another axis is edge-anchored: the dialog belongs to the screen
+             frame (the toolbar), so a plain axis scales its position too.
+    Otherwise (a floating dialog) v1 keeps its value and the size scales."""
+    if edge:
+        n2 = T.sc(v2, n)
+        return n2 + T.sc(v1 - v2, n), n2
+    if framed and not centred:
+        n1 = T.sc(v1, n)
+        return n1, n1 + T.sc(v2 - v1, n)
+    return v1, v1 + T.sc(v2 - v1, n)
+
+
 def scale_dialog_header(line, n, stats):
-    """DialogItem: keep x1/y1 (and their anchor), scale the SIZE only."""
+    """DialogItem: scale the SIZE; where it sits follows its anchors.
+
+    The parser (gui_parse.read_rect, 0x004AAD30) reads anchor letters on the
+    first argument only: R/B make both x / both y distances from the right /
+    bottom edge, C/Y centre. See _header_axis for how each axis scales. The
+    result never holds a negative number (the parser has no minus sign)."""
     m = re.match(r"^(\s*DialogItem\s+\w+\s*)\(([^()]*)\)(.*)$", line)
     if not m:
         return line
@@ -190,10 +282,23 @@ def scale_dialog_header(line, n, stats):
     if not all(p):
         stats.setdefault("skipped", []).append(("DialogItem", -1, inner[:40]))
         return line
+    if any(q.group(1) for q in p[1:]):
+        raise ValueError(f"anchor letters after the first argument are read "
+                         f"as digits by the parser: {line.strip()}")
+    flags = p[0].group(1) or ""
+    if "S" in flags:
+        raise ValueError(f"S anchor on a DialogItem is not supported: {line.strip()}")
     x1, y1, x2, y2 = (int(q.group(2)) for q in p)
-    w, h = x2 - x1, y2 - y1
-    args[2] = f" {(p[2].group(1) or '')}{x1 + w * n}"
-    args[3] = f" {(p[3].group(1) or '')}{y1 + h * n}"
+    framed = "R" in flags or "B" in flags
+    nx1, nx2 = _header_axis(x1, x2, n, "R" in flags, "C" in flags, framed)
+    ny1, ny2 = _header_axis(y1, y2, n, "B" in flags, "Y" in flags, framed)
+    for i, v in enumerate((nx1, ny1)):
+        raw = args[i]
+        lead = raw[:len(raw) - len(raw.lstrip())]
+        trail = raw[len(raw.rstrip()):]
+        args[i] = f"{lead}{flags if i == 0 else ''}{v}{trail}"
+    args[2] = f" {nx2}"
+    args[3] = f" {ny2}"
     stats["dialogs"] = stats.get("dialogs", 0) + 1
     return f"{head}({','.join(args)}){tail}"
 
@@ -243,6 +348,178 @@ def rescale_script(data, n, do_toolbar, stats):
             lines[k] = scale_line(lines[k], n, stats)
     stats["blocks"] = len(targets)
     return "\r\n".join(lines).encode("latin-1")
+
+
+PHOTO_SPRITE = re.compile(r"ui3_cam_", re.I)
+FONT_LINE = re.compile(r"^Font\((\w+)\)\s*$")
+
+
+def _table_geom(line):
+    """(rect height, row height, max rows) of a Table/ListBox line, or None."""
+    m = re.match(r"^\s*<?(Table|ListBox)\s*\(([^()]*)\)", line)
+    if not m:
+        return None
+    a = [x.strip() for x in m.group(2).split(",")]
+    if len(a) < 11:
+        return None
+    p = [NUM.match(x) or NUM_LEAD.match(x) for x in (a[1], a[3], a[9], a[10])]
+    if not all(p):
+        return None
+    y1, y2, rh, rows = (int(q.group(2)) for q in p)
+    return y2 - y1, rh, rows
+
+
+def _row_fits(old, new):
+    """Table/ListBox lines whose stock rows fit the rect but scaled rows do not."""
+    out = []
+    ol = old.decode("latin-1").split("\r\n")
+    nl = new.decode("latin-1").split("\r\n")
+    for i, (o, n) in enumerate(zip(ol, nl)):
+        g, h = _table_geom(o), _table_geom(n)
+        if g and h and g[2] * g[1] <= g[0] and h[2] * h[1] > h[0]:
+            out.append((i, (h[2] * h[1], h[0])))
+    return out
+
+
+def make_tier_script(stock, tier, sprite_dims):
+    """Scale the stock (encoded) GUI.ble for a HUD tier ("15" or "20").
+
+    sprite_dims: {lower-case stock sprite name: (w, h)}. Returns
+    (encoded .ble bytes, stats). Photo-mode blocks (CameraControls and any
+    block naming a ui3_cam_ sprite) and MainItem640 are left byte-identical.
+    Raises ValueError if a rect that matched its sprite no longer does.
+    """
+    f = T.TIERS[tier]
+    data = bytes(x ^ 0xFF for x in stock)
+    lines = data.decode("latin-1").split("\r\n")
+    blocks = find_blocks(lines)
+    stats = {"scaled": 0, "renamed": 0, "fonts": 0, "kept": [], "broken": []}
+
+    touched = set()
+    for name, (a, b) in blocks.items():
+        if name == "MainItem640":
+            continue
+        chunk = "\n".join(lines[a:b + 1])
+        if name == "CameraControls" or PHOTO_SPRITE.search(chunk):
+            stats["kept"].append(name)
+            continue
+        touched.update(range(a, b + 1))
+
+    rects = [r for r in _rects(data) if r[0] in touched]
+    matched = {i: sp for i, kw, sp, w, h in rects if sprite_dims.get(sp) == (w, h)}
+
+    def rename(m):
+        stats["renamed"] += 1
+        return T.scaled_sprite_name(m.group(0), tier)
+
+    for k in sorted(touched):
+        if lines[k].lstrip().startswith("DialogItem"):
+            new = scale_dialog_header(lines[k], f, stats)
+        else:
+            new = scale_line(lines[k], f, stats, matched=k in matched, controls=True)
+        # A VariableImage names a VARIABLE the exe strcmps (UI3_PANEL_REPEAT
+        # is one), never a sprite: renaming it blanks the widget.
+        if not lines[k].lstrip().startswith("VariableImage"):
+            new = re.sub(r"(?i)\bUI3_\w+", rename, new)
+        lines[k] = new
+
+    for k, ln in enumerate(lines):
+        m = FONT_LINE.match(ln)
+        if m and m.group(1) != "Photo16":
+            lines[k] = f"Font({T.scaled_font_name(m.group(1), tier)})"
+            stats["fonts"] += 1
+
+    sw, sh = T.TIER_SCREENS[tier]
+    stats["clamped"] = fit_children(lines, sw, sh)
+    out = "\r\n".join(lines).encode("latin-1")
+
+    after = {i: (w, h) for i, kw, sp, w, h in _rects(out)}
+    for i in sorted({r[0] for r in rects} - set(after)):
+        stats["broken"].append(f"line {i+1}: stopped parsing after rewrite")
+    clamped = {}
+    for line, _kw, dx, dy in stats["clamped"]:
+        cx, cy = clamped.get(line - 1, (0, 0))
+        clamped[line - 1] = (cx + dx, cy + dy)
+    stats["clamped_matched"] = []
+    for i, sp in sorted(matched.items()):
+        if i not in after:
+            continue
+        want = tuple(T.sc(v, f) for v in sprite_dims[sp])
+        if after[i] != want:
+            dx, dy = clamped.get(i, (0, 0))
+            if (dx or dy) and (after[i][0] + dx, after[i][1] + dy) == want \
+                    and max(dx, dy) <= 1:
+                stats["clamped_matched"].append(f"line {i+1} {sp}")
+                continue                    # fitting the parent wins, by 1 px
+            stats["broken"].append(f"line {i+1} {sp}: rect {after[i]} != sprite {want}")
+    stats["matched"] = len(matched)
+    for i, (ow, nw) in _row_fits(data, out):
+        stats["broken"].append(f"line {i+1}: rows no longer fit their rect: {nw}")
+    text = out.decode("latin-1")
+    stats["broken"] += gui_parse.violations(text, sw, sh)
+    if stats["broken"]:
+        raise ValueError("tier script validation failed: "
+                         + "; ".join(stats["broken"][:8]))
+    return bytes(x ^ 0xFF for x in out), stats
+
+
+def _set_rect_arg(line, idx, delta):
+    """Subtract delta from argument idx of a widget line, keeping its spacing
+    and any text after the number."""
+    m = re.match(r"^(\s*<?[A-Za-z_]\w*\s*\()([^()]*)(\).*)$", line)
+    args = split_args(m.group(2))
+    raw = args[idx]
+    lead = raw[:len(raw) - len(raw.lstrip())]
+    q = NUM.match(raw.strip()) or NUM_LEAD.match(raw.strip())
+    rest = q.group(3) if q.re is NUM_LEAD else raw[len(raw.rstrip()):]
+    args[idx] = f"{lead}{q.group(1) or ''}{int(q.group(2)) - delta}{rest}"
+    return f"{m.group(1)}{','.join(args)}{m.group(3)}"
+
+
+# Widgets the exe builds controls on, placed from the rect (hud.md, "Exe-built
+# controls"): a ComboBox's arrow at x2, a scroll rect's arrows and thumb, a
+# Slider's thumb, NumberAdjust's pill and buttons. Pulling such a rect in
+# leaves its controls where they were, past the parent: never clamped.
+CONTROL_BEARING = {"ComboBox", "Slider", "NumberAdjust", "Table.scroll", "ListBox.scroll"}
+
+
+def fit_children(lines, w, h, rounds=8):
+    """Clamp every child whose rect the parser's bounds check (gui_parse,
+    0x004AAD30) would reject at w x h: its x2 / y2 come in to the parent's
+    width / height. Lines are edited in place. Returns [(line, kw, dx, dy)].
+
+    Only plain (un-anchored) coordinates are clamped: the overflow comes from
+    per-value rounding, which only moves a value by a pixel or two. A child
+    that needs an anchored value moved, or more than a few pixels, is a real
+    layout problem and raises. So does any overflow of a CONTROL_BEARING
+    widget (T11-M5): its controls would not move with the clamp."""
+    done = []
+    for _ in range(rounds):
+        res = gui_parse.parse("\r\n".join(lines), w, h)
+        bad = [c for c in res.calls if not c.ok]
+        if not bad:
+            return done
+        for c in bad:
+            dx = max(0, c.abs[2] - c.parent[2])
+            dy = max(0, c.abs[3] - c.parent[3])
+            if c.flags or max(dx, dy) > 3:
+                raise ValueError(f"line {c.line}: {c.kw} is {dx}x{dy} px outside "
+                                 f"its parent (line {c.parent_line}); not a "
+                                 f"rounding overflow, fix the layout")
+            if c.kw in CONTROL_BEARING:
+                raise ValueError(f"line {c.line}: {c.kw} is {dx}x{dy} px outside "
+                                 f"its parent (line {c.parent_line}) and the exe "
+                                 f"builds controls on its rect; a clamp would "
+                                 f"leave them outside, fix the layout")
+            base = 4 if c.kw.endswith(".scroll") else 0
+            k = c.line - 1
+            if dx:
+                lines[k] = _set_rect_arg(lines[k], base + 2, dx)
+            if dy:
+                lines[k] = _set_rect_arg(lines[k], base + 3, dy)
+            done.append((c.line, c.kw, dx, dy))
+    raise ValueError("children still outside their parents after "
+                     f"{rounds} rounds of clamping")
 
 
 def script_sprites(data, do_toolbar):
@@ -353,7 +630,7 @@ def _rects(data):
         if len(args) < 5:
             continue
         spname = next((a.lower() for a in args[4:6]
-                       if re.fullmatch(r"(?i)ui[23]_\w+", a)), None)
+                       if re.fullmatch(r"(?i)(?:ui[23]|u15|u20)_\w+", a)), None)
         if not spname:
             continue
         p = [NUM.match(a) or NUM_LEAD.match(a) for a in args[:4]]

@@ -124,7 +124,7 @@ import struct
 import sys
 
 try:
-    from PIL import Image, ImageFont, ImageDraw
+    from PIL import Image, ImageChops, ImageFont, ImageDraw
 except ImportError:
     sys.exit("Pillow is required:  pip install Pillow")
 
@@ -139,9 +139,15 @@ PAD = 2                       # gutter between glyphs, as in the originals
 # safest move is to reproduce each font's own value, so it is read from the
 # original rather than hardcoded.
 
+def windows_font(name):
+    """A font in the Windows font folder, which follows %WINDIR% (Windows
+    may be installed on another drive), as make_hud_tier.BOLD_TTF does."""
+    return os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", name)
+
+
 DEFAULT_TTF = {
-    False: "C:/Windows/Fonts/arial.ttf",
-    True:  "C:/Windows/Fonts/arialbd.ttf",
+    False: windows_font("arial.ttf"),
+    True:  windows_font("arialbd.ttf"),
 }
 
 
@@ -388,7 +394,7 @@ def outline_of(mask):
     return out
 
 
-def render_cell(font, ch, row_h, margin):
+def render_cell(font, ch, row_h, margin, weight=None):
     """Render one glyph and return (cell, advance, origin).
 
     `cell` is `advance + 2*margin` wide; `origin` is the column inside it that
@@ -397,6 +403,9 @@ def render_cell(font, ch, row_h, margin):
 
     THE CELL WIDTH IS THE TYPOGRAPHIC ADVANCE, not the extent of the ink.
     That is measured, not assumed -- see the block comment below.
+
+    `weight` (a WeightRender) draws the ink the --match-weight way; the
+    advance still comes from `font`.
     """
     try:
         adv = max(int(round(font.getlength(ch))), 0)
@@ -405,9 +414,16 @@ def render_cell(font, ch, row_h, margin):
     if adv <= 0:
         adv = 1
     buf_w = adv + margin * 2
-    im = Image.new("L", (buf_w, row_h), 0)
-    ImageDraw.Draw(im).text((margin, 1), ch, fill=255, font=font)
-    fill = im.point(lambda v: 255 if v >= 128 else 0)   # no antialiasing
+    if weight is not None and weight.k is not None:
+        fill = weight.fill(ch, buf_w, row_h, margin)
+    else:
+        top = 1 if weight is None else weight.hinted_y
+        im = Image.new("L", (buf_w, row_h), 0)
+        ImageDraw.Draw(im).text((margin, top), ch, fill=255, font=font)
+        fill = im.point(lambda v: 255 if v >= 128 else 0)   # no antialiasing
+    if weight is not None:
+        fill, adv = outline_inside(fill, adv, margin)
+        buf_w = fill.size[0]
     line = outline_of(fill)
 
     fpx, lpx = fill.load(), line.load()
@@ -423,6 +439,211 @@ def render_cell(font, ch, row_h, margin):
             elif lpx[gx, gy]:
                 cell[gy * buf_w + gx] = IDX_OUTLINE
     return cell, adv, margin
+
+
+# --------------------------------------------------------------------------
+# --match-weight: the rendering the HUD tier fonts use (make_hud_tier.py)
+#
+# The default render above thresholds FreeType's antialiased glyph at the
+# target size. At a FRACTIONAL scale of the stock fonts (1.25x, 1.75x) that
+# lands Arial's stems on 1 px as often as not, and a 1 px fill between two
+# 1 px outline pixels reads grey on screen: measured, GuiFont8 at 1.25x had
+# 12.4 fill px per glyph / f^2 against the stock font's 14.2, and a fill to
+# outline ratio of 0.46. See docs/reference/fonts.md "Tier fonts".
+#
+# This mode keeps the default's advances (+1 where the last-column rule below
+# widens a glyph) and its header pointSize (the cap height); the baseline and
+# row height follow the SOURCE font (below). Mostly it changes the ink. It
+# takes the first of these renders whose
+# fill per glyph, normalised by scale^2, is at least the SOURCE font's, so the
+# tier font carries the stock font's weight, scaled:
+#   1. the default hinted render, if its 'H' is exactly the cap height. A face
+#      whose own hinting carries the weight (Tahoma Bold) stays exactly as
+#      FreeType draws it; supersampling Tahoma merged the dot of the i into
+#      its stem;
+#   2. a supersampled render, k = 0, 1, 2, ...: the glyph drawn SUPERSAMPLE x
+#      larger, its baseline on the pixel grid and its size solved so that the
+#      cap height is exactly `cap` pixels, emboldened HORIZONTALLY by k
+#      supersampled pixels (k/SUPERSAMPLE px), so stems thicken while the cap
+#      and ink heights stay put, then box-filtered back down and thresholded
+#      at 128, as before.
+# The cap height is point_size * scale rounded half up, as hud_tier.sc().
+# Indices stay 0/1/2 and the outline stays a 1 px 8-connected ring.
+#
+# Two more rules keep the text where and how the stock font puts it:
+#   * the baseline is the SOURCE font's, scaled (rows below the cell top),
+#     not the face's ascent: text is drawn top-aligned in its box, and
+#     Tahoma Bold's taller ascent sat its ink 2-4 px lower than the stock
+#     bold, past the bottoms of boxes the stock font fits;
+#   * a glyph's last rect column holds no fill (outline_inside()): the
+#     engine blits only the rect, so the outline of fill there is never drawn
+#     and the letter fuses with the next one (1 pair in 6 at 1.25x, before).
+
+SUPERSAMPLE = 4
+WEIGHT_GLYPHS = range(33, 127)      # printable ASCII, what the weight is measured on
+MAX_EMBOLDEN = 2 * SUPERSAMPLE      # 2 px: never needed, a bound for the search
+TRIM_BAR = 2                        # see outline_inside()
+
+
+def fill_per_glyph(pixels, side, rects, codepoints):
+    """Mean index-1 pixels inside each glyph's rect: what the engine blits."""
+    counts = []
+    for cp in codepoints:
+        l, t, r, b = rects[cp]
+        if r <= l or b <= t:
+            continue
+        counts.append(sum(pixels[y * side + x] == IDX_FILL
+                          for y in range(t, b) for x in range(l, r)))
+    return sum(counts) / len(counts) if counts else 0.0
+
+
+def source_fill_per_glyph(name):
+    """fill_per_glyph() of the font a tier font is scaled from."""
+    _, _, rects = read_texcoord(source_texcoord(name))
+    im = Image.open(source_atlas(name))
+    cps = [cp for cp in WEIGHT_GLYPHS if rects[cp][2] > rects[cp][0]]
+    return fill_per_glyph(im.tobytes(), im.size[0], rects, cps)
+
+
+def ss_size_for_cap(ttf_path, cap):
+    """Supersampled em size whose 'H', thresholded back down, is `cap` rows.
+
+    Among the sizes that give exactly `cap` rows, the one whose outline
+    height is nearest cap * SUPERSAMPLE: both edges then sit on the grid.
+    """
+    best = None
+    lo = max(1, (cap - 1) * SUPERSAMPLE)
+    for s in range(lo, cap * SUPERSAMPLE * 3):
+        font = ImageFont.truetype(ttf_path, s)
+        b = font.getbbox("H", anchor="ls")
+        h = b[3] - b[1]
+        if h > (cap + 1) * SUPERSAMPLE:
+            break
+        im = Image.new("L", (b[2] + SUPERSAMPLE * 2, (cap + 3) * SUPERSAMPLE), 0)
+        ImageDraw.Draw(im).text((SUPERSAMPLE, (cap + 2) * SUPERSAMPLE), "H",
+                                fill=255, font=font, anchor="ls")
+        small = im.reduce(SUPERSAMPLE).point(lambda v: 255 if v >= 128 else 0)
+        rows = sum(1 for y in range(small.size[1])
+                   if any(small.getpixel((x, y)) for x in range(small.size[0])))
+        if rows != cap:
+            continue
+        err = abs(h - cap * SUPERSAMPLE)
+        if best is None or err < best[0]:
+            best = (err, s)
+    if best is None:
+        raise SystemExit(f"{ttf_path}: no size renders a {cap}px cap height")
+    return best[1]
+
+
+def embolden(im, k):
+    """Grow the ink k pixels sideways: right, left, right, ... in turn."""
+    if not k:
+        return im
+    w, h = im.size
+    acc = im
+    for i in range(k):
+        s = i // 2 + 1
+        shifted = Image.new("L", (w, h), 0)
+        if i % 2 == 0:                               # right
+            shifted.paste(im.crop((0, 0, w - s, h)), (s, 0))
+        else:                                        # left
+            shifted.paste(im.crop((s, 0, w, h)), (0, 0))
+        acc = ImageChops.lighter(acc, shifted)
+    return acc
+
+
+class WeightRender:
+    """Supersampled glyphs for --match-weight; see the block comment above."""
+
+    def __init__(self, ttf_path, cap, baseline, ascent):
+        self.font = ImageFont.truetype(ttf_path, ss_size_for_cap(ttf_path, cap))
+        self.baseline = baseline        # rows from the cell top: the stock's, scaled
+        self.hinted_y = baseline - ascent   # where the hinted render draws from
+        self.k: int | None = None       # None: the default hinted render
+        self._cache = {}
+
+    def big(self, ch, buf_w, row_h, margin):
+        key = (ch, buf_w, row_h, margin)
+        if key not in self._cache:
+            im = Image.new("L", (buf_w * SUPERSAMPLE, row_h * SUPERSAMPLE), 0)
+            ImageDraw.Draw(im).text((margin * SUPERSAMPLE, self.baseline * SUPERSAMPLE),
+                                    ch, fill=255, font=self.font, anchor="ls")
+            self._cache[key] = im
+        return self._cache[key]
+
+    def fill(self, ch, buf_w, row_h, margin):
+        im = embolden(self.big(ch, buf_w, row_h, margin), self.k)
+        return im.reduce(SUPERSAMPLE).point(lambda v: 255 if v >= 128 else 0)
+
+    def describe(self):
+        if self.k is None:
+            return "hinted, as the default"
+        return f"supersampled, embolden {self.k}/{SUPERSAMPLE}px"
+
+
+def outline_inside(fill, adv, margin):
+    """Keep a glyph's last rect column free of fill, as the stock fonts do.
+
+    The engine blits the rect and nothing else, so a fill pixel in the last
+    column has its outline in the gutter, never drawn: on screen it touches
+    the next glyph's first column and the two letters fuse. The shipped
+    fonts put fill in the first column and outline in the last (1 glyph of
+    62 alphanumerics breaks it). While the last column holds fill:
+      * move the ink one pixel left, if the first column is free of fill;
+      * else trim the column, if that loses no shape: each pixel there is
+        part of a vertical stroke with fill to its left (2 px wide or more,
+        so it stays at least 1), or the end of a 1 px bar that reaches at
+        least TRIM_BAR px past any stroke (trimming a shorter arm, the
+        crossbar of a `t` or an `f`, turns it into an `l`);
+      * else widen the advance by one.
+    Moving and trimming keep the advance, so line widths do not grow.
+    Returns (fill, advance).
+    """
+    while True:
+        w, h = fill.size
+        px = fill.load()
+        last = margin + adv - 1
+        ink = [y for y in range(h) if px[last, y]]
+        if not ink:
+            return fill, adv
+
+        def trimmable(y):
+            if y - 1 in ink or y + 1 in ink:            # a vertical stroke
+                return bool(px[last - 1, y])
+            arm = 0                 # a 1 px bar's end: its length past any stroke
+            while (last - arm >= 0 and px[last - arm, y]
+                   and not (y > 0 and px[last - arm, y - 1])
+                   and not (y + 1 < h and px[last - arm, y + 1])):
+                arm += 1
+            if arm >= TRIM_BAR:
+                return True
+            # a 1 px overshoot past a curve (the bar of an `e`): the pixel it
+            # leaves is not a stem running both up and down, as a `t`'s is
+            x = last - arm
+            return arm == 1 and not (y > 0 and px[x, y - 1] and y + 1 < h and px[x, y + 1])
+
+        if adv > 1 and not any(px[margin, y] for y in range(h)):
+            moved = Image.new("L", (w, h), 0)
+            moved.paste(fill.crop((1, 0, w, h)), (0, 0))
+            fill = moved
+        elif adv > 1 and all(trimmable(y) for y in ink):
+            fill = fill.copy()
+            for y in ink:
+                fill.putpixel((last, y), 0)
+        else:
+            adv += 1
+            wider = Image.new("L", (w + 1, h), 0)
+            wider.paste(fill, (0, 0))
+            fill = wider
+
+
+def cap_rows(cell, row_h):
+    """Rows of a rendered 'H' cell that hold fill: its cap height in the atlas."""
+    if cell is None:
+        return 0
+    cw = len(cell) // row_h
+    return sum(1 for y in range(row_h)
+               if any(cell[y * cw + x] == IDX_FILL for x in range(cw)))
 
 
 LINE_SPACING_FACTOR = 1.2   # from BeachLife.exe: fmul [0x4F4360] == -1.2
@@ -488,19 +709,67 @@ def px_for_cap(ttf_path, target_cap):
     return best
 
 
-def build_atlas(ttf_path, px, codepoints, codepage="cp1252"):
+def cell_fill(cell, adv, origin, row_h):
+    """Index-1 pixels of a rendered cell inside its rect (pen .. pen+adv)."""
+    if cell is None:
+        return 0
+    cw = len(cell) // row_h
+    return sum(cell[y * cw + x] == IDX_FILL
+               for y in range(row_h) for x in range(origin, min(origin + adv, cw)))
+
+
+def build_atlas(ttf_path, px, codepoints, codepage="cp1252", weight=None):
+    """`weight` = (cap, baseline, fill per glyph to reach, scale) selects
+    --match-weight: the baseline is then `baseline` rows below the cell top,
+    the stock font's scaled, instead of where the face's ascent puts it.
+
+    Returns (pixels, rects, side, row_h, ink_h), plus the WeightRender used
+    when `weight` is given.
+    """
     font = ImageFont.truetype(ttf_path, px)
     asc, desc = font.getmetrics()
     row_h = asc + desc + 2          # +2 so the outline is not clipped
     margin = 2                      # room for the outline while rendering
 
+    # The atlas slot is a BYTE; which character it holds depends on the font
+    # family. GuiFont* are CP1252, GuiFontPol* are CP1250 (slot 0xB3 is `ł`
+    # there, `³` here), so a Polish font must be rendered as such.
+    chars = {cp: bytes([cp]).decode(codepage, errors="replace") for cp in codepoints}
+
+    wr = None
+    if weight is not None:
+        cap, base, target, scale = weight
+        # The stock baseline, scaled, not the face's: Tahoma's taller ascent
+        # would sit its ink 2-4 px lower in the boxes than the stock font's.
+        # The row keeps the face's descent (+1 for the outline) below it.
+        row_h = base + desc + 1
+        wr = WeightRender(ttf_path, cap, base, asc)
+        probe = [cp for cp in WEIGHT_GLYPHS if cp in chars]
+        # The hinted default first: a face whose own hinting already carries
+        # the weight (Tahoma Bold) stays exactly as FreeType draws it. Then
+        # the supersampled ink, heavier one step at a time.
+        for wr.k in [None] + list(range(MAX_EMBOLDEN + 1)):
+            if wr.k is None and cap_rows(render_cell(font, "H", row_h, margin, wr)[0],
+                                         row_h) != cap:
+                continue                 # the hinted cap misses: not an option
+            got = [cell_fill(*render_cell(font, chars[cp], row_h, margin, wr), row_h)
+                   for cp in probe]
+            if sum(got) / len(got) / scale ** 2 >= target:
+                break
+        else:
+            # Another TTF version than the one the tier fonts were built and
+            # tested with. A warning, never an error: the font is still
+            # usable, and an install must not roll back over it (T12-M1).
+            print(f"  WARNING: the weight search ended at its maximum "
+                  f"({wr.describe()}) below the stock weight; the font is lighter")
+        got_cap = cap_rows(render_cell(font, "H", row_h, margin, wr)[0], row_h)
+        if got_cap != cap:
+            print(f"  WARNING: the chosen render's 'H' fills {got_cap} rows, not "
+                  f"the cap height {cap}; the header pointSize stays {cap}")
+
     cells = {}
     for cp in codepoints:
-        # The atlas slot is a BYTE; which character it holds depends on the
-        # font family. GuiFont* are CP1252, GuiFontPol* are CP1250 (slot 0xB3
-        # is `ł` there, `³` here), so a Polish font must be rendered as such.
-        ch = bytes([cp]).decode(codepage, errors="replace")
-        cells[cp] = render_cell(font, ch, row_h, margin)
+        cells[cp] = render_cell(font, chars[cp], row_h, margin, wr)
 
     for side in (256, 512, 1024, 2048):
         x = y = 0
@@ -559,6 +828,8 @@ def build_atlas(ttf_path, px, codepoints, codepage="cp1252"):
                 ink_top = min(ink_top, gy)
                 ink_bot = max(ink_bot, gy)
     ink_h = max(1, ink_bot - ink_top + 1)
+    if wr is not None:
+        return pixels, rects, side, row_h, ink_h, wr
     return pixels, rects, side, row_h, ink_h
 
 
@@ -601,8 +872,25 @@ def source_atlas(name):
     return b if os.path.exists(b) else os.path.join(FONTS, name + ".tiff")
 
 
+def source_baseline(name):
+    """Rows from the rect top to the baseline (below the 'H') in the source."""
+    _, _, rects = read_texcoord(source_texcoord(name))
+    im = Image.open(source_atlas(name))
+    l, t, r, b = rects[ord("H")]
+    rows = [y for y in range(t, b)
+            if any(im.getpixel((x, y)) == IDX_FILL for x in range(l, r))]
+    return rows[-1] + 1 - t
+
+
+def source_texcoord(name):
+    """The source font's rects, from the same place as source_atlas()."""
+    b = os.path.join(BACKUP, name + "TexCoord.dat")
+    return b if os.path.exists(b) else os.path.join(FONTS, name + "TexCoord.dat")
+
+
 def generate(name, point_size, bold, covered, scale, ttf, keep_kerning, dry_run,
-             max_atlas=512, emit_as=None, outdir=None, codepage="cp1252"):
+             max_atlas=512, emit_as=None, outdir=None, codepage="cp1252",
+             match_weight=False):
     """Rebuild font `name`, or emit it under a NEW name with --as.
 
     `emit_as` writes to Data/Fonts/<emit_as>.* and leaves <name> untouched. It
@@ -615,13 +903,19 @@ def generate(name, point_size, bold, covered, scale, ttf, keep_kerning, dry_run,
     which is how a test can generate a font without touching the install. The
     SOURCE atlas is still read from the real font directory either way -- the
     ColorMap and DateTime have to come from a shipped file.
+
+    `match_weight` selects the tier-font rendering (see "--match-weight"
+    above): the cap height is `point_size * scale` rounded half up, as
+    hud_tier.sc() rounds, and the ink is emboldened until the fill per glyph,
+    over scale^2, reaches the source font's.
     """
     ttf_path = ttf or DEFAULT_TTF[bool(bold)]
     if not os.path.exists(ttf_path):
         sys.exit(f"font file not found: {ttf_path}")
 
     colormap, dt, src_rps = original_colormap_and_datetime(source_atlas(name))
-    old = Image.open(source_atlas(name))
+    target = source_fill_per_glyph(name) if match_weight else None
+    src_base = source_baseline(name) if match_weight else None
 
     # Only 256x256 and 512x512 atlases appear in the shipped data, so those are
     # the only dimensions the engine's loader is known to accept. Rather than
@@ -634,15 +928,31 @@ def generate(name, point_size, bold, covered, scale, ttf, keep_kerning, dry_run,
         # The shipped fonts have capHeight == pointSize, so scaling the cap
         # height is what actually scales the text. Passing point_size*scale as
         # a PIXEL em size (the first attempt) under-scales by ~4/3.
-        new_pt = max(1, int(round(point_size * attempt)))
+        if match_weight:
+            new_pt = max(1, math.floor(point_size * attempt + 0.5))
+        else:
+            new_pt = max(1, int(round(point_size * attempt)))
         px = px_for_cap(ttf_path, new_pt)
-        pixels, rects, side, row_h, ink_h = build_atlas(ttf_path, px, covered, codepage)
+        if match_weight:
+            pixels, rects, side, row_h, ink_h, wr = build_atlas(
+                ttf_path, px, covered, codepage,
+                (new_pt, max(new_pt + 1, math.floor(src_base * attempt + 0.5)),
+                 target, attempt))
+        else:
+            pixels, rects, side, row_h, ink_h = build_atlas(ttf_path, px, covered, codepage)
         if side <= limit or attempt <= 1.0:
             if attempt < scale:
                 note = f"  [scale {scale:g} -> {attempt:.2f} to fit {limit}px]"
             break
         attempt -= 0.05
     got_cap = cap_height(ImageFont.truetype(ttf_path, px))
+    if match_weight:
+        # either render's 'H' is exactly new_pt rows (build_atlas checks)
+        got_cap = new_pt
+        fill = fill_per_glyph(pixels, side, rects,
+                              [cp for cp in WEIGHT_GLYPHS if cp in covered])
+        note += (f"  [weight: {wr.describe()}, fill/glyph/f^2 "
+                 f"{fill / attempt ** 2:.1f} (source {target:.1f})]")
     # pointSize is the engine's line-spacing knob (spacing = 1.2 * pointSize)
     # AND, in every shipped font, exactly the cap height. Keep both true.
     hdr_pt = header_pointsize(got_cap, ink_h)
@@ -762,6 +1072,12 @@ def main():
                          f"{FONTS}. The source atlas is still read from the "
                          "install, and nothing is backed up, so this cannot "
                          "disturb the fonts the game loads")
+    ap.add_argument("--match-weight", action="store_true",
+                    help="the HUD tier fonts' rendering: the cap height rounded "
+                         "half up, and the hinted render or a supersampled, "
+                         "emboldened one, whichever first gives the source "
+                         "font's ink per glyph at this scale. Off, the output "
+                         "is byte-identical to before")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
@@ -808,7 +1124,8 @@ def main():
         codepage = a.codepage or (
             "cp1250" if name.lower().startswith("guifontpol") else "cp1252")
         generate(name, ps, bold, covered, a.scale, a.font, a.keep_kerning,
-                 a.dry_run, a.max_atlas, a.emit_as, a.outdir, codepage)
+                 a.dry_run, a.max_atlas, a.emit_as, a.outdir, codepage,
+                 a.match_weight)
 
     if not a.dry_run:
         if a.outdir:

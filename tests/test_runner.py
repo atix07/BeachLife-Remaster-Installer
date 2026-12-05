@@ -267,6 +267,44 @@ def test_success_writes_a_manifest_and_keeps_the_pristine_exe(tmp_path, monkeypa
     assert got.options["resolution"] == "1920x1080"
 
 
+FAKE_RADAR_ART = '''
+import os
+def clear_cache():
+    open(os.environ["RADAR_CLEARED"], "a").write("cleared\\n")
+    return 75 * 2 ** 20
+'''
+
+
+@needs_pristine
+@pytest.mark.parametrize("fails", [False, True])
+def test_install_removes_the_minimap_cache(tmp_path, monkeypatch, fails):
+    """make_hud_tier's minimap cache (radar_art.CACHE_DIR, about 75 MB in
+    %TEMP%) only speeds up the runs of one install: it is removed when the
+    install ends, whether it succeeded or rolled back (m4 / T10e)."""
+    game = make_installable(tmp_path)
+    payload = make_payload(tmp_path)
+    (payload / "scripts" / "radar_art.py").write_text(FAKE_RADAR_ART)
+    marker = tmp_path / "cleared.txt"
+    monkeypatch.setenv("RADAR_CLEARED", str(marker))
+
+    def bad():
+        raise RuntimeError("step exploded")
+    monkeypatch.setattr(steps, "build", lambda *a, **k: [steps.Step("s", bad)] if fails else [])
+    logged = []
+    ok = runner.install(game, payload, steps.Options(), logged.append, lambda *a: None)
+    assert ok is not fails
+    assert marker.read_text() == "cleared\n"
+    assert any("minimap cache" in m and "75 MB" in m for m in logged)
+
+
+@needs_pristine
+def test_install_without_a_radar_tool_still_succeeds(tmp_path, monkeypatch):
+    game = make_installable(tmp_path)
+    monkeypatch.setattr(steps, "build", lambda *a, **k: [])
+    assert runner.install(game, make_payload(tmp_path), steps.Options(),
+                          quiet, lambda *a: None) is True
+
+
 @needs_pristine
 def test_reinstall_restores_before_installing(tmp_path, monkeypatch):
     """Otherwise a second run compounds its own work on the sprite art."""
@@ -386,3 +424,92 @@ def test_a_read_only_folder_fails_cleanly_not_with_a_raw_oserror(tmp_path, monke
     joined = " ".join(logged).lower()
     assert "administrator" in joined
     assert "nothing has been changed" in joined
+
+
+# --- HUD scale tiers -------------------------------------------------------
+
+def _plan(tmp_path):
+    game = tmp_path / "game"
+    game.mkdir()
+    return steps.build(game, make_payload(tmp_path), steps.Options())
+
+
+def test_patch_argv_has_hud_scale(tmp_path):
+    recorded = []
+    import installer.runner as runner_mod
+    real = runner_mod.run_tool
+    runner_mod.run_tool = lambda s, argv, *a, **k: recorded.append((s, argv))
+    try:
+        _plan(tmp_path)[0].run()
+    finally:
+        runner_mod.run_tool = real
+    assert recorded[0][0] == "patch_beachlife.py"
+    assert "--hud-scale" in recorded[0][1]
+
+
+def test_plan_builds_both_tiers_after_the_script_patches(tmp_path):
+    """The tier tool reads the finished stock scripts and the fonts' backups,
+    and appends to the sprite archive, so it runs after the .ble patches, the
+    font steps and every sprite import, and before the verification."""
+    plan = _plan(tmp_path)
+    labels = [s.label for s in plan]
+    tiers = [i for i, s in enumerate(plan) if s.tool == "make_hud_tier.py"]
+    assert len(tiers) == 3, "tier 15, tier 20 and the --check"
+    t15, t20, chk = tiers
+    last = lambda pred: max(i for i, l in enumerate(labels) if pred(l))
+    assert t15 < t20 < chk
+    assert t15 > last(lambda l: l.startswith("Updating "))
+    assert t15 > last(lambda l: "front-end font" in l)
+    assert t15 > last(lambda l: l.startswith("Installing "))
+    gui = next(i for i, s in enumerate(plan) if s.tool == "check_gui.py")
+    sprites = next(i for i, s in enumerate(plan)
+                   if s.tool == "blsprite.py" and "Verifying" in s.label)
+    assert t20 < gui and t20 < sprites and chk > t20
+
+
+def test_tier_steps_pass_the_tier_argument(tmp_path):
+    recorded = []
+    import installer.runner as runner_mod
+    real = runner_mod.run_tool
+    runner_mod.run_tool = lambda s, argv, *a, **k: recorded.append((s, argv))
+    try:
+        for s in _plan(tmp_path):
+            if s.tool == "make_hud_tier.py":
+                s.run()
+    finally:
+        runner_mod.run_tool = real
+    assert [a for _, a in recorded] == [["--tier", "15"], ["--tier", "20"],
+                                        ["--check"]]
+
+
+def test_config_writer_adds_hudscale_auto_and_keeps_an_existing_value(tmp_path):
+    ini = tmp_path / "BeachLife.ini"
+    ini.write_bytes(b"[Video]\r\nResWidth=800\r\nResHeight=600\r\n[Sound]\r\nVol=1\r\n")
+    steps.set_resolution(ini, "1920x1080")
+    steps.set_hud_scale(ini)
+    text = ini.read_bytes()
+    assert b"\r\n\r\n" not in text and b"\r\r" not in text
+    video = text.split(b"[Sound]")[0]
+    assert b"HudScale=auto\r\n" in video and b"Vol=1" in text
+    # a player's own value is never touched, and it is not added twice
+    ini.write_bytes(text.replace(b"HudScale=auto", b"HudScale=1.5"))
+    steps.set_hud_scale(ini)
+    steps.set_resolution(ini, "2560x1440")
+    assert ini.read_bytes().count(b"HudScale") == 1
+    assert b"HudScale=1.5" in ini.read_bytes()
+
+
+def test_config_writer_adds_a_video_section_if_missing(tmp_path):
+    ini = tmp_path / "BeachLife.ini"
+    ini.write_bytes(b"[Sound]\r\nVol=1\r\n")
+    steps.set_hud_scale(ini)
+    assert b"[Video]\r\nHudScale=auto\r\n" in ini.read_bytes()
+
+
+def test_backup_covers_the_tier_files():
+    """Tier scripts live in Data/Script/GUI, tier fonts in Data/Fonts, and the
+    tier sprites are appended to the archive whose header is backed up, so
+    restore removes the files and points the header back."""
+    assert "Data/Script/GUI" in backup.BACKED_UP
+    assert "Data/Fonts" in backup.BACKED_UP
+    assert "Data/Sprites/BLSprite.hdr" in backup.BACKED_UP
