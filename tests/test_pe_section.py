@@ -1,4 +1,5 @@
-"""patch_beachlife.add_section: a fifth PE section for --wide-zoom's code."""
+"""patch_beachlife.add_section: new PE sections for --wide-zoom's code (.wzoom)
+and --hud-scale's (.hudsc), stacked after whatever section is last."""
 import ctypes
 import struct
 import sys
@@ -97,3 +98,52 @@ def test_refuses_a_second_call(pristine):
     pb.add_section(pristine, name, raw)
     with pytest.raises(ValueError):
         pb.add_section(pristine, name, raw)
+
+
+@needs_game
+def test_refuses_a_file_with_an_overlay(pristine):
+    pristine += b"\0" * 16
+    with pytest.raises(ValueError):
+        pb.add_section(pristine, b".hudsc", 0x1000)
+
+
+@needs_game
+def test_hudsc_alone_takes_the_fifth_slot(pristine):
+    off, va, size = pb.hud_section(pristine)
+    assert (off, va, size) == (0x18B000, 0x0060E000, pb.HUDSC_SIZE)
+    assert pb.hud_section(pristine) == (off, va, size)      # found, not added again
+    _, nsec, soi = headers(pristine)
+    assert (nsec, soi, len(pristine)) == (5, 0x20E000 + pb.HUDSC_SIZE,
+                                         0x18B000 + pb.HUDSC_SIZE)
+
+
+@needs_game
+def test_hudsc_stacks_after_wzoom(pristine):
+    before = bytes(pristine)
+    name, _, _, raw = pb.WIDE_SECTION
+    assert pb.add_section(pristine, name, raw) == (0x18B000, 0x0060E000)
+    off, va, size = pb.hud_section(pristine)
+    assert (off, va) == (0x18C000, 0x0060F000)
+    pe, nsec, soi = headers(pristine)
+    assert (nsec, soi, len(pristine)) == (6, 0x20F000 + pb.HUDSC_SIZE,
+                                         0x18C000 + pb.HUDSC_SIZE)
+    hdr = pristine[0x2E8:0x310]
+    assert hdr[:8] == b".hudsc\0\0"
+    vs, rva, rs, rp = struct.unpack_from("<4I", hdr, 8)
+    assert (vs, rva, rs, rp) == (pb.HUDSC_SIZE, 0x20F000, pb.HUDSC_SIZE, 0x18C000)
+    assert struct.unpack_from("<I", hdr, 36)[0] == 0x60000020
+    assert not any(pristine[0x18B000:])
+    diff = [i for i in range(0x18B000) if pristine[i] != before[i]]
+    allowed = set(range(pe + 6, pe + 8)) | set(range(pe + 24 + 56, pe + 24 + 60))         | set(range(0x2C0, 0x310))
+    assert set(diff) <= allowed
+
+
+@needs_game
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows loader")
+def test_windows_loader_maps_both_sections(pristine, tmp_path):
+    name, _, _, raw = pb.WIDE_SECTION
+    pb.add_section(pristine, name, raw)
+    pb.hud_section(pristine)
+    path = tmp_path / "BeachLife.exe"
+    path.write_bytes(pristine)
+    assert _image_loads(path)

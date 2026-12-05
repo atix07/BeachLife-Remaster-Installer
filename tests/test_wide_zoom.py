@@ -704,11 +704,18 @@ def test_radar_rect_clamped(shipping, wide_radar):
     assert min(v for ln in raw for v in (ln[0], ln[2])) < WIDGET[0]   # the bug
 
 
+@pytest.fixture(scope="module")
+def shipping_full(tmp_path_factory, shipping):
+    """The whole documented rebuild command: --wide-zoom and --hud-scale."""
+    return build(tmp_path_factory.mktemp("full"), ["--wide-zoom", "--hud-scale"])
+
+
 @needs_game
-def test_live_game_is_the_wide_build(wide_cli):
-    """The game folder runs the documented shipping build, --wide-zoom included."""
+def test_live_game_is_the_wide_build(shipping_full):
+    """The game folder runs the documented shipping build, --wide-zoom and
+    --hud-scale included (the TODO.md rebuild command)."""
     live = (GAME_ROOT / "BeachLife.exe").read_bytes()
-    assert hashlib.md5(live).hexdigest() == hashlib.md5(wide_cli).hexdigest()
+    assert hashlib.md5(live).hexdigest() == hashlib.md5(shipping_full).hexdigest()
 
 
 @needs_game

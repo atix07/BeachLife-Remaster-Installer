@@ -55,7 +55,13 @@ EXACT = [
     "Data/Cursors/grab.cur",
     "DDrawCompat-BeachLife.ini",
     "ddraw.dll",
-]
+    # the HUD tiers
+    "Data/Script/GUI/GUI15.ble",
+    "Data/Script/GUI/GUI20.ble",
+] + [f"Data/Fonts/{font}x{tier}{ext}"
+     for font in ("GuiFont8", "GuiFont8b", "GuiFont14b", "GuiFont7")
+     for tier in ("15", "20")
+     for ext in (".tiff", ".dat", "TexCoord.dat")]
 
 SPRITES = (
     [f"ui3_fe_ss_island{i}" for i in range(1, 13)]
@@ -109,6 +115,15 @@ def test_headless_install_matches_the_live_build(pristine_game):
 
 
 @pytest.mark.slow
+def test_installed_game_has_the_hud_tiers_and_the_ini_key(pristine_game):
+    assert do_install(pristine_game) == 0
+    gui = pristine_game / "Data" / "Script" / "GUI"
+    assert (gui / "GUI15.ble").is_file() and (gui / "GUI20.ble").is_file()
+    ini = (pristine_game / "BeachLife.ini").read_bytes()
+    assert ini.count(b"HudScale=auto\r\n") == 1
+
+
+@pytest.mark.slow
 def test_installed_sprite_art_matches_the_live_build(pristine_game):
     """Pixels, not bytes: the header's offsets depend on import history."""
     import blsprite
@@ -122,8 +137,24 @@ def test_installed_sprite_art_matches_the_live_build(pristine_game):
         str(pristine_game / "Data" / "Sprites" / "BLSprite.hdr"),
         str(pristine_game / "Data" / "Sprites" / "BLSprite.dat"))
 
+    # The HUD tier copies too (m1): every u15_ / u20_ sprite of the live
+    # build, the 24 map-rendered radar pictures (u15_/u20_scannerN) among
+    # them. radar_art.render() falls back to the stretched picture without a
+    # word when a map cannot be read, and --check agrees with whatever it
+    # rendered, so only this comparison sees an installer-path difference.
+    tiers = sorted(s.name.lower() for s in live.sprites
+                   if s.name.lower().startswith(("u15_", "u20_")))
+    scanners = {f"u{t}_scanner{n}" for t in ("15", "20") for n in range(1, 13)}
+    assert scanners <= set(tiers) and len(tiers) >= 400, len(tiers)
+
     mismatches = []
-    for name in SPRITES:
+    for name in SPRITES + tiers:
+        if fresh.find(name) is None:
+            mismatches.append(f"{name}: not in the fresh install")
+            continue
+        if len(live.find(name).streams) != len(fresh.find(name).streams):
+            mismatches.append(f"{name}: stream count differs")
+            continue
         for a, b in zip(live.find(name).streams, fresh.find(name).streams):
             if (a.width, a.height) != (b.width, b.height):
                 mismatches.append(

@@ -209,6 +209,68 @@ def _unsupported_edition(game_dir, edition, evidence, problems) -> Report:
     return r
 
 
+def default_scripts_dir(patch_dir=None) -> Path:
+    """Where the toolchain is: beside the `.ble` patches in a payload (the
+    frozen installer's, or one runner.install passes), else the source tree's
+    installer/scripts."""
+    if patch_dir is not None and (Path(patch_dir).parent / "scripts").is_dir():
+        return Path(patch_dir).parent / "scripts"
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS) / "payload" / "scripts"   # noqa: SLF001
+    return Path(__file__).resolve().parents[1] / "scripts"
+
+
+def check_hud_scripts(game_dir, scripts_dir=None) -> list[str]:
+    """Dry-run the HUD tier generator on the folder's own stock HUD scripts
+    (GUI.ble, GUI_Polish.ble), in memory, at every tier: exactly what
+    make_hud_tier will build at the end of the install, with the same parser
+    checks. Returns the generator's refusals; [] when it accepts them.
+
+    Only the scripts are judged. If the toolchain or the sprite archive's
+    header cannot be read, that is for the rest of the install to report, so
+    this returns []. The pristine header gives the same tier scripts as the
+    installed one: the remaster's sprite imports are front-end art that no
+    HUD script names."""
+    gui = Path(game_dir) / editions.GUI_DIR
+    try:
+        d = str(scripts_dir or default_scripts_dir())
+        if d not in sys.path:
+            sys.path.insert(0, d)
+        import make_hud_tier as M
+        stock = [n for n in M.STOCK_SCRIPTS if (gui / n).is_file()]
+        if not stock:
+            return []
+        p = M.paths(str(game_dir))
+        dims = M.sprite_dims(M.B.Archive(p["hdr"], p["dat"]))
+    except Exception:                                  # noqa: BLE001
+        return []
+    problems = []
+    for name in stock:
+        data = (gui / name).read_bytes()
+        for tier in sorted(M.T.TIERS):
+            try:
+                M.scale_hud.make_tier_script(data, tier, dims)
+            except ValueError as exc:
+                problems.append(f"{name}, the {M.T.TIERS[tier]}x HUD: {exc}")
+    return problems
+
+
+def _unfit_hud(game_dir, edition, problems) -> Report:
+    """A folder whose in-game HUD script the tier generator refuses."""
+    exe = Path(game_dir) / EXE_NAME
+    r = Report(State.UNSUPPORTED_EDITION, str(game_dir), str(exe),
+               md5_of(exe), exe.stat().st_size, version_hint(exe), edition.name)
+    r.messages.append(
+        "The in-game HUD script in this folder cannot be rebuilt for the "
+        "remaster's 1.25x / 1.75x HUD (it differs from the stock one the "
+        "remaster was made for). Installing would stop near the end and roll "
+        "back. Nothing has been changed.")
+    r.messages.extend("  " + p for p in problems)
+    r.messages.append(
+        f"Please open an issue at {ISSUES_URL} and include the lines above.")
+    return r
+
+
 def space_needed(game_dir) -> int:
     """Free bytes the install needs, measured rather than guessed.
 
@@ -316,6 +378,10 @@ def check(game_dir, patch_dir=None) -> Report:
             patch_dir if patch_dir is not None else default_patch_dir())
         if problems:
             return _unsupported_edition(game_dir, edition, evidence, problems)
+
+    hud = check_hud_scripts(game_dir, default_scripts_dir(patch_dir))
+    if hud:
+        return _unfit_hud(game_dir, edition, hud)
 
     r = _classify_exe(game_dir)
     r.edition = edition.name

@@ -91,6 +91,12 @@ def test_a_localised_edition_installs_as_the_remaster_in_its_language(
         (GAME_ROOT / "Data" / "text_uk.ble").read_bytes(), \
         "the same resolution labels and version badge, in its own file"
 
+    # The HUD tiers are derived from whichever stock HUD script the edition
+    # has: GUI_Polish.ble for Polish, GUI.ble otherwise.
+    hud = "GUI_Polish" if name == "Polish" else "GUI"
+    for tier in ("15", "20"):
+        assert (gui / f"{hud}{tier}.ble").is_file(), f"{hud}{tier}.ble"
+
     ini = (game / "BeachLife.ini").read_bytes()
     assert f"Language={edition.index}\r\n".encode() in ini
 
