@@ -45,6 +45,9 @@ BACKED_UP = [
     "DDrawCompat-BeachLife.ini",
     "DDrawCompat-LICENSE.txt",
     "ddraw.dll",
+    # The multi-core renderer and its settings; absent in a stock game.
+    "BeachLifeRender.dll",
+    "BeachLifeRender.ini",
     # Every edition's text file: only the one the game loads is ever
     # written, and one that is absent just lands in the "absent" list.
     "Data/text_uk.ble",
@@ -65,6 +68,10 @@ BACKED_UP = [
     # this, uninstalling left half a gigabyte behind.
     "modding",
 ]
+
+# Added to BACKED_UP after v1.2 shipped, so a v1.2 backup's index does not
+# list them; restore() treats them as absent there. See restore().
+ABSENT_IN_STOCK = ("BeachLifeRender.dll", "BeachLifeRender.ini")
 
 
 def backup_root(game_dir) -> Path:
@@ -171,6 +178,16 @@ def restore(game_dir, log) -> None:
             f"{root} has no {INDEX_NAME}; the backup is incomplete and "
             f"restoring from it could leave the game in a mixed state")
     index = json.loads(index_file.read_text(encoding="utf-8"))
+
+    # A backup made by v1.2, before the renderer existed, lists its two
+    # files in neither list. A stock game never has them, so they count as
+    # absent -- and the index says so from now on.
+    unlisted = [rel for rel in ABSENT_IN_STOCK
+                if rel not in index.get("present", [])
+                and rel not in index.get("absent", [])]
+    if unlisted:
+        index.setdefault("absent", []).extend(unlisted)
+        index_file.write_text(json.dumps(index, indent=2), encoding="utf-8")
 
     for rel in index.get("present", []):
         src, dst = root / rel, game_dir / rel

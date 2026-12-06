@@ -1,0 +1,15 @@
+LIBRARY BeachLifeRender
+EXPORTS
+    blr_init
+    blr_bg_copy
+    blr_convert
+    blr_bg_flush
+    blr_bg1_copy
+    blr_convert0
+    blr_haze
+    blr_haze0
+    blr_light_stamp2
+    blr_light_stamp01
+    blr_light_end_frame
+    blr_light_sync
+    blr_light_stats DATA

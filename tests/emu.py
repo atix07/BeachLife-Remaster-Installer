@@ -200,3 +200,17 @@ class Emu:
             self.uc.reg_write(REGS[k], v & 0xFFFFFFFF)
         self.uc.emu_start(va, ret, count=max_insns)
         return self.uc.reg_read(UC_X86_REG_EAX)
+
+    def run_range(self, start, stop, regs, max_insns=50_000_000):
+        """Set `regs`, run from `start` until EIP == stop (without running the
+        instruction there): a code region rather than a whole function, such
+        as a loop inside a function on a hand-built frame. esp defaults to
+        the emulator's stack. RuntimeError if `stop` is not reached within
+        max_insns instructions."""
+        self.uc.reg_write(UC_X86_REG_ESP, STACK_TOP - 0x100)
+        for k, v in regs.items():
+            self.uc.reg_write(REGS[k], v & 0xFFFFFFFF)
+        self.uc.emu_start(start, stop, count=max_insns)
+        eip = self.uc.reg_read(UC_X86_REG_EIP)
+        if eip != stop:
+            raise RuntimeError(f"run_range stopped at {eip:#010x}, not {stop:#010x}")

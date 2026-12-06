@@ -4984,6 +4984,624 @@ def apply_hud_ini(data):
           f"tail); {len(code)} bytes at 0x{code_va:08X} (.hudsc)")
     return len(code)
 
+# --------------------------------------------------------------------------
+# Multi-core rendering  (--fast-render)
+#
+# Spec: docs/superpowers/specs/2026-12-06-fast-render-design.md, "Hooks",
+# "Phase 2: batching the background tiles" and "Phase 3".
+# BeachLifeRender.dll, beside the exe, holds exact multi-core ports of the
+# hot software-render passes. The exe loads it once, at startup, through new
+# imports, and routes the passes through the pointers its blr_init hands
+# back; without the DLL (or when blr_init declines) the pointers stay 0 and
+# the original code runs. The background hooks only queue each tile's copy,
+# and the flush runs the queue at the tile loop's only exit (0x0041B319).
+# Interface version 3 adds four pointers, through more_out: the zoom 0/1
+# background copy (0x0040C533, queued like the zoom-2 one), the zoom-0 lit
+# conversion (0x0040FE83) and the heat haze at zoom 1/2 (0x00410753) and
+# zoom 0 (0x00410206). Those three conversion hooks return 1 (done) or 0 (a
+# precondition failed: the thunk replays the original as if there were no
+# hook). Interface version 4 adds the night lights, through night_out: the
+# two light-map stamps (0x004073A0 at zoom 2, 0x00407110 at zoom 0/1; four
+# calls) only queue the stamp; the light sync flush runs the queue before
+# each of the light map's two order-dependent writers (the calls at
+# 0x0040895E and 0x0045F69A), and the end-of-frame flush runs it at the
+# world draw's last call (0x0043C9D2), before anything reads the light map.
+# blr_init sets all eleven or none, and the stub clears all eleven when it
+# declines. The four night slots are one group: an A/B tool toggles them
+# together (the stamps only queue, so stamps without both flushes would be
+# applied late or not at all).
+#
+# A section, .fastr (read-execute):
+#   0x000  the import directory: the 9 original descriptors, copied, a 10th
+#          for KERNEL32.dll, and a null one. The 10th's OriginalFirstThunk is
+#          an INT in .fastr, its FirstThunk the IAT at FAST_IAT_VA. Data
+#          directory 1 points here.
+#   0x0E0  the INT; 0x200 its hint/name entries and the strings;
+#   0x400  the loader stub, 0x500 the background thunk, 0x540 the conversion
+#          thunk, 0x5A0 the flush thunk; version 3: 0x5E0 the zoom 0/1
+#          background thunk, 0x600 the zoom-0 conversion thunk, 0x680 the
+#          zoom 1/2 haze thunk, 0x700 the zoom-0 haze thunk; version 4: 0x780
+#          the zoom-2 stamp thunk, 0x7A0 the zoom 0/1 stamp thunk, 0x7C0 and
+#          0x7E0 the light sync thunks (before the flagged sprites' and the
+#          buildings' writers), 0x800 the end-of-frame light thunk.
+#
+# The IAT goes where the 2002 linker put the exe's own: in .rdata, inside
+# data directory 12, holding a copy of the INT on disk. Measured with the
+# real loader (tests/test_fast_render_patch.py, loadcheck's imports mode), a
+# Windows 11 loader only snaps an IAT that (1) holds non-zero entries on disk
+# -- it stops at the first zero FirstThunk entry, so an IAT in .data's
+# zero-filled tail (no file bytes) is silently left all zero -- and (2) is
+# writable while it snaps: it unprotects data directory 12's range only, so
+# an IAT in a read-only section outside that range kills the process before
+# it starts. So the IAT sits at the 16-aligned start of .rdata's tail
+# padding (file-backed zeros past VirtualSize, never referenced), and
+# directory 12 grows from the original IAT (0x4F3000, 0x314) to end just
+# past it. .rdata is read-only throughout, so the loader's
+# unprotect-then-restore over the wider range puts back exactly what was
+# there. .fastr stays read-execute.
+FAST_SECTION_NAME = b".fastr"
+FAST_SECTION_SIZE = 0x1000
+FAST_IAT_VA = 0x004FB6B0             # .rdata tail: LoadLibraryA, GetProcAddress,
+FAST_IAT_SIZE = 5 * 4                #   GetCurrentThread, SetThreadAffinityMask, 0
+FAST_IAT_DIR = (0x000F3000, 0x314)   # pristine data directory 12
+FAST_STATE_VA = 0x0060BF00           # .data tail, 0x40 bytes (+0x10..+0x17 and
+                                     #   +0x38..+0x3F unused):
+FAST_STATE_SIZE = 0x40
+FAST_MORE = 0x0060BF00               #   +0x00 blr_init's more_out (version 3):
+FAST_HOOK_BG1 = 0x0060BF00           #   +0x00 blr_bg1_copy, or 0
+FAST_HOOK_CONV0 = 0x0060BF04         #   +0x04 blr_convert0, or 0
+FAST_HOOK_HAZE = 0x0060BF08          #   +0x08 blr_haze, or 0
+FAST_HOOK_HAZE0 = 0x0060BF0C         #   +0x0C blr_haze0, or 0
+FAST_HOOK_BG = 0x0060BF18            #   +0x18 blr_bg_copy, or 0
+FAST_HOOK_CONV = 0x0060BF1C          #   +0x1C blr_convert, or 0
+FAST_STATUS = 0x0060BF20             #   +0x20 0 never ran, 1 no DLL, 2 declined, 3 active
+FAST_HOOK_FLUSH = 0x0060BF24         #   +0x24 blr_bg_flush, or 0
+FAST_NIGHT = 0x0060BF28              #   +0x28 blr_init's night_out (version 4):
+FAST_HOOK_STAMP2 = 0x0060BF28        #   +0x28 blr_light_stamp2, or 0
+FAST_HOOK_STAMP01 = 0x0060BF2C       #   +0x2C blr_light_stamp01, or 0
+FAST_HOOK_LIGHT_END = 0x0060BF30     #   +0x30 blr_light_end_frame, or 0
+FAST_HOOK_LIGHT_SYNC = 0x0060BF34    #   +0x34 blr_light_sync, or 0
+BLR_ABI = 4                          # blr_init(abi, &FAST_HOOK_BG, &FAST_HOOK_FLUSH,
+                                     #          FAST_MORE, FAST_NIGHT)
+FAST_DLL_NAME = b"BeachLifeRender.dll"
+FAST_INIT_NAME = b"blr_init"
+FAST_IMPORTS = (b"LoadLibraryA", b"GetProcAddress", b"GetCurrentThread",
+                b"SetThreadAffinityMask")
+FAST_IMPORT_DIR = (0x000FA618, 0xC8)  # pristine data directory 1: 9 descriptors + null
+FAST_DIR_OFF, FAST_INT_OFF, FAST_NAMES_OFF = 0x000, 0x0E0, 0x200
+FAST_LOADER_OFF, FAST_BG_OFF, FAST_CONV_OFF = 0x400, 0x500, 0x540
+FAST_FLUSH_OFF = 0x5A0
+FAST_BG1_OFF, FAST_CONV0_OFF, FAST_HAZE_OFF, FAST_HAZE0_OFF = 0x5E0, 0x600, 0x680, 0x700
+FAST_STAMP2_OFF, FAST_STAMP01_OFF = 0x780, 0x7A0
+FAST_SYNC_SPRITE_OFF, FAST_SYNC_BLD_OFF, FAST_LIGHT_END_OFF = 0x7C0, 0x7E0, 0x800
+# every hook slot, in blr_init's order: what the stub clears when it declines
+FAST_SLOTS = (FAST_HOOK_BG, FAST_HOOK_CONV, FAST_HOOK_FLUSH, FAST_HOOK_BG1,
+              FAST_HOOK_CONV0, FAST_HOOK_HAZE, FAST_HOOK_HAZE0, FAST_HOOK_STAMP2,
+              FAST_HOOK_STAMP01, FAST_HOOK_LIGHT_END, FAST_HOOK_LIGHT_SYNC)
+
+LOADER_SITE_VA = 0x004A09F1          # WinMain: call App::App (thiscall, 2 stack args)
+APP_CTOR_VA = 0x004E2530
+BG_SITE_VA = 0x0040C503              # the only call of the zoom-2 background copy
+BG_COPY_VA = 0x00401350              # cdecl, 11 arguments
+CONV_SITE_VA = 0x0040FBD1            # cmp dword [esi+0x44],1 / jne 0x0040FCC0
+CONV_555_VA = 0x0040FBDB             # the fall-through: the 555 loops
+CONV_565_VA = 0x0040FCC0
+CONV_END_VA = 0x0040FDA0             # rdtsc: both loops end here
+CONV_END_ORIG = bytes.fromhex("0f31")
+FLUSH_SITE_VA = 0x0041B319           # the background tile loop's only exit:
+FLUSH_RESUME_VA = 0x0041B31E         #   lea ecx,[esp+0x38] / push ecx, then this
+BG1_SITE_VA = 0x0040C533             # the only call of the zoom 0/1 background copy
+BG1_COPY_VA = 0x00401550             # cdecl, the same 11 arguments
+# The version-3 conversions, read from the pristine exe (docs/reference/
+# render.md and the phase-3 research, sections B4 and C4). Each site is
+# `cmp dword [esi+0x44],1` (the haze's with `mov [ebp-8],ecx` after it) and
+# `jne` to the 565 loop; the 555 loop follows. Both loops end with emms and
+# reach the resume point, an rdtsc. Every general register is dead there
+# (eax / edx are rdtsc's, esi is reloaded from the frame, the rest are set
+# before they are read); only ebp and esp are live.
+#   kind: (site, 555 loop, 565 loop, resume, slot, the hook's arguments in C
+#          order -- [ebp + off], "ecx" or "is555" -- and the replayed
+#          instructions before the jne)
+FAST_V3 = {
+    # 0x0040FE10, the zoom-0 lit conversion: blr_convert0(dst, pitch, src,
+    # light, lut, halfw, rows, is555)
+    "conv0": (0x0040FE83, 0x0040FE8D, 0x0040FFC7, 0x004100FF, FAST_HOOK_CONV0,
+              (-0x10, -0x24, -0x18, -0x4, -0x8, -0xC, -0x14, "is555"),
+              "837e4401"),
+    # 0x004106C0, the heat haze at zoom 1/2: blr_haze(dst, pitch, src, lut,
+    # wave, width, rows, is555); the pitch is in ecx, stored at [ebp-8] by
+    # the replaced bytes (nothing reads it after the resume point)
+    "haze": (0x00410753, 0x00410760, 0x00410842, 0x0041091F, FAST_HOOK_HAZE,
+             (-0x18, "ecx", -0x20, -0xC, -0x10, -0x14, -0x1C, "is555"),
+             "837e4401" "894df8"),
+    # 0x00410170, the heat haze at zoom 0: blr_haze0(dst, pitch, src, lut,
+    # wave, halfw, rows, is555); the light map's clear after the resume
+    # point stays the game's
+    "haze0": (0x00410206, 0x00410210, 0x0041033E, 0x0041046D, FAST_HOOK_HAZE0,
+              (-0x14, -0x28, -0x1C, -0x8, -0xC, -0x10, -0x18, "is555"),
+              "837e4401"),
+}
+
+# The night lights (version 4), read from the pristine exe (docs/reference/
+# render.md, "The night-light stamps"). Every site is a 5-byte call; its
+# rel32 is retargeted to a thunk in .fastr, which goes on to the call's
+# original target. The stamps are cdecl with 12 arguments, popped by the
+# caller (add esp,0x30), and nothing reads what they return; nothing else
+# references any of the five targets (no jump, no pointer). Every stamp is
+# drawn inside the world draw 0x0043C950 before its last call: the stamp
+# calls are in the light callback 0x0041E2E0 (called only at 0x0041DE2F, in
+# 0x0041DD50) and in 0x0045F6E0; those two are vt+0x3C of the world's
+# objects, which take no stack argument (plain ret), and the only call
+# [reg+0x3C] in .text that pushes nothing first is 0x00419611, in 0x004194E0,
+# called only by the world draw (0x0043C97C / 0x0043C99A / 0x0043C9B8).
+#   kind: (site, the call's original target, slot, .fastr offset)
+STAMP2_VA, STAMP01_VA = 0x004073A0, 0x00407110
+FAST_NIGHT_SITES = {
+    "stamp2_light": (0x0041E47C, STAMP2_VA, FAST_HOOK_STAMP2, FAST_STAMP2_OFF),
+    "stamp2_bld": (0x0045FD7A, STAMP2_VA, FAST_HOOK_STAMP2, FAST_STAMP2_OFF),
+    "stamp01_light": (0x0041E4B0, STAMP01_VA, FAST_HOOK_STAMP01, FAST_STAMP01_OFF),
+    "stamp01_bld": (0x0045FDA9, STAMP01_VA, FAST_HOOK_STAMP01, FAST_STAMP01_OFF),
+    # the flagged sprites' writer (plain 2 / 4) 0x004087B0's only call
+    "sync_sprite": (0x0040895E, 0x004087B0, FAST_HOOK_LIGHT_SYNC, FAST_SYNC_SPRITE_OFF),
+    # the buildings' zero-mask writer 0x00408CE0's only call
+    "sync_bld": (0x0045F69A, 0x00408CE0, FAST_HOOK_LIGHT_SYNC, FAST_SYNC_BLD_OFF),
+    # the world draw's last call (call 0x0043A160): after every stamp and
+    # store, before the conversion reads the light map
+    "light_end": (0x0043C9D2, 0x0043A160, FAST_HOOK_LIGHT_END, FAST_LIGHT_END_OFF),
+}
+
+# (file_off, original_bytes, kind)
+FAST_SITES = [
+    (LOADER_SITE_VA - 0x400000, bytes.fromhex("e83a1b0400"), "loader"),
+    (BG_SITE_VA - 0x400000, bytes.fromhex("e8484effff"), "bg"),
+    (CONV_SITE_VA - 0x400000, bytes.fromhex("837e44010f85e5000000"), "conv"),
+    (FLUSH_SITE_VA - 0x400000, bytes.fromhex("8d4c243851"), "flush"),
+    (BG1_SITE_VA - 0x400000, bytes.fromhex("e81850ffff"), "bg1"),
+    (FAST_V3["conv0"][0] - 0x400000, bytes.fromhex("837e44010f853a010000"), "conv0"),
+    (FAST_V3["haze"][0] - 0x400000, bytes.fromhex("837e4401894df80f85e2000000"),
+     "haze"),
+    (FAST_V3["haze0"][0] - 0x400000, bytes.fromhex("837e44010f852e010000"), "haze0"),
+    (0x0041E47C - 0x400000, bytes.fromhex("e81f8ffeff"), "stamp2_light"),
+    (0x0045FD7A - 0x400000, bytes.fromhex("e82176faff"), "stamp2_bld"),
+    (0x0041E4B0 - 0x400000, bytes.fromhex("e85b8cfeff"), "stamp01_light"),
+    (0x0045FDA9 - 0x400000, bytes.fromhex("e86273faff"), "stamp01_bld"),
+    (0x0040895E - 0x400000, bytes.fromhex("e84dfeffff"), "sync_sprite"),
+    (0x0045F69A - 0x400000, bytes.fromhex("e84196faff"), "sync_bld"),
+    (0x0043C9D2 - 0x400000, bytes.fromhex("e889d7ffff"), "light_end"),
+]
+# (va, kind): each conversion's resume point, the loops' closing rdtsc
+FAST_RESUMES = [(CONV_END_VA, "conv"),
+                *((v[3], k) for k, v in FAST_V3.items())]
+
+
+def rdata_tail_padding(data):
+    """(file_off, va, length) of the file-backed padding after .rdata's
+    virtual content, or None."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    optsz = struct.unpack_from("<H", data, pe + 20)[0]
+    base = struct.unpack_from("<I", data, pe + 24 + 28)[0]
+    for i in range(nsec):
+        o = pe + 24 + optsz + i * 40
+        if data[o:o + 8].rstrip(b"\0") == b".rdata":
+            vs, rva, rs, rp = struct.unpack_from("<4I", data, o + 8)
+            if vs >= rs:
+                return None
+            return rp + vs, base + rva + vs, rs - vs
+    return None
+
+
+def build_fast_imports(data, sec_va):
+    """.fastr's first 0x400 bytes: the import directory, the INT and the
+    names; and the IAT's bytes on disk (a copy of the INT). Returns
+    (blob, iat, {"dll": va, "init": va})."""
+    base = 0x400000
+    rva, size = FAST_IMPORT_DIR
+    old = bytes(data[rva:rva + size])              # .rdata: file offset == RVA
+    blob = bytearray(0x400)
+    blob[FAST_DIR_OFF:FAST_DIR_OFF + size - 20] = old[:size - 20]
+    names_at = FAST_NAMES_OFF
+    hints = []
+    for name in FAST_IMPORTS:
+        hints.append(sec_va - base + names_at)
+        entry = b"\0\0" + name + b"\0"
+        entry += b"\0" * (len(entry) & 1)
+        blob[names_at:names_at + len(entry)] = entry
+        names_at += len(entry)
+    strings = {}
+    for key, s in (("k32", b"KERNEL32.dll"), ("dll", FAST_DLL_NAME),
+                   ("init", FAST_INIT_NAME)):
+        strings[key] = sec_va + names_at
+        blob[names_at:names_at + len(s) + 1] = s + b"\0"
+        names_at += (len(s) + 1 + 3) & ~3
+    if names_at > FAST_LOADER_OFF:
+        raise ValueError("import names overflow their slot")
+    int_ = struct.pack(f"<{len(hints) + 1}I", *hints, 0)
+    assert len(int_) == FAST_IAT_SIZE
+    blob[FAST_INT_OFF:FAST_INT_OFF + len(int_)] = int_
+    struct.pack_into("<5I", blob, FAST_DIR_OFF + size - 20,
+                     sec_va - base + FAST_INT_OFF, 0, 0,
+                     strings["k32"] - base, FAST_IAT_VA - base)
+    return bytes(blob), int_, {"dll": strings["dll"], "init": strings["init"]}
+
+
+def build_fast_loader(va, dll_name_va, init_name_va):
+    """Reached by WinMain's call of App::App: ecx (this) and the stack are
+    kept, so it ends with a jmp to App::App. LoadLibraryA the DLL; if found,
+    GetProcAddress blr_init; if found, blr_init(BLR_ABI, &FAST_HOOK_BG,
+    &FAST_HOOK_FLUSH, FAST_MORE, FAST_NIGHT). Sets FAST_STATUS to 1 (no
+    DLL), 2 (no blr_init, or it declined: all eleven hooks are zeroed,
+    whatever it wrote) or 3. Unless 3, pins the main thread to one core itself
+    (SetThreadAffinityMask(GetCurrentThread(), 1)): with the multi-core
+    option DDrawCompat's CpuAffinity is `app`, so this pin keeps the old
+    game's timing protection when the DLL is missing or fails. At 3
+    blr_init has pinned it."""
+    iat = [FAST_IAT_VA + 4 * i for i in range(4)]
+    a = _Asm(va)
+    a.emit("51")                                   # push ecx
+    a.emit("68", dll_name_va)                      # push "BeachLifeRender.dll"
+    a.emit("ff15", iat[0])                         # call [LoadLibraryA]
+    a.emit("85c0")                                 # test eax, eax
+    a.jcc32(0x74, "no_dll")                        # past eleven slot clears: near
+    a.emit("68", init_name_va)                     # push "blr_init"
+    a.emit("50")                                   # push eax (the module)
+    a.emit("ff15", iat[1])                         # call [GetProcAddress]
+    a.emit("85c0")
+    a.jcc8(0x74, "declined")
+    a.emit("68", FAST_NIGHT)                       # push night_out
+    a.emit("68", FAST_MORE)                        # push more_out
+    a.emit("68", FAST_HOOK_FLUSH)                  # push &flush
+    a.emit("68", FAST_HOOK_BG)                     # push &hooks
+    a.emit("6a" + f"{BLR_ABI:02x}")                # push BLR_ABI
+    a.emit("ffd0")                                 # call eax (cdecl)
+    a.emit("83c414")                               # add esp, 0x14
+    a.emit("85c0")
+    a.jcc8(0x74, "declined")
+    a.emit("c705", FAST_STATUS, 3)                 # mov [status], 3
+    a.jcc8(0xEB, "done")
+    a.label("declined")
+    a.emit("33c0")                                 # xor eax, eax (free here)
+    for slot in FAST_SLOTS:                        # whatever blr_init wrote
+        a.emit("a3", slot)                         # mov [slot], eax
+    a.emit("c705", FAST_STATUS, 2)
+    a.jcc8(0xEB, "pin")
+    a.label("no_dll")
+    a.emit("c705", FAST_STATUS, 1)
+    a.label("pin")
+    a.emit("ff15", iat[2])                         # call [GetCurrentThread]
+    a.emit("6a01")                                 # push 1 (CPU 0)
+    a.emit("50")                                   # push eax (the thread)
+    a.emit("ff15", iat[3])                         # call [SetThreadAffinityMask]
+    a.label("done")
+    a.emit("59")                                   # pop ecx
+    a.emit("e9")
+    a.b += _rel32(APP_CTOR_VA, va + len(a.b) + 4)  # jmp App::App
+    return a.bytes()
+
+
+def build_fast_thunks(bg_va, conv_va):
+    """(background thunk, conversion thunk).
+
+    Background: the new target of the call at 0x0040C503, the stack exactly
+    as the original sees it (return address, 11 cdecl arguments): jmp to the
+    hook, or to 0x00401350. eax is free: 0x00401350 loads it first.
+
+    Conversion: the 10 bytes at 0x0040FBD1 become jmp + 5 NOPs. With no hook
+    it replays them (cmp [esi+0x44],1 / jne 0x0040FCC0 / else 0x0040FBDB).
+    Otherwise it calls the hook with (dst, pitch, src, light, lut, width,
+    rows, is555) from the frame, is555 = ([esi+0x44] == 1) as 0 or 1, and
+    resumes at 0x0040FDA0. eax, ecx, edx are free at the site (both loops
+    load them first) and after 0x0040FDA0 (rdtsc writes eax/edx, ecx is
+    written before it is read, esi is reloaded from [ebp-0x20]); ebx, esi,
+    edi and ebp survive the cdecl call."""
+    bg = build_fast_copy_thunk(bg_va, FAST_HOOK_BG, BG_COPY_VA)
+
+    a = _Asm(conv_va)
+
+    def jmp(op, target):
+        a.emit(op)
+        a.b += _rel32(target, conv_va + len(a.b) + 4)
+
+    a.emit("a1", FAST_HOOK_CONV)                   # mov eax, [hook]
+    a.emit("85c0")
+    a.jcc8(0x75, "hooked")
+    a.emit("837e4401")                             # cmp dword [esi+0x44], 1
+    jmp("0f85", CONV_565_VA)                       # jne 0x0040FCC0
+    jmp("e9", CONV_555_VA)                         # jmp 0x0040FBDB
+    a.label("hooked")
+    a.emit("33c9")                                 # xor ecx, ecx
+    a.emit("837e4401")                             # cmp dword [esi+0x44], 1
+    a.emit("0f94c1")                               # sete cl
+    a.emit("51")                                   # push is555
+    a.emit("ff75e8")                               # push [ebp-0x18]  rows
+    a.emit("ff75f0")                               # push [ebp-0x10]  width
+    a.emit("ff75f4")                               # push [ebp-0xc]   lut
+    a.emit("ff75fc")                               # push [ebp-4]     light
+    a.emit("ff75e4")                               # push [ebp-0x1c]  src
+    a.emit("ff75f8")                               # push [ebp-8]     pitch
+    a.emit("ff75ec")                               # push [ebp-0x14]  dst
+    a.emit("ffd0")                                 # call eax
+    a.emit("83c420")                               # add esp, 0x20
+    jmp("e9", CONV_END_VA)                         # jmp 0x0040FDA0
+    return bg, a.bytes()
+
+
+def build_fast_copy_thunk(va, slot, copy_va):
+    """A background copy's thunk, the new target of its call: the stack
+    exactly as the copy sees it (return address, 11 cdecl arguments). jmp to
+    the hook in `slot`, or to the copy (copy_va) when the slot is 0. eax is
+    free: 0x00401350 and 0x00401550 both load it before reading it, and
+    0x0040C420, their caller, returns nothing its caller reads."""
+    a = _Asm(va)
+    a.emit("a1", slot)                             # mov eax, [hook]
+    a.emit("85c0")                                 # test eax, eax
+    a.jcc8(0x74, "orig")
+    a.emit("ffe0")                                 # jmp eax
+    a.label("orig")
+    a.emit("e9")
+    a.b += _rel32(copy_va, va + len(a.b) + 4)
+    return a.bytes()
+
+
+def build_fast_v3_thunk(va, kind):
+    """A version-3 conversion's thunk (FAST_V3[kind]), the target of the jmp
+    that replaces the site's bytes (the rest of them become NOPs).
+
+    It saves eax, ecx and edx first. With a hook in the slot it pushes the
+    hook's eight arguments (the frame's values, the haze's pitch from ecx,
+    is555 = ([esi+0x44] == 1) as 0 or 1) and calls it (cdecl; ebx, esi, edi
+    and ebp survive it). On 1 it drops the saved registers and resumes at the
+    loops' closing rdtsc, where only ebp and esp are live. With no hook, or
+    on 0 (a precondition failed, nothing written), it restores eax, ecx and
+    edx and replays the replaced instructions -- cmp (and the haze's
+    mov [ebp-8],ecx), jne to the 565 loop, else the 555 loop -- so the
+    original runs with every register as it was at the site. The slot is
+    read once, so an A/B tool clearing it meanwhile cannot make it call 0."""
+    site, at555, at565, resume, slot, args, replay = FAST_V3[kind]
+    a = _Asm(va)
+
+    def jmp(op, target):
+        a.emit(op)
+        a.b += _rel32(target, va + len(a.b) + 4)
+
+    a.emit("50" "51" "52")                         # push eax / ecx / edx
+    a.emit("a1", slot)                             # mov eax, [hook]
+    a.emit("85c0")                                 # test eax, eax
+    a.jcc8(0x74, "orig")
+    for arg in reversed(args):
+        if arg == "is555":
+            a.emit("33d2")                         # xor edx, edx
+            a.emit("837e4401")                     # cmp dword [esi+0x44], 1
+            a.emit("0f94c2")                       # sete dl
+            a.emit("52")                           # push edx
+        elif arg == "ecx":
+            a.emit("51")                           # push ecx (the site's)
+        else:
+            assert -0x80 <= arg < 0
+            a.emit("ff75" + f"{arg & 0xFF:02x}")   # push [ebp+arg]
+    a.emit("ffd0")                                 # call eax
+    a.emit("83c420")                               # add esp, 0x20
+    a.emit("85c0")                                 # test eax, eax
+    a.jcc8(0x75, "done")
+    a.label("orig")
+    a.emit("5a" "59" "58")                         # pop edx / ecx / eax
+    a.emit(replay)                                 # the replaced instructions
+    jmp("0f85", at565)                             # jne the 565 loop
+    jmp("e9", at555)                               # jmp the 555 loop
+    a.label("done")
+    a.emit("83c40c")                               # add esp, 0xC (dead now)
+    jmp("e9", resume)                              # jmp the closing rdtsc
+    return a.bytes()
+
+
+def build_fast_flush_thunk(va):
+    """The new target of the jmp at 0x0041B319, the background tile loop's
+    only exit (the empty loop's jge at 0x0041B244 and the fall-through at
+    0x0041B313 both reach it): call the flush hook, if any, which runs the
+    queued tile copies; then replay the 5 replaced bytes (lea ecx,[esp+0x38];
+    push ecx) and resume at 0x0041B31E. 0x0040CCB0 then draws into the same
+    buffer, so the batch is complete before it runs.
+
+    pushad/popad keep every general register, and pushfd/popfd the flags:
+    the hook is C code, free to change any of them, and the thunk's own
+    `test` changes the flags. (They are dead at the site anyway: the next
+    flag reader, `test al,al` at 0x0041B329, follows a call.) After popfd esp
+    is the site's again, so the replayed lea reads exactly what the original
+    read, and the push leaves esp 4 lower, as the original did."""
+    a = _Asm(va)
+    a.emit("9c")                                   # pushfd
+    a.emit("60")                                   # pushad
+    a.emit("a1", FAST_HOOK_FLUSH)                  # mov eax, [flush]
+    a.emit("85c0")                                 # test eax, eax
+    a.jcc8(0x74, "skip")
+    a.emit("ffd0")                                 # call eax (cdecl, no arguments)
+    a.label("skip")
+    a.emit("61")                                   # popad
+    a.emit("9d")                                   # popfd
+    a.emit("8d4c2438")                             # lea ecx, [esp+0x38]
+    a.emit("51")                                   # push ecx
+    a.emit("e9")
+    a.b += _rel32(FLUSH_RESUME_VA, va + len(a.b) + 4)
+    return a.bytes()
+
+
+def build_fast_light_thunk(va, slot, target):
+    """A night-light flush thunk (version 4), the new target of a call whose
+    original target is `target`: call the hook in `slot` (the light sync or
+    the end-of-frame flush), if any, then jmp to `target`. The call has
+    pushed its return address, so `target` sees the stack exactly as the
+    pristine call left it; pushad/popad keep every general register (the
+    targets read their arguments and ecx, `this` at 0x0043A160) and
+    pushfd/popfd the flags, as build_fast_flush_thunk does. The slot is read
+    once, so an A/B tool clearing it meanwhile cannot make it call 0."""
+    a = _Asm(va)
+    a.emit("9c")                                   # pushfd
+    a.emit("60")                                   # pushad
+    a.emit("a1", slot)                             # mov eax, [hook]
+    a.emit("85c0")                                 # test eax, eax
+    a.jcc8(0x74, "skip")
+    a.emit("ffd0")                                 # call eax (cdecl, no arguments)
+    a.label("skip")
+    a.emit("61")                                   # popad
+    a.emit("9d")                                   # popfd
+    a.emit("e9")
+    a.b += _rel32(target, va + len(a.b) + 4)       # jmp the original target
+    return a.bytes()
+
+
+def build_fast_night_thunks(sec_va):
+    """{.fastr offset: thunk} for the night sites (FAST_NIGHT_SITES): one per
+    offset, so the two calls of a stamp share theirs. A stamp's thunk is the
+    background copy's shape (jmp to the hook, which queues the stamp and
+    returns to the caller, or to the stamp; eax is free: both stamps load it
+    before reading it, and no caller reads what they return); a light
+    flush's is build_fast_light_thunk."""
+    out = {}
+    for kind, (_, target, slot, off) in FAST_NIGHT_SITES.items():
+        if kind.startswith("stamp"):
+            blob = build_fast_copy_thunk(sec_va + off, slot, target)
+        else:
+            blob = build_fast_light_thunk(sec_va + off, slot, target)
+        assert out.get(off, blob) == blob
+        out[off] = blob
+    return out
+
+
+def _pe_dir(data, index):
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    return pe + 24 + 96 + 8 * index
+
+
+def apply_fast_render(data):
+    """Add .fastr and hook the fifteen sites. Raises ValueError, writing
+    nothing, if any check fails."""
+    for off, orig, kind in FAST_SITES:
+        if bytes(data[off:off + len(orig)]) != orig:
+            raise ValueError(f"0x{off:06X} ({kind}) does not hold its pristine bytes")
+    for kind, (site, target, _, _) in FAST_NIGHT_SITES.items():
+        off = site - 0x400000                       # a call of `target`: checked
+        if bytes(data[off:off + 5]) != b"\xe8" + _rel32(target, site + 5):
+            raise ValueError(f"0x{off:06X} ({kind}) is not a call of 0x{target:08X}")
+    for va, kind in FAST_RESUMES:
+        off = va - 0x400000
+        if bytes(data[off:off + 2]) != CONV_END_ORIG:
+            raise ValueError(f"0x{off:06X} is not the {kind} loops' rdtsc")
+    if struct.unpack_from("<2I", data, _pe_dir(data, 1)) != FAST_IMPORT_DIR:
+        raise ValueError("the import directory is not the pristine one")
+    rva, size = FAST_IMPORT_DIR
+    if any(data[rva + size - 20:rva + size]):
+        raise ValueError("the import directory does not end in a null descriptor")
+    if struct.unpack_from("<2I", data, _pe_dir(data, 12)) != FAST_IAT_DIR:
+        raise ValueError("the IAT directory is not the pristine one")
+    rtail = rdata_tail_padding(data)
+    if rtail is None:
+        raise ValueError("no .rdata tail padding for the new IAT")
+    iat_off = rtail[0] + (FAST_IAT_VA - rtail[1])
+    if not (rtail[1] <= FAST_IAT_VA and
+            FAST_IAT_VA + FAST_IAT_SIZE <= rtail[1] + rtail[2]):
+        raise ValueError(f"IAT at 0x{FAST_IAT_VA:08X} is outside .rdata's tail padding")
+    # rdata_tail_padding's length is SizeOfRawData - VirtualSize, but the
+    # loader maps .rdata only to VirtualSize rounded up to a page: the IAT
+    # must end on that page.
+    if FAST_IAT_VA + FAST_IAT_SIZE > (rtail[1] + 0xFFF) & ~0xFFF:
+        raise ValueError(f"IAT at 0x{FAST_IAT_VA:08X} is past .rdata's mapped pages")
+    if any(data[iat_off:iat_off + FAST_IAT_SIZE]):
+        raise ValueError(f"IAT slot 0x{FAST_IAT_VA:08X} is not all zeros")
+    tail = data_tail_padding(data)
+    if tail is None:
+        raise ValueError("no writable .data tail for the fast-render state")
+    lo = wide_state_va(data) + ST_SIZE               # clear of --wide-zoom's block
+    hi = min(tail[0] + tail[1], RADAR_TIER_STATE)    # and of --hud-scale's
+    if not (lo <= FAST_STATE_VA and FAST_STATE_VA + FAST_STATE_SIZE <= hi):
+        raise ValueError(f"state at 0x{FAST_STATE_VA:08X} is outside .data's free tail")
+
+    work = bytearray(data)
+    sec_off, sec_va = add_section(work, FAST_SECTION_NAME, FAST_SECTION_SIZE)
+    imports, iat, names = build_fast_imports(work, sec_va)
+    loader_va = sec_va + FAST_LOADER_OFF
+    bg_va, conv_va = sec_va + FAST_BG_OFF, sec_va + FAST_CONV_OFF
+    loader = build_fast_loader(loader_va, names["dll"], names["init"])
+    bg, conv = build_fast_thunks(bg_va, conv_va)
+    flush_va = sec_va + FAST_FLUSH_OFF
+    flush = build_fast_flush_thunk(flush_va)
+    bg1_va = sec_va + FAST_BG1_OFF
+    bg1 = build_fast_copy_thunk(bg1_va, FAST_HOOK_BG1, BG1_COPY_VA)
+    v3_off = {"conv0": FAST_CONV0_OFF, "haze": FAST_HAZE_OFF, "haze0": FAST_HAZE0_OFF}
+    v3 = {k: build_fast_v3_thunk(sec_va + o, k) for k, o in v3_off.items()}
+    night = build_fast_night_thunks(sec_va)
+    night_offs = sorted(night) + [FAST_SECTION_SIZE]
+    for at, blob, end in ((0, imports, FAST_LOADER_OFF),
+                          (FAST_LOADER_OFF, loader, FAST_BG_OFF),
+                          (FAST_BG_OFF, bg, FAST_CONV_OFF),
+                          (FAST_CONV_OFF, conv, FAST_FLUSH_OFF),
+                          (FAST_FLUSH_OFF, flush, FAST_BG1_OFF),
+                          (FAST_BG1_OFF, bg1, FAST_CONV0_OFF),
+                          (FAST_CONV0_OFF, v3["conv0"], FAST_HAZE_OFF),
+                          (FAST_HAZE_OFF, v3["haze"], FAST_HAZE0_OFF),
+                          (FAST_HAZE0_OFF, v3["haze0"], night_offs[0]),
+                          *((o, night[o], e) for o, e in zip(night_offs, night_offs[1:]))):
+        if at + len(blob) > end:
+            raise ValueError(f".fastr+0x{at:X}: {len(blob)} bytes overflow the slot")
+        if any(work[sec_off + at:sec_off + at + len(blob)]):
+            raise ValueError(f".fastr+0x{at:X} is not all zeros")
+        work[sec_off + at:sec_off + at + len(blob)] = blob
+    struct.pack_into("<2I", work, _pe_dir(work, 1), sec_va - 0x400000,
+                     11 * 20)
+    work[iat_off:iat_off + FAST_IAT_SIZE] = iat
+    iat_rva = FAST_IAT_DIR[0]
+    struct.pack_into("<2I", work, _pe_dir(work, 12), iat_rva,
+                     FAST_IAT_VA + FAST_IAT_SIZE - 0x400000 - iat_rva)
+
+    def call(site_va, target):
+        return b"\xe8" + _rel32(target, site_va + 5)
+
+    sites = {"loader": call(LOADER_SITE_VA, loader_va),
+             "bg": call(BG_SITE_VA, bg_va),
+             "conv": b"\xe9" + _rel32(conv_va, CONV_SITE_VA + 5) + b"\x90" * 5,
+             "flush": b"\xe9" + _rel32(flush_va, FLUSH_SITE_VA + 5),
+             "bg1": call(BG1_SITE_VA, bg1_va),
+             **{k: call(site, sec_va + off)
+                for k, (site, _, _, off) in FAST_NIGHT_SITES.items()}}
+    for off, orig, kind in FAST_SITES:
+        if kind in v3_off:                         # jmp thunk, then NOPs
+            site = FAST_V3[kind][0]
+            sites[kind] = (b"\xe9" + _rel32(sec_va + v3_off[kind], site + 5)
+                           + b"\x90" * (len(orig) - 5))
+    for off, orig, kind in FAST_SITES:
+        assert len(sites[kind]) == len(orig)
+        work[off:off + len(orig)] = sites[kind]
+    data[:] = work
+
+    print(f"  new section {FAST_SECTION_NAME.decode()} at file 0x{sec_off:X} / "
+          f"VA 0x{sec_va:08X}: imports KERNEL32 LoadLibraryA, GetProcAddress, "
+          f"GetCurrentThread, SetThreadAffinityMask")
+    print(f"  0x{iat_off:06X}  their IAT, in .rdata's tail padding (VA "
+          f"0x{FAST_IAT_VA:08X}); the IAT directory grown over it")
+    print(f"  0x{LOADER_SITE_VA - 0x400000:06X}  WinMain: call App::App -> "
+          f"call 0x{loader_va:08X} (loads {FAST_DLL_NAME.decode()}, then App::App)")
+    print(f"  0x{BG_SITE_VA - 0x400000:06X}  call 0x{BG_COPY_VA:08X} -> "
+          f"call 0x{bg_va:08X} (the background copy, or its hook)")
+    print(f"  0x{CONV_SITE_VA - 0x400000:06X}  the conversion loops -> "
+          f"jmp 0x{conv_va:08X} (the hook, then 0x{CONV_END_VA:08X})")
+    print(f"  0x{FLUSH_SITE_VA - 0x400000:06X}  the tile loop's exit -> "
+          f"jmp 0x{flush_va:08X} (the flush hook, then 0x{FLUSH_RESUME_VA:08X})")
+    print(f"  0x{BG1_SITE_VA - 0x400000:06X}  call 0x{BG1_COPY_VA:08X} -> "
+          f"call 0x{bg1_va:08X} (the zoom 0/1 background copy, or its hook)")
+    for kind, name in (("conv0", "the zoom-0 conversion"),
+                       ("haze", "the zoom 1/2 haze"), ("haze0", "the zoom-0 haze")):
+        site, _, _, resume, *_ = FAST_V3[kind]
+        print(f"  0x{site - 0x400000:06X}  {name}'s loops -> jmp "
+              f"0x{sec_va + v3_off[kind]:08X} (the hook, then 0x{resume:08X})")
+    for kind, (site, target, slot, off) in FAST_NIGHT_SITES.items():
+        what = ("its hook, or the stamp" if kind.startswith("stamp")
+                else f"the light {'flush' if kind == 'light_end' else 'sync'}, then the call")
+        print(f"  0x{site - 0x400000:06X}  call 0x{target:08X} -> call "
+              f"0x{sec_va + off:08X} ({what}; slot 0x{slot:08X})")
+    print(f"  hooks at 0x{FAST_HOOK_BG:08X} / 0x{FAST_HOOK_CONV:08X} / "
+          f"0x{FAST_HOOK_FLUSH:08X}, 0x{FAST_MORE:08X}..0x{FAST_HOOK_HAZE0 + 3:08X} and "
+          f"0x{FAST_NIGHT:08X}..0x{FAST_HOOK_LIGHT_SYNC + 3:08X} (the night group), "
+          f"status at 0x{FAST_STATUS:08X} (.data tail); interface version {BLR_ABI}")
+
 
 def parse_res(s):
     try:
@@ -5059,7 +5677,8 @@ def check_constraints(t):
 def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
           camera_fix=False, frontend=None, loading_bar=None,
           loading_screens=None, photo_mode=False, credits_font=None,
-          cursors=None, controls=False, wide_zoom=False, hud_scale=False):
+          cursors=None, controls=False, wide_zoom=False, hud_scale=False,
+          fast_render=False):
     data = bytearray(open(src, "rb").read())
     md5 = hashlib.md5(data).hexdigest()
     if md5 != EXPECTED_MD5:
@@ -5253,6 +5872,16 @@ def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
             print(f"  {e}")
             return False
 
+    if fast_render:
+        # After --hud-scale, so .wzoom and .hudsc keep their VAs and .fastr
+        # goes last.
+        print("fast render (multi-core rendering through BeachLifeRender.dll):")
+        try:
+            apply_fast_render(data)
+        except ValueError as e:
+            print(f"  {e}")
+            return False
+
     if dry_run:
         print("\n(dry run - nothing written)")
         return True
@@ -5351,6 +5980,10 @@ def main():
                          "positions are clamped on screen. Needs "
                          "the tier scripts, sprites and fonts "
                          "(make_hud_tier.py).")
+    ap.add_argument("--fast-render", action="store_true",
+                    help="multi-core rendering through BeachLifeRender.dll "
+                         "beside the exe; without the DLL the game runs the "
+                         "original code (adds a section, .fastr)")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
@@ -5405,7 +6038,8 @@ def main():
     return 0 if patch(a.src, a.dst, targets, a.dry_run,
                       a.cap_zoom, a.zoom_fix, a.camera_fix, fe, lb,
                       a.loading_screens, a.photo_mode, cf, a.cursors,
-                      a.controls, a.wide_zoom, a.hud_scale) else 1
+                      a.controls, a.wide_zoom, a.hud_scale,
+                      a.fast_render) else 1
 
 
 if __name__ == "__main__":

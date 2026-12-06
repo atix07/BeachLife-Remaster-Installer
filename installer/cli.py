@@ -52,6 +52,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="how DDrawCompat scales the picture to your screen: "
                          "smooth (default), sharp or pixel (integer, with "
                          "black borders)")
+    ap.add_argument("--no-multicore", action="store_true",
+                    help="do not install the multi-core renderer; the game "
+                         "runs single-core as before")
     ap.add_argument("--restore", action="store_true",
                     help="undo a previous install and exit")
     ap.add_argument("--check", action="store_true",
@@ -115,7 +118,8 @@ def _run(args, payload, log) -> int:
         cursors=not args.no_cursors,
         wrapper=not args.no_wrapper,
         hud_scale=args.hud_scale,
-        display_filter=args.scaling)
+        display_filter=args.scaling,
+        multicore=not args.no_multicore)
 
     def progress(i, total, label):
         if args.quiet:

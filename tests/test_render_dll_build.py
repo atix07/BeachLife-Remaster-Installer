@@ -1,0 +1,120 @@
+"""The committed BeachLifeRender.dll: current with its sources, and shaped as
+the game expects. Needs no compiler."""
+import subprocess
+import sys
+
+import pefile
+import pytest
+
+from paths import ROOT
+
+TOOL = ROOT / "tools" / "build_render_dll.py"
+DLL = ROOT / "assets" / "render" / "BeachLifeRender.dll"
+
+
+def test_committed_dll_is_current():
+    r = subprocess.run([sys.executable, str(TOOL), "--check"], cwd=ROOT,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_dll_exports_and_imports():
+    pe = pefile.PE(str(DLL))
+    assert pe.FILE_HEADER.Machine == 0x14C
+    assert pe.FILE_HEADER.Characteristics & 0x2000          # a DLL
+    assert pe.OPTIONAL_HEADER.Magic == 0x10B                # PE32
+    exports = {e.name.decode() for e in pe.DIRECTORY_ENTRY_EXPORT.symbols}
+    assert exports == {"blr_init", "blr_bg_copy", "blr_convert", "blr_bg_flush",
+                       "blr_bg1_copy", "blr_convert0", "blr_haze", "blr_haze0",
+                       "blr_light_stamp2", "blr_light_stamp01",
+                       "blr_light_end_frame", "blr_light_sync", "blr_light_stats"}
+    imports = {d.dll.decode().lower() for d in pe.DIRECTORY_ENTRY_IMPORT}
+    assert imports == {"kernel32.dll", "api-ms-win-core-synch-l1-2-0.dll"}
+    dc = pe.OPTIONAL_HEADER.DllCharacteristics
+    assert dc & 0x40 and dc & 0x100                         # ASLR, NX
+
+
+def test_light_stats_is_a_data_export():
+    """blr_light_stats, the night counters probe_light_stats.py reads, is
+    exported as DATA: its address is in a writable, non-executable section
+    with room for its four dwords (queued, sync flushes, final applied,
+    late applied);
+    every other export is code."""
+    pe = pefile.PE(str(DLL))
+    by_name = {e.name.decode(): e.address for e in pe.DIRECTORY_ENTRY_EXPORT.symbols}
+    assert "blr_light_stats" in by_name
+
+    def section(rva):
+        for s in pe.sections:
+            if s.VirtualAddress <= rva < s.VirtualAddress + s.Misc_VirtualSize:
+                return s
+        return None
+    for name, rva in by_name.items():
+        s = section(rva)
+        assert s is not None, name
+        execute = bool(s.Characteristics & 0x20000000)
+        if name == "blr_light_stats":
+            assert not execute and s.Characteristics & 0x80000000      # RW data
+            assert rva + 16 <= s.VirtualAddress + s.Misc_VirtualSize
+        else:
+            assert execute, name
+
+
+def test_build_flags_are_part_of_the_hash(monkeypatch):
+    """BUILD.json's sources_sha256 covers the DLL's compiler and linker
+    switches: changing one reads as stale."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("build_render_dll", TOOL)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    before = tool.sources_sha256()
+    monkeypatch.setattr(tool, "DLL_CL_FLAGS", tool.DLL_CL_FLAGS + ("/GS-",))
+    assert tool.sources_sha256() != before
+    monkeypatch.undo()
+    monkeypatch.setattr(tool, "DLL_LINK_FLAGS", tool.DLL_LINK_FLAGS[:-1])
+    assert tool.sources_sha256() != before
+
+
+def test_dll_has_no_mmx_code():
+    """The haze and zoom-0 thunks resume past the original loops' `emms`, so
+    the DLL must never leave the FPU in MMX state: no instruction in its code
+    (ours and the static CRT's) names an MMX register or is emms / femms. A
+    linear sweep of every executable section, skipping a byte past anything
+    undecodable (a false MMX hit would fail loudly, not pass)."""
+    import re
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    pe = pefile.PE(str(DLL))
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    mmx, swept = [], 0
+    for s in pe.sections:
+        if not s.Characteristics & 0x20000000:
+            continue
+        data = s.get_data()[:s.Misc_VirtualSize]
+        va = pe.OPTIONAL_HEADER.ImageBase + s.VirtualAddress
+        off = 0
+        while off < len(data):
+            for ins in md.disasm(data[off:], va + off):
+                swept += 1
+                if (ins.mnemonic in ("emms", "femms") or
+                        re.search(r"\bmm[0-7]\b", ins.op_str)):
+                    mmx.append(f"{ins.address:#x} {ins.mnemonic} {ins.op_str}")
+                off = ins.address + ins.size - va
+            if off < len(data):
+                off += 1
+    assert swept > 1000
+    assert mmx == []
+
+
+def test_a_failed_build_leaves_no_work_folder(tmp_path, monkeypatch):
+    """build_dll removes its _build folder even when the compiler fails."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import build_render_dll as brd
+
+    def failing_cl(arch, workdir, cl_args):
+        workdir.mkdir(parents=True, exist_ok=True)
+        (workdir / "half.obj").write_bytes(b"x")
+        raise RuntimeError("cl failed (2)")
+    monkeypatch.setattr(brd, "_msvc", failing_cl)
+    with pytest.raises(RuntimeError):
+        brd.build_dll(tmp_path)
+    assert not (tmp_path / "_build").exists()

@@ -706,14 +706,16 @@ def test_radar_rect_clamped(shipping, wide_radar):
 
 @pytest.fixture(scope="module")
 def shipping_full(tmp_path_factory, shipping):
-    """The whole documented rebuild command: --wide-zoom and --hud-scale."""
-    return build(tmp_path_factory.mktemp("full"), ["--wide-zoom", "--hud-scale"])
+    """The whole documented rebuild command: --wide-zoom, --hud-scale and
+    --fast-render."""
+    return build(tmp_path_factory.mktemp("full"),
+                 ["--wide-zoom", "--hud-scale", "--fast-render"])
 
 
 @needs_game
 def test_live_game_is_the_wide_build(shipping_full):
     """The game folder runs the documented shipping build, --wide-zoom and
-    --hud-scale included (the TODO.md rebuild command)."""
+    --hud-scale and --fast-render included (the TODO.md rebuild command)."""
     live = (GAME_ROOT / "BeachLife.exe").read_bytes()
     assert hashlib.md5(live).hexdigest() == hashlib.md5(shipping_full).hexdigest()
 

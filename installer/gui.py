@@ -62,6 +62,10 @@ CONTROLS_LABEL = ("Modern controls — WASD scrolls, Q/E zoom, 1/2/3 set "
 CURSORS_LABEL = "Higher-resolution mouse cursors (48 px instead of 32)"
 WRAPPER_LABEL = "Install DDrawCompat — uncheck if you already use dgVoodoo2"
 
+MULTICORE_LABEL = "Use multiple CPU cores (faster rendering)"
+MULTICORE_NOTE = ("Uncheck if the game crashes, stutters or has sound "
+                  "problems. You can rerun the installer to change it.")
+
 NO_FOLDER = "Choose the folder BeachLife.exe is in."
 FAILED = {"Install": "Install failed. Your game was put back as it was.",
           "Restore": "Uninstall failed. See Details."}
@@ -213,6 +217,7 @@ class InstallerWindow:
         self.controls_var = tk.BooleanVar(root, value=True)
         self.cursors_var = tk.BooleanVar(root, value=True)
         self.wrapper_var = tk.BooleanVar(root, value=True)
+        self.multicore_var = tk.BooleanVar(root, value=True)
         self.hud_scale_var = tk.StringVar(root, value=steps.HUD_SCALES["auto"])
         self.display_filter_var = tk.StringVar(
             root, value=steps.FILTER_LABELS["smooth"])
@@ -476,10 +481,13 @@ class InstallerWindow:
         note(self.px(284), SCALING_NOTE)
         for name, y, label, var in (
                 ("controls", 366, CONTROLS_LABEL, self.controls_var),
-                ("cursors", 402, CURSORS_LABEL, self.cursors_var),
-                ("wrapper", 438, WRAPPER_LABEL, self.wrapper_var)):
+                ("cursors", 396, CURSORS_LABEL, self.cursors_var),
+                ("wrapper", 426, WRAPPER_LABEL, self.wrapper_var),
+                ("multicore", 456, MULTICORE_LABEL, self.multicore_var)):
             self._add(name, W.TickBox(self.canvas, x, self.px(y), label, var,
                                       size=self.px(16)))
+        self._text(x, self.px(470), MULTICORE_NOTE, 12, anchor="nw",
+                   width=self.px(820), weight="normal")
         # On the art's last lead-in rule, as on the main screen.
         self._row("BACK", self.art(MENU_X[0]),
                   self.art(MENU_RULES[-1] - ABOVE_RULE),
@@ -739,6 +747,7 @@ class InstallerWindow:
             scaling = steps.read_display_filter(
                 Path(game) / "DDrawCompat-BeachLife.ini") or "smooth"
             self.display_filter_var.set(steps.FILTER_LABELS[scaling])
+            self.multicore_var.set(steps.read_multicore(game))
         try:
             self.can_restore = backup.exists(game)
         except OSError:
@@ -771,6 +780,7 @@ class InstallerWindow:
             controls=self.controls_var.get(),
             cursors=self.cursors_var.get(),
             wrapper=self.wrapper_var.get(),
+            multicore=self.multicore_var.get(),
             hud_scale=hud.get(self.hud_scale_var.get(), "auto"),
             # Greyed without DDrawCompat: its setting does not apply, and the
             # copied ini keeps the shipped value.

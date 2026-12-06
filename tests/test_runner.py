@@ -95,7 +95,8 @@ def test_the_patch_command_matches_the_documented_rebuild(tmp_path):
 
     script, argv = recorded[0]
     assert script == "patch_beachlife.py"
-    for flag in ("--zoom-fix", "--camera-fix", "--photo-mode", "--controls"):
+    for flag in ("--zoom-fix", "--camera-fix", "--photo-mode", "--controls",
+                 "--fast-render"):
         assert flag in argv
     assert argv[argv.index("--frontend") + 1] == "1920x1080"
     assert argv[argv.index("--loading-screens") + 1] == "6"
@@ -604,7 +605,8 @@ def _payload_like(tmp_path):
 
 def test_default_options_write_the_shipped_files(tmp_path):
     game, payload = _payload_like(tmp_path)
-    steps._config_writer(game, payload, steps.Options(wrapper=False))()
+    steps._config_writer(game, payload, steps.Options(
+        wrapper=False, multicore=False))()
     assert (game / "DDrawCompat-BeachLife.ini").read_bytes() == \
         (payload / "config" / "DDrawCompat-BeachLife.ini").read_bytes()
     assert b"HudScale=auto" in (game / "BeachLife.ini").read_bytes()
