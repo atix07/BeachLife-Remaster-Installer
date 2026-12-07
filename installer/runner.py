@@ -25,7 +25,8 @@ import shutil
 import sys
 from pathlib import Path
 
-from installer import backup, disc, editions, manifest, preflight, steps
+from installer import (backup, disc, editions, manifest, platforms, preflight,
+                       steps)
 
 # One constant, owned by steps.py: the manifest records the same version the
 # main-menu badge shows. Two copies used to be kept in step by hand.
@@ -158,6 +159,16 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
         log(message)
     if not report.ok:
         return False
+
+    # On Linux the tools read their fonts through %WINDIR%\Fonts. They are
+    # imported once per process and read WINDIR at import, so it is set before
+    # the first tool runs, and before anything is backed up.
+    fonts = platforms.current().tool_fonts_dir(payload_dir)
+    if fonts is not None:
+        if not (fonts / "Fonts" / "arial.ttf").is_file():
+            log(f"The installer's fonts are missing from {fonts}.")
+            return False
+        os.environ["WINDIR"] = str(fonts)
 
     # Everything before the step loop can fail too -- creating .remaster in a
     # read-only folder raises WinError 5 -- and an exception here used to

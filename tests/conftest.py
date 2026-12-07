@@ -77,3 +77,15 @@ def render_lib(tmp_path_factory):
     without MSVC."""
     from render_lib import build_render_lib
     return build_render_lib(tmp_path_factory.mktemp("render_test_lib"))
+
+
+def pytest_collection_modifyitems(config, items):
+    """`linux_only` / `windows_only` tests are skipped on the other system."""
+    on_windows = sys.platform == "win32"
+    skip_linux = pytest.mark.skip(reason="needs Linux")
+    skip_windows = pytest.mark.skip(reason="needs Windows")
+    for item in items:
+        if "linux_only" in item.keywords and on_windows:
+            item.add_marker(skip_linux)
+        if "windows_only" in item.keywords and not on_windows:
+            item.add_marker(skip_windows)
