@@ -205,14 +205,64 @@ def restart_elevated(argv, cwd=None) -> bool:
         return False
 
 
-def start_game(game_dir, popen=None):
+# CreateProcess on an exe whose compatibility flags ask for administrator
+# ("Run this program as an administrator"): ERROR_ELEVATION_REQUIRED.
+ELEVATION_REQUIRED = 740
+
+
+class _CleanDllSearch:
+    """The frozen launcher's bootloader points the DLL search at its own
+    _internal folder (SetDllDirectoryW), and a child process inherits that:
+    the 32-bit game would find the launcher's 64-bit runtime DLLs ahead of
+    the system's. Reset for the start and put back after, as PyInstaller's
+    documentation asks of programs that start others. Only when frozen,
+    never fatal; `dll` is kernel32 (tests pass a stand-in)."""
+
+    def __init__(self, dll=None):
+        self.dll, self.saved, self.reset = dll, None, False
+
+    def __enter__(self):
+        if not getattr(sys, "frozen", False):
+            return self
+        try:
+            dll = self.dll if self.dll is not None else ctypes.windll.kernel32
+            buf = ctypes.create_unicode_buffer(1024)
+            got = dll.GetDllDirectoryW(len(buf), buf)
+            self.saved = buf.value if got else None
+            dll.SetDllDirectoryW(None)
+            self.dll, self.reset = dll, True
+        except Exception:                              # noqa: BLE001
+            self.reset = False
+        return self
+
+    def __exit__(self, *exc):
+        if self.reset:
+            try:
+                self.dll.SetDllDirectoryW(self.saved)
+            except Exception:                          # noqa: BLE001
+                pass
+        return False
+
+
+def start_game(game_dir, popen=None, dll=None):
     """Start BeachLife.exe in its folder: as the player when elevated.
-    Returns the started process, or None when the hand-off has none."""
+    Returns the started process, or None when the hand-off has none.
+
+    An exe marked "Run as administrator" cannot be started directly by an
+    unelevated launcher (WinError 740); the shell's start, as 1.2 always
+    used, shows the UAC prompt instead."""
     exe = Path(ntpath.join(str(game_dir), "BeachLife.exe"))
     if is_elevated():
         launch_as_player(exe, Path(game_dir))
         return None
-    return (popen or subprocess.Popen)([str(exe)], cwd=str(game_dir))
+    with _CleanDllSearch(dll):
+        try:
+            return (popen or subprocess.Popen)([str(exe)], cwd=str(game_dir))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != ELEVATION_REQUIRED:
+                raise
+            launch_as_player(exe, Path(game_dir))
+            return None
 
 
 def open_folder(path, popen=None):

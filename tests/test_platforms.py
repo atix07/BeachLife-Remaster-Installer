@@ -241,6 +241,106 @@ def test_start_game_elevated_hands_off_to_the_player(monkeypatch):
         (GAME + r"\BeachLife.exe", GAME)]
 
 
+def _needs_elevation(*a, **k):
+    exc = OSError("The requested operation requires elevation")
+    exc.winerror = 740
+    raise exc
+
+
+def test_start_game_falls_back_to_the_shell_when_the_exe_needs_elevation(
+        monkeypatch):
+    """A BeachLife.exe flagged "Run as administrator": CreateProcess fails
+    with WinError 740; the shell's start (explorer) shows the UAC prompt and
+    keeps the working folder."""
+    monkeypatch.setattr(windows, "is_elevated", lambda: False)
+    handed = []
+    monkeypatch.setattr(windows, "launch_as_player",
+                        lambda exe, cwd: handed.append((str(exe), str(cwd))))
+    assert windows.start_game(GAME, popen=_needs_elevation) is None
+    assert [(ntpath.normpath(e), ntpath.normpath(c)) for e, c in handed] == [
+        (GAME + r"\BeachLife.exe", GAME)]
+
+
+def test_start_game_raises_other_errors(monkeypatch):
+    monkeypatch.setattr(windows, "is_elevated", lambda: False)
+    monkeypatch.setattr(windows, "launch_as_player",
+                        lambda exe, cwd: pytest.fail("no fallback"))
+
+    def missing(*a, **k):
+        raise FileNotFoundError(2, "not found")
+    with pytest.raises(FileNotFoundError):
+        windows.start_game(GAME, popen=missing)
+
+
+class Dll:
+    """kernel32's DLL-directory calls, recorded."""
+
+    def __init__(self, current=r"C:\BLR\_internal"):
+        self.current = current
+        self.calls = []
+
+    def GetDllDirectoryW(self, size, buf):              # noqa: N802
+        self.calls.append(("get",))
+        if self.current is None:
+            return 0
+        buf.value = self.current
+        return len(self.current)
+
+    def SetDllDirectoryW(self, path):                    # noqa: N802
+        self.calls.append(("set", path))
+        self.current = path
+        return 1
+
+
+def test_frozen_start_game_resets_pyinstallers_dll_directory(monkeypatch):
+    """The frozen launcher's bootloader points the DLL search at _internal
+    (64-bit runtime DLLs); the game must not inherit that. Reset around the
+    start, put back after."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(windows, "is_elevated", lambda: False)
+    dll = Dll()
+    seen = []
+    windows.start_game(GAME, popen=lambda *a, **k: seen.append(dll.current),
+                       dll=dll)
+    assert seen == [None]                  # reset while the game starts
+    assert dll.calls[1] == ("set", None)
+    assert dll.calls[-1] == ("set", r"C:\BLR\_internal")
+    assert dll.current == r"C:\BLR\_internal"
+
+
+def test_frozen_start_game_restores_the_directory_after_a_failure(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(windows, "is_elevated", lambda: False)
+    dll = Dll()
+
+    def missing(*a, **k):
+        raise FileNotFoundError(2, "not found")
+    with pytest.raises(FileNotFoundError):
+        windows.start_game(GAME, popen=missing, dll=dll)
+    assert dll.current == r"C:\BLR\_internal"
+
+
+def test_frozen_start_game_survives_a_failing_dll_call(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(windows, "is_elevated", lambda: False)
+
+    class Broken:
+        def GetDllDirectoryW(self, *a):                  # noqa: N802
+            raise OSError("no kernel32")
+        SetDllDirectoryW = GetDllDirectoryW
+    calls = []
+    windows.start_game(GAME, popen=lambda *a, **k: calls.append(a), dll=Broken())
+    assert len(calls) == 1
+
+
+def test_start_game_from_source_leaves_the_dll_directory(monkeypatch):
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.setattr(windows, "is_elevated", lambda: False)
+    dll = Dll()
+    windows.start_game(GAME, popen=lambda *a, **k: None, dll=dll)
+    assert dll.calls == []
+
+
 def test_restart_elevated_uses_runas(monkeypatch):
     import types
     seen = []
