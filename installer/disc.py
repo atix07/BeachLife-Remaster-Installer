@@ -31,6 +31,9 @@ GAME_GROUPS = ("BeachLife Comp Ess", "Ess_English", "Blanks", "UK Comp",
 HEADER = "data1.hdr"
 EXE = "BeachLife.exe"
 SPRITE_ARCHIVE = "Data/Sprites/BLSprite.dat"
+# Written first into every `.partial` folder this module creates: only a
+# folder holding it is ever deleted as an earlier, unfinished unpack.
+PARTIAL_MARKER = ".beachlife-remaster-unpack"
 
 _PIECE = 1 << 20            # a loose file is copied this much at a time
 _BLOCK = 1 << 20            # cabinet volumes are read this much at a time
@@ -160,10 +163,11 @@ def load_manifest(path):
     try:
         with open(path, "rb") as fh:
             raw = json.loads(fh.read().decode("utf-8"))
-        return Manifest(
-            title=str(raw["title"]), exe_md5=str(raw["exe_md5"]),
-            files=tuple((str(p), int(s), str(m)) for p, s, m in raw["files"]),
-            dirs=tuple(str(d) for d in raw["dirs"]))
+        files = [(str(p), int(s), str(m).lower()) for p, s, m in raw["files"]]
+        return Manifest(          # in `layout`'s order and case, whatever the file's
+            title=str(raw["title"]), exe_md5=str(raw["exe_md5"]).lower(),
+            files=tuple(sorted(files, key=lambda t: t[0].lower())),
+            dirs=tuple(sorted(str(d) for d in raw["dirs"])))
     except OSError as e:
         raise DiscError(f"{path}: {e.strerror or e}") from None
     except (KeyError, TypeError, ValueError) as e:
@@ -319,9 +323,9 @@ def _unsafe(path):
     return False
 
 
-def _free_space(target):
-    """Free bytes on the drive that holds `target` (which may not exist)."""
-    here = target
+def _free_space(folder):
+    """Free bytes on the drive that holds `folder` (which may not exist)."""
+    here = folder
     while not here.exists() and here.parent != here:
         here = here.parent
     return shutil.disk_usage(str(here)).free
@@ -333,6 +337,11 @@ def _is_link(p):
 
 def _refuse_target(target):
     not_empty = DiscError(f"{target} is not empty. Choose a new or empty folder.")
+    if os.path.ismount(target):
+        # the partial folder would sit on the drive above, and the final
+        # rename could not replace a mount point
+        raise DiscError(f"{target} is the top of a drive. Choose a folder "
+                        f"inside it, such as {target / 'Beach Life'}.")
     if not target.name:
         raise not_empty
     try:
@@ -369,7 +378,7 @@ def unpack(source, target, manifest, log, progress):
             raise DiscError(f"unsafe path on the disc: {path}")
     needed = space_needed(manifest)
     try:
-        free = _free_space(target)
+        free = _free_space(target.parent)       # where `.partial` is written
     except OSError as e:
         raise DiscError(f"{target}: {e.strerror or e}") from None
     if free < needed:
@@ -386,15 +395,23 @@ def unpack(source, target, manifest, log, progress):
     while not here.exists() and here.parent != here:
         made_parents.append(here)
         here = here.parent
+    marker = partial / PARTIAL_MARKER
+    created = False
     try:
-        if _is_link(partial) or (partial.exists() and not partial.is_dir()):
-            raise DiscError(f"{partial} is in the way: move or delete it, "
-                            "then try again.")
-        if partial.exists():
+        if partial.exists() or _is_link(partial):
+            if (_is_link(partial) or not partial.is_dir()
+                    or _is_link(marker) or not marker.is_file()):
+                raise DiscError(f"{partial} is in the way: move or delete it, "
+                                "then try again.")
             log(f"Removing an unfinished earlier unpack: {partial}")
             shutil.rmtree(partial)
         partial.mkdir(parents=True)
+        created = True
+        with open(marker, "xb"):
+            pass
     except OSError as e:
+        if created:
+            shutil.rmtree(partial, ignore_errors=True)
         _remove_empty(made_parents)
         raise DiscError(f"{partial}: {e.strerror or e}") from None
 
@@ -428,6 +445,7 @@ def unpack(source, target, manifest, log, progress):
             current = d
             partial.joinpath(*d.split("/")).mkdir(parents=True, exist_ok=True)
         current = str(target)
+        marker.unlink()
         if target.exists():
             target.rmdir()
             removed_target = True

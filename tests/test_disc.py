@@ -1,5 +1,6 @@
 """Recognising and unpacking a Beach Life disc, on synthetic discs."""
 import dataclasses
+import json
 import types
 from pathlib import Path
 
@@ -80,6 +81,7 @@ def test_target_must_be_empty_or_absent(tmp_path):
 
 def test_a_stale_partial_folder_is_replaced(tmp_path):
     src, man = made(tmp_path); (tmp_path / "game.partial").mkdir(); (tmp_path / "game.partial" / "junk").write_bytes(b"j")
+    (tmp_path / "game.partial" / disc.PARTIAL_MARKER).write_bytes(b"")   # one of ours
     disc.unpack(src, tmp_path / "game", man, lambda m: None, lambda *a: None)
     assert "junk" not in tree(tmp_path / "game")
 
@@ -247,3 +249,42 @@ def test_the_real_disc_lays_out_the_english_game():
     assert (len(found.files), found.total_bytes) == (214, 905_639_893)
     assert found.dirs == ("Data/Temp", "Music", "Photos", "SaveGames")
     assert found.exe_md5 == "e1ba27d63a379b83093abc1c67a31bea"
+
+
+def test_an_unmarked_partial_folder_is_not_ours_to_delete(tmp_path):
+    src, man = made(tmp_path); stale = tmp_path / "game.partial"
+    stale.mkdir(); (stale / "keep").write_bytes(b"mine")
+    with pytest.raises(disc.DiscError, match="in the way"):
+        disc.unpack(src, tmp_path / "game", man, lambda m: None, lambda *a: None)
+    assert tree(stale) == {"keep": b"mine"} and not (tmp_path / "game").exists()
+
+
+def test_the_top_of_a_drive_is_refused(tmp_path, monkeypatch):
+    src, man = made(tmp_path); target = tmp_path / "card"; target.mkdir()
+    real = disc.os.path.ismount
+    monkeypatch.setattr(disc.os.path, "ismount",
+                        lambda p: disc.Path(p) == target or real(p))
+    with pytest.raises(disc.DiscError, match="top of a drive"):
+        disc.unpack(src, target, man, lambda m: None, lambda *a: None)
+    assert not any(target.iterdir()) and not (tmp_path / "card.partial").exists()
+
+
+def test_free_space_is_measured_where_the_partial_folder_goes(tmp_path, monkeypatch):
+    src, man = made(tmp_path); asked = []
+    real = disc.shutil.disk_usage
+    monkeypatch.setattr(disc.shutil, "disk_usage", lambda p: asked.append(p) or real(p))
+    (tmp_path / "game").mkdir()              # an existing target, as a mount point would be
+    disc.unpack(src, tmp_path / "game", man, lambda m: None, lambda *a: None)
+    assert [disc.Path(p) for p in asked] == [tmp_path]
+
+
+def test_a_shuffled_upper_case_manifest_still_recognises(tmp_path):
+    iso, man_path = build_disc(tmp_path, FILES, dirs=("Data/Temp", "Music"))
+    raw = json.loads(man_path.read_text(encoding="utf-8"))
+    raw["files"] = [[p, s, m.upper()] for p, s, m in reversed(raw["files"])]
+    raw["dirs"] = list(reversed(raw["dirs"])); raw["exe_md5"] = raw["exe_md5"].upper()
+    man_path.write_text(json.dumps(raw), encoding="utf-8")
+    man = disc.load_manifest(man_path)
+    assert disc.recognise(disc.open_source(iso), man).messages == ["Test disc"]
+    disc.unpack(disc.open_source(iso), tmp_path / "game", man, lambda m: None, lambda *a: None)
+    assert tree(tmp_path / "game") == FILES
