@@ -291,6 +291,16 @@ def test_get_wine_failure_says_so(tmp_path, monkeypatch, capsys):
     assert "state: wine-failed" in out and "no network" in out
 
 
+def test_get_wine_while_another_launcher_downloads_says_so(rig, monkeypatch, capsys):
+    from installer import lock
+    monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (None, ""))
+    with lock.hold(cli.platforms.current().data_dir() / "wine" / "lock", "x"):
+        code = cli._get_wine(print)
+    out = capsys.readouterr().out
+    assert code == 1 and "Another launcher is downloading Wine." in out
+    assert "Traceback" not in out
+
+
 def test_get_wine_cancelled_says_so(rig, monkeypatch, capsys):
     monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (None, ""))
 
