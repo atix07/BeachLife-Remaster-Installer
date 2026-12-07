@@ -266,8 +266,8 @@ def test_windows_play_has_no_bar(make, views, fake):
 def test_a_system_wine_that_stops_offers_the_download(make, views, fake,
                                                       on_linux, monkeypatch,
                                                       tmp_path):
-    from installer import cli
-    monkeypatch.setattr(cli, "_download_offer", lambda window=False: "Get Wine 11.0 (70 MB).")
+    monkeypatch.setattr(launch, "wine_download_offer",
+                        lambda: "Get Wine 11.0 (70 MB).")
     fake.start_result = launch.Stopped(3, tmp_path / "wine.log", ["boom"], True)
     win = window(make, views, fake)
     win.named["main"].invoke()
@@ -280,8 +280,7 @@ def test_a_system_wine_that_stops_offers_the_download(make, views, fake,
 
 def test_our_own_wine_that_stops_offers_nothing(make, views, fake, on_linux,
                                                 monkeypatch, tmp_path):
-    from installer import cli
-    monkeypatch.setattr(cli, "_download_offer", lambda window=False: "Get Wine.")
+    monkeypatch.setattr(launch, "wine_download_offer", lambda: "Get Wine.")
     fake.start_result = launch.Stopped(3, tmp_path / "wine.log", ["boom"], False)
     win = window(make, views, fake)
     win.named["main"].invoke()
@@ -291,10 +290,11 @@ def test_our_own_wine_that_stops_offers_nothing(make, views, fake, on_linux,
 
 
 def test_the_window_words_the_download_offer_for_its_button(monkeypatch):
+    """M8: the window's words live in `launch`; the CLI keeps its own."""
     from installer import cli
     monkeypatch.setattr(wine, "load_pinned", lambda: types.SimpleNamespace(
         version="11.0", size=70 << 20))
-    assert cli._download_offer(window=True) == (
+    assert launch.wine_download_offer() == (
         "Download Wine 11.0 (70 MB) with the button below, or install Wine "
         "10.0 or newer from your distribution.")
     assert cli._download_offer() == (
@@ -316,9 +316,8 @@ def test_a_prefix_failure_with_a_system_wine_offers_the_download(
         make, views, fake, on_linux, monkeypatch):
     """I1: the dock says the error's first line as a sentence, Details holds
     the whole of it, and DOWNLOAD WINE is the way out (as after a stop)."""
-    from installer import cli
-    monkeypatch.setattr(cli, "_download_offer",
-                        lambda window=False: "Get Wine 11.0 (70 MB).")
+    monkeypatch.setattr(launch, "wine_download_offer",
+                        lambda: "Get Wine 11.0 (70 MB).")
     fake.check_result = _system_ready()
     fake.start_raises = PREFIX_FAILED
     win = window(make, views, fake)
@@ -336,8 +335,7 @@ def test_a_prefix_failure_with_a_system_wine_offers_the_download(
 
 def test_a_prefix_failure_with_our_own_wine_offers_no_download(
         make, views, fake, on_linux, monkeypatch):
-    from installer import cli
-    monkeypatch.setattr(cli, "_download_offer", lambda window=False: "Get Wine.")
+    monkeypatch.setattr(launch, "wine_download_offer", lambda: "Get Wine.")
     fake.check_result = _system_ready("downloaded")
     fake.start_raises = PREFIX_FAILED
     win = window(make, views, fake)

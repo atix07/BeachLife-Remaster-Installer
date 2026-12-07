@@ -223,20 +223,15 @@ def _dotted(version) -> str:
     return f"{version[0]}.{version[1]}"
 
 
-def _download_offer(window=False) -> str:
-    """The advice next to a missing Wine: for the command line ("Run again
-    with --get-wine ..."), or with `window` for the launcher window, whose
-    DOWNLOAD WINE button is the way (the window imports no `wine` itself)."""
+def _download_offer() -> str:
+    """The advice next to a missing Wine, for the command line ("Run again
+    with --get-wine ..."); the window's is `launch.wine_download_offer`."""
     from installer import wine
     try:
         pinned = wine.load_pinned()
     except wine.WineError as exc:
         return str(exc)
     mb = round(pinned.size / (1 << 20))
-    if window:
-        return (f"Download Wine {pinned.version} ({mb} MB) with the button "
-                "below, or install Wine 10.0 or newer from your "
-                "distribution.")
     return (f"Run again with --get-wine to download Wine {pinned.version} "
             f"({mb} MB), or install Wine 10.0 or newer from your "
             "distribution.")

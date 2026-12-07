@@ -97,6 +97,20 @@ def gamescope_advice(size):
             "pacman -S gamescope`. A Steam Deck already has it.")
 
 
+def wine_download_offer() -> str:
+    """The window's words for DOWNLOAD WINE after a system Wine failed (the
+    launcher's own may do better); the CLI has its own. Linux only: it
+    loads `wine` (urllib, ssl, lzma) when asked."""
+    from installer import wine
+    try:
+        pinned = wine.load_pinned()
+    except wine.WineError as exc:
+        return str(exc)
+    mb = round(pinned.size / (1 << 20))
+    return (f"Download Wine {pinned.version} ({mb} MB) with the button "
+            "below, or install Wine 10.0 or newer from your distribution.")
+
+
 def _windows_copy(game_dir, made) -> bool:
     """Was this folder remastered for Windows (DDrawCompat in it)? A manifest
     with no target (a stage 1 install) counts as Windows."""
