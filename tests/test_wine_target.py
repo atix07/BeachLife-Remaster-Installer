@@ -57,6 +57,26 @@ def test_the_wine_target_removes_leftover_ddrawcompat_files(tmp_path):
         assert not (game / name).exists(), name
 
 
+def test_the_wine_target_logs_what_it_removes(tmp_path):
+    game, payload, _ = plan_for(tmp_path, target="wine")
+    (game / "ddraw.dll").write_bytes(b"old")
+    (game / "DDrawCompat-BeachLife.ini").write_bytes(b"old")
+    lines = []
+    steps._config_writer(game, payload, steps.Options(target="wine"),
+                         log=lines.append)()
+    assert len(lines) == 1
+    assert "ddraw.dll" in lines[0] and "DDrawCompat-BeachLife.ini" in lines[0]
+    assert "DDrawCompat-LICENSE.txt" not in lines[0]
+
+
+def test_the_wine_target_logs_nothing_when_there_was_nothing(tmp_path):
+    game, payload, _ = plan_for(tmp_path, target="wine")
+    lines = []
+    steps._config_writer(game, payload, steps.Options(target="wine"),
+                         log=lines.append)()
+    assert lines == []
+
+
 def test_both_targets_patch_the_exe_with_the_same_arguments(tmp_path,
                                                             monkeypatch):
     import installer.runner as runner_mod

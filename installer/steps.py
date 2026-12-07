@@ -246,7 +246,7 @@ def build(game_dir, payload_dir, options, log=None,
 
     # --- 6. configuration --------------------------------------------------
     action("Writing the configuration",
-           _config_writer(game_dir, payload_dir, options, edition))
+           _config_writer(game_dir, payload_dir, options, edition, log))
 
     # --- 7. verification ---------------------------------------------------
     tool("Verifying the HUD tiers", "make_hud_tier.py", ["--check"])
@@ -411,14 +411,20 @@ def _pe_section_names(exe) -> list[str]:
         return []
 
 
-def _config_writer(game_dir, payload_dir, options, edition=ENGLISH):
+def _config_writer(game_dir, payload_dir, options, edition=ENGLISH, log=None):
     def run():
         game_dir_p, payload = Path(game_dir), Path(payload_dir)
         config = payload / "config"
         wine = options.target == "wine"
         if wine:
+            removed = [name for name in DDRAWCOMPAT_FILES
+                       if (game_dir_p / name).exists()]
             for name in DDRAWCOMPAT_FILES:
                 (game_dir_p / name).unlink(missing_ok=True)
+            if removed and log:
+                log("Removed DDrawCompat from this folder (" + ", ".join(removed)
+                    + "): it crashes the game under Wine. A Windows install "
+                    "needs the installer run again on it.")
         else:
             shutil.copy2(config / "DDrawCompat-BeachLife.ini",
                          game_dir_p / "DDrawCompat-BeachLife.ini")
