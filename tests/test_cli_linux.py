@@ -26,10 +26,8 @@ class FakeProc:
 
     def __init__(self, code=None):
         self.code = code
-        self.waited = []
 
     def wait(self, timeout=None):
-        self.waited.append(timeout)
         if self.code is None:
             raise subprocess.TimeoutExpired("game", timeout)
         return self.code
@@ -47,7 +45,6 @@ class Rig:
         self.screen = screen
         self.popen_calls = []
         self.exit_code = None            # set: the game exits at once with it
-        self.lines = []
         self.platform = SimpleNamespace(
             NAME=name, DEFAULT_TARGET="wine" if name == "linux" else "windows",
             default_game_dir=lambda: tmp_path / "default-game",
@@ -279,7 +276,7 @@ def test_get_wine_reports_wine_ok(tmp_path, monkeypatch, capsys):
 
 
 def test_get_wine_failure_says_so(tmp_path, monkeypatch, capsys):
-    r = Rig(tmp_path, monkeypatch)
+    Rig(tmp_path, monkeypatch)
     monkeypatch.setattr(wine, "find_wine", lambda data, **kw: (None, ""))
 
     def boom(*a, **k):
@@ -377,6 +374,31 @@ def test_install_warning_comes_back_after_a_failure(rig, monkeypatch, capsys):
                      str(rig.tmp / "payload")])
     assert code == 1
     assert capsys.readouterr().out.count(WARNING_START) == 2
+
+
+def test_the_small_screen_warning_comes_before_the_run_and_again_after_it(
+        rig, monkeypatch, capsys):
+    """The player sees it before the long run starts, and again at the end,
+    where the run's output has pushed it out of sight: first and last."""
+    rig.screen = (1280, 800)
+
+    def run_installing(*args):
+        args[-2]("INSTALLING")                 # the runner's `log`, then `progress`
+        return True
+    monkeypatch.setattr(runner, "install", run_installing)
+    monkeypatch.setattr(runner, "install_from_disc", run_installing)
+    (rig.tmp / "payload").mkdir()
+    for extra in ([], ["--from-disc", "d.iso"]):
+        code = cli.main(["--game-dir", str(rig.tmp / "new"), "--payload-dir",
+                         str(rig.tmp / "payload"), *extra])
+        assert code == 0
+        lines = [l for l in capsys.readouterr().out.splitlines() if l.strip()]
+        warnings = [i for i, l in enumerate(lines) if WARNING_START in l]
+        installing = [i for i, l in enumerate(lines) if "INSTALLING" in l]
+        assert len(installing) == 1, extra
+        assert len(warnings) == 2 and warnings[0] < installing[0] < warnings[1], (
+            extra, lines)
+        assert warnings[1] == len(lines) - 1, "the warning is the last line"
 
 
 def test_install_on_a_small_screen_with_gamescope_says_nothing(rig, monkeypatch, capsys):

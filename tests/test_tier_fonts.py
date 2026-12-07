@@ -35,10 +35,12 @@ import make_hud_tier as M
 import sim_text
 
 needs_game = pytest.mark.skipif(not have_game(), reason="no development Beach Life install")
-pytestmark = needs_game
-# make_font and gen_fonts render from Windows' Arial and Tahoma Bold
-# (%WINDIR%\Fonts): every test that generates a font needs Windows.
-renders_fonts = pytest.mark.windows_only
+# make_font and gen_fonts render from Arial and Tahoma Bold (%WINDIR%\Fonts); on
+# Linux from the stand-ins (Liberation Sans, Tahoma Bold), as a Linux install does.
+# Only the comparison with Arial-built fonts (test_default_output_is_unchanged)
+# needs Windows.
+pytestmark = [needs_game, pytest.mark.usefixtures("stand_in_fonts_used")]
+renders_arial = pytest.mark.windows_only
 
 STOCK = GAME_ROOT / "modding" / "backup" / "Fonts"
 LIVE = GAME_ROOT / "Data" / "Fonts"
@@ -58,7 +60,7 @@ def test_fonts_are_the_tier_scripts_fonts():
 
 
 @pytest.fixture(scope="module")
-def generated(tmp_path_factory):
+def generated(tmp_path_factory, stand_in_fonts_used):
     """Every tier font, built the way make_hud_tier builds it, outside the game."""
     d = tmp_path_factory.mktemp("tierfonts")
     for t, n in CASES:
@@ -66,7 +68,7 @@ def generated(tmp_path_factory):
     return d
 
 
-@pytest.fixture(params=[pytest.param("generated", marks=renders_fonts), "installed"])
+@pytest.fixture(params=["generated", "installed"])
 def where(request):
     if request.param == "generated":
         return request.getfixturevalue("generated")
@@ -130,7 +132,10 @@ def test_size(where, t, name):
     assert tier.point_size == cap, "pointSize is the cap height (fonts.md)"
     r = width(tier) / (f * width(stock))
     print(f"{tier.name}: cap {cap}, width {width(tier)} = {r:.3f} x f x stock")
-    assert abs(r - 1) <= WIDTH_TOLERANCE, (tier.name, r)
+    if sys.platform == "win32":
+        # the stock fonts are GDI's Arial, so the width is compared only with
+        # the real Arial; Liberation Sans is 6.6% off in GuiFont7x15
+        assert abs(r - 1) <= WIDTH_TOLERANCE, (tier.name, r)
 
 
 @pytest.mark.parametrize("t,name", CASES)
@@ -148,7 +153,12 @@ def test_format(where, t, name):
     # accent above the ascender is clipped (as the default render does), so
     # the ring is checked inside the row bands.
     row_h = font.rects[65][3] - font.rects[65][1]
-    for y in range(side):
+    # The stand-in Tahoma Bold (Linux) spills a few pixels of a wide glyph
+    # (an accented capital) past its rect, where the ring cannot close: the
+    # ring is checked on Arial / Tahoma's own output (Windows) and on the
+    # installed fonts; the container checks below run everywhere.
+    ring = sys.platform == "win32" or where == LIVE
+    for y in range(side if ring else 0):
         if y % row_h in (0, row_h - 1):
             continue
         for x in range(1, side - 1):
@@ -203,7 +213,7 @@ def fused_pairs(font):
 
 
 @pytest.fixture(scope="module")
-def references(tmp_path_factory):
+def references(tmp_path_factory, stand_in_fonts_used):
     """The default render at each tier ("before") and at 2x ("looks good")."""
     d = tmp_path_factory.mktemp("references")
     for name in FONTS:
@@ -217,7 +227,6 @@ def references(tmp_path_factory):
     return d
 
 
-@renders_fonts
 @pytest.mark.parametrize("t,name", CASES)
 def test_letters_do_not_fuse(where, references, t, name):
     """No more fused letter pairs than the old 2x font, nor the plain render."""
@@ -273,7 +282,6 @@ def test_bold_and_regular_share_a_baseline(where, t):
     assert tier[0] == tier[1], (t, tier)
 
 
-@renders_fonts
 @pytest.mark.parametrize("t,name", [("15", "GuiFont8"), ("20", "GuiFont8b"),
                                     ("20", "GuiFont7")])
 def test_match_weight_is_deterministic(tmp_path, t, name):
@@ -287,7 +295,7 @@ def test_match_weight_is_deterministic(tmp_path, t, name):
     assert len(runs[0]) == 3 and runs[0] == runs[1]
 
 
-@renders_fonts
+@renders_arial        # compares with the fonts the install built from Arial
 @pytest.mark.parametrize("src,emit", [("GuiFont8", "FeFont16"), ("GuiFont8b", "FeFont16b")])
 def test_default_output_is_unchanged(tmp_path, src, emit):
     """gen_fonts without --match-weight makes what it made before Task 12.

@@ -153,6 +153,26 @@ def as_windows(monkeypatch):
     return fake
 
 
+@pytest.fixture(scope="session")
+def stand_in_windir(tmp_path_factory):
+    """The WINDIR for the font tools on Linux (the stand-in fonts, laid out
+    as the payload carries them); None on Windows, which has the real ones."""
+    if sys.platform == "win32":
+        return None
+    import stand_in_fonts
+    return stand_in_fonts.build(tmp_path_factory.mktemp("stand-in-fonts"))
+
+
+@pytest.fixture(scope="module")
+def stand_in_fonts_used(stand_in_windir):
+    """The font tools read the stand-ins on Linux for this module (see
+    `stand_in_fonts.use`). Windows: the real fonts, as always."""
+    import stand_in_fonts
+    with pytest.MonkeyPatch.context() as mp:
+        stand_in_fonts.use(mp, stand_in_windir)
+        yield
+
+
 def pytest_collection_modifyitems(config, items):
     """`linux_only` / `windows_only` tests are skipped on the other system."""
     on_windows = sys.platform == "win32"

@@ -641,3 +641,126 @@ def test_no_ca_bundle_is_a_clear_error(tmp_path, monkeypatch):
     with pytest.raises(WineError, match="No CA certificates found"):
         wine.download(tmp_path / "data", _pin(), lambda m: None)
     assert not (tmp_path / "data").exists()
+
+
+# --- the download over a real HTTP connection (M16) --------------------------
+
+class _Site:
+    """A local web server (127.0.0.1, a free port) for `wine.download`'s own
+    `urlopen`: serves `files` (path -> bytes), 404 for anything else."""
+
+    def __init__(self, files):
+        import http.server
+        import threading
+        files = dict(files)
+        self.hits = []
+        hits = self.hits
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                body = files.get(self.path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+
+    def url(self, path):
+        return f"http://127.0.0.1:{self.server.server_address[1]}{path}"
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(5)
+
+
+@pytest.fixture
+def no_proxy(monkeypatch):
+    """The real `urlopen` must go straight to the local server, whatever the
+    machine's proxy settings are."""
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+
+
+def test_download_over_a_real_http_connection(tmp_path, no_proxy):
+    """No opener is passed: `wine.download` uses `urllib.request.urlopen` as
+    the player's launcher does, here against a server on 127.0.0.1."""
+    arc = _archive(tmp_path)
+    raw = arc.read_bytes()
+    data = tmp_path / "data"
+    with _Site({"/wine.tar.xz": raw}) as site:
+        pin = _pin(urls=(site.url("/wine.tar.xz"),), size=len(raw),
+                   sha256=hashlib.sha256(raw).hexdigest())
+        phases, lines = [], []
+        got = wine.download(data, pin, lines.append,
+                            progress=lambda ph, d, t: phases.append((ph, d, t)))
+    assert site.hits == ["/wine.tar.xz"]
+    assert got.source == "downloaded" and got.version == (11, 0)
+    assert [p for p in phases if p[0] == "download"][-1][1:] == (len(raw), len(raw))
+    assert any(p[0] == "unpack" for p in phases)
+    found, _ = wine.find_wine(data, pinned=pin, which=lambda n: None)
+    assert found == got and Path(found.command[0]).is_file()
+    assert _leftovers(data) == []
+
+
+def test_download_over_http_refuses_a_wrong_checksum(tmp_path, no_proxy):
+    raw = _archive(tmp_path).read_bytes()
+    data = tmp_path / "data"
+    with _Site({"/w.tar.xz": raw}) as site:
+        pin = _pin(urls=(site.url("/w.tar.xz"),), size=len(raw), sha256="0" * 64)
+        with pytest.raises(WineError, match="checksum"):
+            wine.download(data, pin, lambda m: None)
+    assert site.hits == ["/w.tar.xz"]
+    assert wine.find_wine(data, pinned=pin, which=lambda n: None)[0] is None
+    assert _leftovers(data) == []
+
+
+def test_download_over_http_tries_the_next_mirror_after_a_404(tmp_path, no_proxy):
+    raw = _archive(tmp_path).read_bytes()
+    data = tmp_path / "data"
+    with _Site({"/good.tar.xz": raw}) as site:
+        pin = _pin(urls=(site.url("/gone.tar.xz"), site.url("/good.tar.xz")),
+                   size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        lines = []
+        got = wine.download(data, pin, lines.append)
+    assert site.hits == ["/gone.tar.xz", "/good.tar.xz"]
+    assert got.source == "downloaded"
+    assert any("404" in l for l in lines)
+    assert _leftovers(data) == []
+
+
+def test_download_over_http_says_so_when_every_mirror_is_gone(tmp_path, no_proxy):
+    data = tmp_path / "data"
+    with _Site({}) as site:
+        pin = _pin(urls=(site.url("/a.tar.xz"),), size=10, sha256="0" * 64)
+        with pytest.raises(WineError, match="the Wine download failed"):
+            wine.download(data, pin, lambda m: None)
+    assert _leftovers(data) == []
+
+
+# --- a `wine --version` that fails (M16) ---------------------------------------
+
+def test_a_wine_whose_version_call_fails_is_not_taken_for_its_output(tmp_path):
+    """The exit code decides: a failing `wine --version` that still printed a
+    new enough version line is "no version", not a system Wine."""
+    run = lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 1, "wine-11.0\n", "wine: cannot find the ntdll.so\n")
+    found, why = _find(tmp_path, which=lambda n: "/usr/bin/wine", run=run)
+    assert found is None and why == "no-version:/usr/bin/wine"
+    assert wine.explain(why) == "/usr/bin/wine did not report a Wine version"

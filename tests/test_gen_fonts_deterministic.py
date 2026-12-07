@@ -48,7 +48,10 @@ pytestmark = [
     pytest.mark.skipif(
         not (FONTS / f"{SOURCE_FONT}.tiff").is_file(),
         reason=f"no {SOURCE_FONT}.tiff to generate from"),
-    pytest.mark.windows_only,       # gen_fonts renders Arial from %WINDIR%\Fonts
+    # gen_fonts renders Arial from %WINDIR%\Fonts: on Linux the stand-ins, as a
+    # Linux install does. What is checked is repeatability and structure, not
+    # Arial's pixels, which is why the stand-ins serve.
+    pytest.mark.usefixtures("stand_in_fonts_used"),
 ]
 
 
@@ -63,7 +66,7 @@ def generate(outdir):
 
 
 @pytest.fixture(scope="module")
-def two_runs(tmp_path_factory):
+def two_runs(tmp_path_factory, stand_in_fonts_used):
     tmp = tmp_path_factory.mktemp("fonts")
     return generate(tmp / "a"), generate(tmp / "b")
 

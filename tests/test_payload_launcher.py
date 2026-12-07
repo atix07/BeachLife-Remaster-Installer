@@ -72,3 +72,27 @@ def test_the_art_tool_skips_without_the_website(tmp_path):
     assert out.returncode == 0, out.stdout + out.stderr
     assert "skip" in out.stdout.lower()
     assert not (tmp_path / "out").exists()
+
+
+# --- the pinned Wine's description (M16) ---------------------------------------
+
+def test_a_build_puts_wine_json_in_the_payload(tmp_path, monkeypatch):
+    """The frozen launcher reads the pinned Wine from `payload/wine.json`
+    (`wine.default_pinned_path`); a build that forgot to copy it would ship
+    a launcher that can never offer the download. Runs the real build into a
+    temporary payload and loads the copy the way the launcher does."""
+    from installer import wine
+    out = tmp_path / "payload"
+    monkeypatch.setattr(build_payload, "PAYLOAD", str(out))
+    monkeypatch.setattr(sys, "argv", ["build_payload.py"])
+    monkeypatch.chdir(ROOT)                  # main() changes folder; undone after
+    assert build_payload.main() == 0
+    shipped = out / "wine.json"
+    source = ROOT / "installer" / "data" / "wine.json"
+    assert shipped.read_bytes() == source.read_bytes()
+    pinned = wine.load_pinned(shipped)
+    assert pinned.version == "11.0" and pinned.urls and pinned.sha256
+    assert pinned.folder.startswith("wine-11.0")
+    # the stand-in fonts travel in the same build
+    assert (out / "fonts" / "Fonts" / "arial.ttf").is_file()
+
