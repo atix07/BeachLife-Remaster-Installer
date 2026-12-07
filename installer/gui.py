@@ -1,16 +1,21 @@
-"""The installer window, drawn to look like the game's own menus.
+"""The launcher window: the remaster's key art, a frosted dock, three pills.
 
-Widgets only -- every decision lives in installer.runner. Nothing here knows
-how to patch anything. The window collects a folder and the options, hands
-them to `runner.install`, and shows what comes back. That is deliberate: the
-install path this drives is the same one `tests/test_install_fidelity.py`
-proves byte-for-byte, and a GUI with its own copy of the sequence would not
-be covered by that proof.
+Widgets only -- every decision lives in installer.runner (and, from Task 9
+on, launcher_state). Nothing here knows how to patch anything. The window
+collects a folder and the options, hands them to `runner.install`, and shows
+what comes back. That is deliberate: the install path this drives is the same
+one `tests/test_install_fidelity.py` proves byte-for-byte, and a GUI with its
+own copy of the sequence would not be covered by that proof.
 
-The look: one canvas, the remaster's own 1080p screens as backdrops
-(`gui_art`), menu rows set on the rules painted into `mainmenu.tga` and the
-progress bar filling the trough painted into the loading screens, at the
-positions measured on that art (`align_menu.py`, `loading_frame.py`).
+The look is the approved "style B" (docs/superpowers/specs/
+2026-12-07-launcher-mockups/): the art fills the window (`gui_art.scene`), a
+frosted white dock along the bottom holds the status on the left and one main
+button on the right, three pills at the top right open Options, Game files
+and About as a frosted panel over the right side, and the dock stays. All the
+frosted glass is composited into the backdrop with Pillow once per screen
+change (`_backdrop`); the controls are `gui_widgets` on top. Geometry is in
+the 1120x630 base layout, scaled by `px`; the numbers come from
+`mockups.html`, where 1 cqw is 11.2 base pixels.
 
 The work runs on a background thread so the window stays responsive, and it
 talks back through a queue rather than touching widgets from that thread --
@@ -26,50 +31,70 @@ from tkinter import font as tkfont
 
 from PIL import ImageTk
 
-from installer import backup, cli, finder, gui_art, preflight, runner, steps
+from installer import backup, cli, finder, gui_art, gui_fonts, preflight
+from installer import runner, steps
 from installer import gui_widgets as W
 from installer.platforms.windows import launch_as_player
 
-TITLE = "Beach Life Remaster – Mod Installer"
+TITLE = "Beach Life Remaster"
 
 # Kept for callers; the list lives in finder.
 LIKELY_DIRS = finder.LIKELY_DIRS
 
-# Measured on the 1920x1080 art. mainmenu.tga's five lead-in rules
-# (align_menu.rule_rows) and their span; a button sits 22 px above its rule
-# (align_menu.CENTRE_OFFSET). The loading trough's bar rectangle
-# (patch_beachlife LOADBAR_BAR_W / _H / _BOTTOM_GAP, centred).
-MENU_RULES = (586, 658, 732, 806, 882)
-MENU_X = (256, 858)
-ABOVE_RULE = 22
-LOADBAR = (350, 972, 1220, 30)
-ART_W = 1920
+# --- geometry, base px (mockups.html; 1 cqw = 11.2) ---------------------------
+# .dock { inset: auto 2.2cqw 2.2cqw 2.2cqw; height: 9cqw; border-radius: 1.4cqw;
+#         padding: 0 1.6cqw 0 2.4cqw }
+DOCK = (25, 505, 1095, 605)
+DOCK_RADIUS = 16
+DOCK_PAD_LEFT, DOCK_PAD_RIGHT = 27, 18
+# .links { right: 2.4cqw; top: 1.6cqw; gap: .8cqw }: the widths as rendered
+# in mockup 4 (padding 1.3cqw around 1.2cqw bold text).
+PILLS = {"Options": (837, 18, 914, 48),
+         "Game files": (923, 18, 1018, 48),
+         "About": (1027, 18, 1093, 48)}
+# .panel { right: 2.2cqw; top: 5.2cqw; bottom: 13.2cqw; width: 45%;
+#          border-radius: 1.4cqw; padding: 1.6cqw 2.2cqw }
+PANEL = (591, 58, 1095, 482)
+PANEL_RADIUS = 16
+PANEL_PAD_X, PANEL_PAD_Y = 25, 18
+# The frost: the mockups' rgba(255,255,255,.88) dock and .93 panel over an
+# 8-10 px blur; gui_art.frosted blends toward white by this much.
+DOCK_WHITE, PANEL_WHITE = 0.85, 0.9
+FROST_BLUR = 10
+# box-shadow: 0 .6cqw 2cqw rgba(0,40,90,.3)
+SHADOW_DY, SHADOW_BLUR = 7, 11
 
-RES_NOTE = ("The game starts in this; change it any time in the game's "
-            "Options. The menus are always 1920x1080.")
-HUD_NOTE = ("Auto sizes the HUD for your resolution: 1x below 1920x1080, "
-            "1.25x at 1920x1080 and 1.75x at 2560x1440. It is the best "
-            "choice for most players. The other choices are a maximum: pick "
-            "one if you want a smaller HUD.")
-SCALING_NOTE = ("Only matters when your screen is not the game's resolution. "
-                "Smooth is the softest; Sharp is crisper with faint edges; "
-                "Pixel-perfect never blurs but leaves black borders unless "
-                "your screen is an exact multiple.")
-CONTROLS_LABEL = ("Modern controls — WASD scrolls, Q/E zoom, 1/2/3 set "
-                  "speed, scenery moves to V")
-CURSORS_LABEL = "Higher-resolution mouse cursors (48 px instead of 32)"
-WRAPPER_LABEL = "Install DDrawCompat — uncheck if you already use dgVoodoo2"
+# The dock's contents: .dock b 1.75cqw, small 1.15cqw, the dot .9cqw;
+# .btn 2.1cqw text, padding 1.2cqw 4.6cqw, radius .9cqw (mockup 4: 162x60).
+DOCK_TITLE_Y, DOCK_DETAIL_Y = 541, 570     # the lines' middles
+MAIN_H, MAIN_MIN_W, MAIN_PAD_X, MAIN_RADIUS = 60, 162, 52, 10
 
-MULTICORE_LABEL = "Use multiple CPU cores (faster rendering)"
-MULTICORE_NOTE = ("Uncheck if the game crashes, stutters or has sound "
-                  "problems. You can rerun the installer to change it.")
+# Type sizes, base px.
+SIZE = {"dock_title": 20, "dock_detail": 13, "main": 23, "pill": 13,
+        "panel_title": 21, "row": 14, "note": 11.5, "small_button": 13,
+        "log": 12, "step": 18}
+
+# A panel row (.opt: 1.25cqw text, .62cqw padding; 36 px apart in mockup 4)
+# and the panel's buttons (.pill: 1.15cqw text, .6cqw 1.5cqw padding).
+ROW_H, PANEL_TITLE_H = 36, 56
+SMALL_BUTTON_H = 32
+
+PANELS = {"options": "Options", "files": "Game files", "about": "About"}
+PILL_PANEL = {title: name for name, title in PANELS.items()}
+
+TITLE_BAR = 40          # base px kept free above the canvas for the title bar
 
 NO_FOLDER = "Choose the folder BeachLife.exe is in."
+NO_GAME = "Where is your Beach Life?"
 FAILED = {"Install": "Install failed. Your game was put back as it was.",
           "Restore": "Uninstall failed. See Details."}
 
-
-TITLE_BAR = 40          # base px kept free above the canvas for the title bar
+OPTIONS_NOTE = ("The menus are always 1920x1080. Some changes rebuild the "
+                "game files (about a minute).")
+CONTROLS_LABEL = "Modern controls (WASD, Q/E, 1/2/3)"
+CURSORS_LABEL = "48 px colour cursors"
+MULTICORE_LABEL = "Use multiple CPU cores (faster)"
+WRAPPER_LABEL = "Install DDrawCompat (untick for dgVoodoo2)"
 
 
 def work_area(root):
@@ -113,26 +138,52 @@ def _fit(font, prefix: str, path: str, width: int) -> str:
     return prefix + "…" + path[-12:]
 
 
-class InstallerWindow:
+_registered = None
+
+
+def _family() -> str:
+    """The bundled font's family, registered once per process (before the
+    window makes any Tk font)."""
+    global _registered
+    if _registered is None:
+        _registered = gui_fonts.register()
+    return _registered
+
+
+def _overlaps(a, b):
+    return a[2] > b[0] and a[0] < b[2] and a[3] > b[1] and a[1] < b[3]
+
+
+class LauncherWindow:
     def __init__(self, root, initial_dir=""):
         self.root = root
+        self.family = _family()
+        W.set_family(self.family)
         self.messages = queue.Queue()
         self.busy = False
         self.log_lines = []
         self.report = None
         self.can_restore = False
-        self.screen = None
+        self.screen = "home"         # home, installing, failed
+        self.panel = None            # None or a PANELS key
+        self.logo = "big"            # gui_art.scene's logo ("none" on the tiles)
         self.what = "Install"
         self.named = {}
         self.focusables = []
         self.focus_index = None
         self.details_open = False
         self.art_index = 0
-        self.status_id = self.step_id = None
+        self.backdrop = None         # the composited PIL image on screen
+        self.bar = None
+        self.step_id = self.step_count_id = None
+        self.dock_dot = self.dock_title_id = self.dock_detail_id = None
+        self.dock_state = (NO_GAME, NO_FOLDER, "grey")
+        self.main_spec = None        # (label, command, enabled) or None
         self._widgets = []
         self._photos = {}
-        self._bar = None
         self._after = None
+        self._panel_box = None       # Details' box while it is open
+        self.log_text_id = None
 
         area = work_area(root)
         self.s = _scale_for(root, area)
@@ -140,6 +191,7 @@ class InstallerWindow:
         self.height = round(gui_art.SCREEN_SIZE[1] * self.s)
         root.title(TITLE)
         root.resizable(False, False)
+        self._icon()
         # Centred in the work area, title bar included, so a window that is
         # nearly the screen's height at 150 % never ends under the taskbar.
         left, top, right, bottom = area
@@ -165,14 +217,12 @@ class InstallerWindow:
             root, value=steps.FILTER_LABELS["smooth"])
         self.wrapper_var.trace_add("write", lambda *_: self._sync_scaling())
 
-        # The log is canvas text over a darkened copy of the backdrop, so the
-        # art shows through the panel; a Text widget is always opaque.
         self.log_font = tkfont.Font(root=root, family="Consolas",
-                                    size=-round(12 * self.s))
+                                    size=-self.px(SIZE["log"]))
+        self.dock_font = tkfont.Font(root=root,
+                                     font=W.font(self.px(SIZE["dock_detail"]),
+                                                 "normal"))
         self.log_scroll = 0          # lines back from the newest
-        self.log_text_id = None
-        self._art_img = None         # the current backdrop, for the panel
-        self._panel = None           # (x0, y0, x1, y1) while Details is open
         self.canvas.bind("<MouseWheel>", self._wheel, add="+")
 
         for key, call in (("<Up>", lambda: self.move_focus(-1)),
@@ -189,10 +239,22 @@ class InstallerWindow:
             found = finder.find_game_dirs()
             if found:
                 self.dir_var.set(str(found[0]))
-        self.show_main()
+        self.show_home()
         self._after = root.after(100, self.drain)
         if self.dir_var.get().strip():
             self.run_preflight()
+        else:
+            self._refresh_home()
+
+    def _icon(self):
+        """The logomark in the title bar; cosmetic, so never fatal."""
+        try:
+            img = gui_art.layer("logomark", (64, 64))
+            if img is not None:
+                self._photos["icon"] = ImageTk.PhotoImage(img, master=self.root)
+                self.root.iconphoto(False, self._photos["icon"])
+        except (tk.TclError, OSError, ValueError):
+            pass
 
     # --- layout helpers -----------------------------------------------------
 
@@ -200,32 +262,21 @@ class InstallerWindow:
         """A length in the 1120x630 base layout, scaled."""
         return round(v * self.s)
 
-    def art(self, v):
-        """A length measured on the 1920x1080 art, scaled to the window."""
-        return round(v * self.width / ART_W)
+    def box(self, b):
+        """A base-pixel box, scaled."""
+        return tuple(self.px(v) for v in b)
 
     def _clear(self):
         for w in self._widgets:
             w.destroy()
         self._widgets = []
-        self._bar = None
+        self.bar = None
         self.canvas.delete("all")
         self.named, self.focusables, self.focus_index = {}, [], None
         self.details_open = False
-        self._panel = self.log_text_id = None
-        self.status_id = self.step_id = self.status_dot = None
-
-    def _backdrop(self, name, dim=0.0):
-        img = gui_art.load(name, size=(self.width, self.height))
-        if dim:
-            img = gui_art.dimmed(img, dim)
-        self._art_img = img
-        key = (name, dim)
-        if key not in self._photos:
-            self._photos[key] = ImageTk.PhotoImage(img, master=self.root)
-        return self.canvas.create_image(0, 0, anchor="nw",
-                                        image=self._photos[key],
-                                        tags=("backdrop",))
+        self._panel_box = self.log_text_id = None
+        self.step_id = self.step_count_id = None
+        self.dock_dot = self.dock_title_id = self.dock_detail_id = None
 
     def _add(self, name, widget, focusable=True):
         self._widgets.append(widget)
@@ -234,13 +285,56 @@ class InstallerWindow:
             self.focusables.append(widget)
         return widget
 
-    def _row(self, name, x, y, width, command, label=None, size=20, **kw):
-        return self._add(name, W.Row(self.canvas, x, y, width,
-                                     label if label is not None else name,
-                                     command, size=self.px(size), **kw))
+    def _drop(self, name):
+        """Take one named widget out of the screen."""
+        w = self.named.pop(name, None)
+        if w is None:
+            return None
+        if w in self.focusables:
+            if self.focused is w:
+                self._set_focus(None)
+            idx = self.focusables.index(w)
+            self.focusables.remove(w)
+            if self.focus_index is not None and self.focus_index > idx:
+                self.focus_index -= 1
+        if w in self._widgets:
+            self._widgets.remove(w)
+        w.destroy()
+        return w
 
     def _text(self, x, y, text, size, **kw):
-        return W.shadow_text(self.canvas, x, y, text, self.px(size), **kw)[1]
+        """Text at base-pixel (x, y), `size` in base px."""
+        return W.text(self.canvas, self.px(x), self.px(y), text,
+                      self.px(size), **kw)
+
+    def _backdrop(self):
+        """The art with the frosted dock (and the open panel) composited in,
+        once per screen change; cached per look."""
+        size = (self.width, self.height)
+        if self.screen == "installing":
+            key = ("loading", self.art_index)
+        else:
+            key = (self.logo, self.panel is not None)
+        if key not in self._photos:
+            if key[0] == "loading":
+                base = gui_art.loading_scene(self.art_index, size)
+            else:
+                base = gui_art.scene(size, self.logo)
+            img = base.copy()
+            glass = [(DOCK, DOCK_RADIUS, DOCK_WHITE)]
+            if self.panel is not None and key[0] != "loading":
+                glass.append((PANEL, PANEL_RADIUS, PANEL_WHITE))
+            for b, r, white in glass:
+                b = self.box(b)
+                W.drop_shadow(img, b, self.px(r), self.px(SHADOW_DY),
+                              self.px(SHADOW_BLUR))
+                pane = gui_art.frosted(base, b, self.px(r),
+                                       blur=self.px(FROST_BLUR), white=white)
+                img.paste(pane, b[:2], pane)
+            self._photos[key] = (img, ImageTk.PhotoImage(img, master=self.root))
+        self.backdrop, photo = self._photos[key]
+        return self.canvas.create_image(0, 0, anchor="nw", image=photo,
+                                        tags=("backdrop",))
 
     # --- focus: the keyboard and the mouse share it -------------------------
 
@@ -251,7 +345,7 @@ class InstallerWindow:
         return self.focusables[self.focus_index]
 
     def _set_focus(self, widget):
-        # One highlighted row: the keyboard taking focus clears the mouse's.
+        # One lit control: the keyboard taking focus clears the mouse's.
         hit = W._HitMap.of(self.canvas)                    # noqa: SLF001
         if hit.hovered is not None and hit.hovered is not widget:
             hit.hovered.hover(False)
@@ -303,165 +397,283 @@ class InstallerWindow:
             self.focused.invoke()
 
     def back(self):
-        if self.screen == "failed" or (self.screen == "done"
-                                       and self.what == "Restore"):
-            self.show_main()
-            self.run_preflight(quiet=True)
-        elif self.details_open:
+        """Escape: Details first, then the open panel, then a failure."""
+        if self.details_open:
             self.toggle_details()
-        elif self.screen == "options":
-            self.show_main()
+        elif self.panel is not None:
+            self.close_panel()
+        elif self.screen == "failed":
+            self.back_home()
+
+    def back_home(self):
+        """BACK after a failure: the frame again, the folder re-checked
+        quietly (keeping what the player picked)."""
+        self.screen = "home"
+        self.show_home()
+        self.run_preflight(quiet=True)
 
     # --- screens ------------------------------------------------------------
 
-    def show_main(self):
+    def show_home(self):
+        """The frame: art, pills, dock; the panel when one is open."""
+        if self.screen != "failed":
+            self.screen = "home"
         self._clear()
-        self.screen = "main"
-        self._backdrop(gui_art.MAIN)
-        x0, x1 = self.art(MENU_X[0]), self.art(MENU_X[1])
-        ys = [self.art(r - ABOVE_RULE) for r in MENU_RULES]
-        width = x1 - x0
-        self._row("folder", x0, ys[0], width, self.browse,
-                  label="", size=15, rule=False)
-        self._row("INSTALL MOD", x0, ys[1], width, self.install, rule=False)
-        self._row("OPTIONS", x0, ys[2], width, self.show_options, rule=False)
-        self._row("UNINSTALL MOD", x0, ys[3], width, self.restore,
-                  rule=False)
-        self._row("QUIT", x0, ys[4], width, self.on_close, rule=False)
-        self._badge()
-        sy = self.art(MENU_RULES[-1]) + self.px(20)
-        r = self.px(6)
-        dot_y = sy + self.px(9)
-        self.status_dot = self.canvas.create_oval(
-            x0 + 2, dot_y - r, x0 + 2 + 2 * r, dot_y + r,
-            fill=W.WHITE, outline=W.SHADOW, width=2)
-        self.status_shadow, self.status_id = W.shadow_text(
-            self.canvas, x0 + self.px(22), sy, "", self.px(14), anchor="nw",
-            width=self.width // 2 - x0 - self.px(32))   # clear of the log panel
-        self._footer()
-        self._refresh_main()
-        self._focus_first("INSTALL MOD", "folder")
+        self._backdrop()
+        self._draw_pills()
+        if self.panel is not None:
+            self._draw_panel()
+        self._draw_dock()
+        if self.panel is not None:
+            self._focus_first(*self._panel_focus_order())
+        else:
+            self._focus_first("main", "Options")
 
-    def _badge(self):
-        """A label in the top-left corner: this installs a mod, not the game."""
-        x, y, pad = self.px(18), self.px(18), self.px(10)
-        text = self.canvas.create_text(
-            x + pad, y + pad, anchor="nw", fill=W.SUN,
-            text=f"REMASTER MOD  v{steps.REMASTER_VERSION}",
-            font=W.font(self.px(18)))
-        x0, y0, x1, y1 = self.canvas.bbox(text)
-        box = (x0 - pad, y0 - pad // 2, x1 + pad, y1 + pad // 2)
-        self.canvas.create_rectangle(box[0] + 3, box[1] + 3, box[2] + 3,
-                                     box[3] + 3, fill=W.ABYSS, outline="")
-        back = self.canvas.create_rectangle(*box, fill=W.SHADOW,
-                                            outline=W.SUN, width=2)
-        self.canvas.tag_lower(back, text)
-        self.canvas.tag_raise(text)
+    def show_panel(self, name):
+        """Open panel `name` ("options", "files" or "about") over the right
+        side; the dock and its button stay."""
+        if name not in PANELS:
+            raise ValueError(f"no panel {name!r}; one of {sorted(PANELS)}")
+        self.panel = name
+        self.show_home()
 
-    def _footer(self):
-        """Remaster version, and the way to the log."""
-        self._text(self.width - self.px(16), self.height - self.px(16),
-                   f"Remaster v{steps.REMASTER_VERSION}", 12, anchor="e",
-                   weight="normal")
-        self._row("details", self.px(16), self.height - self.px(20),
-                  self.px(130), self.toggle_details, label="Details (F1)",
-                  size=12, rule=False)
+    def close_panel(self):
+        self.panel = None
+        self.show_home()
 
-    def _refresh_main(self):
-        if self.screen != "main":
+    def _pill(self, title):
+        name = PILL_PANEL[title]
+        if self.panel == name:
+            self.close_panel()
+        else:
+            self.show_panel(name)
+
+    def _draw_pills(self):
+        for title, b in PILLS.items():
+            x0, y0, x1, y1 = self.box(b)
+            self._add(title, W.Pill(
+                self.canvas, x0, y0, title, lambda t=title: self._pill(t),
+                active=self.panel == PILL_PANEL[title],
+                size=self.px(SIZE["pill"]), width=x1 - x0, height=y1 - y0))
+
+    # --- the dock -------------------------------------------------------------
+
+    def _draw_dock(self):
+        x = DOCK[0] + DOCK_PAD_LEFT
+        dot = 10
+        self.dock_dot = W.Dot(self.canvas, self.px(x + dot / 2),
+                              self.px(DOCK_TITLE_Y), self.px(dot))
+        self._widgets.append(self.dock_dot)
+        self.dock_title_id = self._text(x + dot + 7, DOCK_TITLE_Y, "",
+                                        SIZE["dock_title"], weight="heavy")
+        self.dock_detail_id = self._text(x, DOCK_DETAIL_Y, "",
+                                         SIZE["dock_detail"], fill=W.MUTED)
+        self._draw_main()
+        self._paint_dock()
+
+    def set_dock(self, title=None, detail=None, dot=None):
+        """The dock's status: a bold title, a detail line, the dot ("green",
+        "amber", "grey", "red" or a colour). None keeps that part."""
+        old = self.dock_state
+        self.dock_state = tuple(o if n is None else n
+                                for o, n in zip(old, (title, detail, dot)))
+        self._paint_dock()
+
+    def _paint_dock(self):
+        if self.dock_title_id is None:
             return
-        game = self.dir_var.get().strip()
-        row = self.named["folder"]
-        if game:
-            measure = tkfont.Font(root=self.root, font=W.font(self.px(15)))
-            room = row.box[2] - row.box[0] - 12
-            label = _fit(measure, "GAME FOLDER   ", game, room)
-        else:
-            label = "CHOOSE YOUR GAME FOLDER…"
-        row.set_label(label)
-        ok = bool(self.report and self.report.ok)
-        self.named["INSTALL MOD"].set_enabled(ok and not self.busy)
-        self.named["UNINSTALL MOD"].set_enabled(
-            self.can_restore and not self.busy)
-        if self.report is None:
-            text, colour = NO_FOLDER, W.WHITE
-        else:
-            text = self.report.messages[0] if self.report.messages else ""
-            colour = W.GREEN if ok else W.RED
-        self.canvas.itemconfigure(self.status_id, text=text, fill=colour)
-        self.canvas.itemconfigure(self.status_shadow, text=text)
-        self.canvas.itemconfigure(self.status_dot, fill=colour)
-        # INSTALL is the default once there is something to install.
-        if self.focused in (None, self.named["folder"]) or not self.focused.enabled:
-            self._focus_first("INSTALL MOD", "folder")
+        title, detail, dot = self.dock_state
+        self.canvas.itemconfigure(self.dock_title_id, text=title,
+                                  fill=W.RED if dot == "red" else W.INK)
+        self.canvas.itemconfigure(self.dock_detail_id, text=detail)
+        self.dock_dot.set(dot)
 
-    def show_options(self):
-        self._clear()
-        self.screen = "options"
-        self._backdrop(gui_art.MAIN, dim=0.55)
-        x = self.px(150)
-        note_w = self.px(660)
-        self._text(x, self.px(62), "OPTIONS", 30)
+    def detail_room(self):
+        """Pixels the dock's detail line may use: up to the main button."""
+        left = self.px(DOCK[0] + DOCK_PAD_LEFT)
+        main = self.named.get("main")
+        right = (main.box[0] if main is not None
+                 else self.px(DOCK[2] - DOCK_PAD_RIGHT))
+        return right - left - self.px(24)
 
-        def cycler(name, y, label, var, values):
-            return self._add(name, W.Cycler(
-                self.canvas, x, y, label, var, values, size=self.px(18),
-                value_x=self.px(250), value_width=self.px(230)))
+    def set_main(self, label, command=None, enabled=True):
+        """The dock's main button: `label` (None for none), what it runs,
+        and whether it is live. Its width follows the label; its right edge
+        stays."""
+        self.main_spec = None if label is None else (label, command, enabled)
+        if self.dock_title_id is not None:
+            had_focus = self.focused is self.named.get("main")
+            self._draw_main()
+            # A live main button is the default, unless a panel has focus.
+            if had_focus or self.focused is None or (
+                    self.panel is None and not self.details_open):
+                self._focus_first("main")
 
-        def note(y, text):
-            self._text(x, y, text, 12, anchor="nw", width=note_w,
-                       weight="normal")
+    def _draw_main(self):
+        self._drop("main")
+        if self.main_spec is None:
+            return
+        label, command, enabled = self.main_spec
+        size = self.px(SIZE["main"])
+        w = max(self.px(MAIN_MIN_W),
+                W.text_width(self.canvas, label, size, "heavy")
+                + 2 * self.px(MAIN_PAD_X))
+        mid = (DOCK[1] + DOCK[3]) / 2
+        button = W.Button(
+            self.canvas, self.px(DOCK[2] - DOCK_PAD_RIGHT), self.px(mid), w,
+            self.px(MAIN_H), label, command, "primary", size=size,
+            weight="heavy", radius=self.px(MAIN_RADIUS), enabled=enabled,
+            anchor="e")
+        self._add("main", button)
 
-        cycler("resolution", self.px(122), "Resolution", self.res_var,
-               steps.SLOTS)
-        note(self.px(138), RES_NOTE)
-        cycler("hud", self.px(186), "HUD size", self.hud_scale_var,
-               list(steps.HUD_SCALES.values()))
-        note(self.px(202), HUD_NOTE)
-        cycler("scaling", self.px(268), "Picture scaling",
-               self.display_filter_var, list(steps.FILTER_LABELS.values()))
-        note(self.px(284), SCALING_NOTE)
-        for name, y, label, var in (
-                ("controls", 366, CONTROLS_LABEL, self.controls_var),
-                ("cursors", 396, CURSORS_LABEL, self.cursors_var),
-                ("wrapper", 426, WRAPPER_LABEL, self.wrapper_var),
-                ("multicore", 456, MULTICORE_LABEL, self.multicore_var)):
-            self._add(name, W.TickBox(self.canvas, x, self.px(y), label, var,
-                                      size=self.px(16)))
-        self._text(x, self.px(470), MULTICORE_NOTE, 12, anchor="nw",
-                   width=self.px(820), weight="normal")
-        # On the art's last lead-in rule, as on the main screen.
-        self._row("BACK", self.art(MENU_X[0]),
-                  self.art(MENU_RULES[-1] - ABOVE_RULE),
-                  self.art(MENU_X[1] - MENU_X[0]), self.show_main, rule=False)
-        self._footer()
+    # --- the panel ------------------------------------------------------------
+
+    def _draw_panel(self):
+        x0, y0, x1, y1 = PANEL
+        self._text(x0 + PANEL_PAD_X, y0 + PANEL_PAD_Y + 14, PANELS[self.panel],
+                   SIZE["panel_title"], weight="heavy")
+        body = (x0 + PANEL_PAD_X, y0 + PANEL_TITLE_H,
+                x1 - PANEL_PAD_X, y1 - PANEL_PAD_Y - SMALL_BUTTON_H - 12)
+        {"options": self._options_body, "files": self._files_body,
+         "about": self._about_body}[self.panel](body)
+        self._small_button("Close", x0 + PANEL_PAD_X,
+                           y1 - PANEL_PAD_Y - SMALL_BUTTON_H, self.close_panel,
+                           kind="secondary")
+
+    def _panel_focus_order(self):
+        """The panel's controls, first to last, for its first focus."""
+        frame = set(PILLS) | {"main"}
+        return [n for n, w in self.named.items()
+                if n not in frame and w in self.focusables]
+
+    def _small_button(self, label, x, y, command, kind="primary",
+                      enabled=True, name=None):
+        """A panel's pill button at base (x, y): Apply, Close, the choosers."""
+        size = self.px(SIZE["small_button"])
+        w = W.text_width(self.canvas, label, size) + 2 * self.px(17)
+        return self._add(name or label, W.Button(
+            self.canvas, self.px(x), self.px(y), w, self.px(SMALL_BUTTON_H),
+            label, command, kind, size=size, enabled=enabled))
+
+    def row_y(self, body, i):
+        """The middle of panel row `i` in `body` (base px)."""
+        return body[1] + ROW_H * i + ROW_H / 2
+
+    def _rule(self, body, i):
+        y = self.px(body[1] + ROW_H * (i + 1))
+        self.canvas.create_line(self.px(body[0]), y, self.px(body[2]), y,
+                                fill=W.RULE, width=max(1, self.px(1.3)))
+
+    def _options_body(self, body):
+        """Provisional: Task 11 owns the Options rows, Apply and its note."""
+        x0, _, x1, _ = body
+        width = self.px(x1 - x0)
+        size = self.px(SIZE["row"])
+        rows = [("resolution", "Resolution", self.res_var, steps.SLOTS),
+                ("hud", "HUD size", self.hud_scale_var,
+                 list(steps.HUD_SCALES.values())),
+                ("scaling", "Picture scaling", self.display_filter_var,
+                 list(steps.FILTER_LABELS.values()))]
+        for i, (name, label, var, values) in enumerate(rows):
+            self._add(name, W.Cycler(self.canvas, self.px(x0),
+                                     self.px(self.row_y(body, i)), label, var,
+                                     values, size=size, width=width))
+            self._rule(body, i)
+        ticks = [("controls", CONTROLS_LABEL, self.controls_var),
+                 ("cursors", CURSORS_LABEL, self.cursors_var),
+                 ("multicore", MULTICORE_LABEL, self.multicore_var),
+                 ("wrapper", WRAPPER_LABEL, self.wrapper_var)]
+        for j, (name, label, var) in enumerate(ticks, start=len(rows)):
+            self._add(name, W.TickBox(self.canvas, self.px(x0),
+                                      self.px(self.row_y(body, j)), label,
+                                      var, size=size, width=width))
+            self._rule(body, j)
+        n = len(rows) + len(ticks)
+        self._text(x0, body[1] + ROW_H * n + 8, OPTIONS_NOTE, SIZE["note"],
+                   fill=W.NOTE, anchor="nw", width=width)
         self._sync_scaling()
-        self._focus_first("resolution")
 
     def _sync_scaling(self):
-        w = self.named.get("scaling") if self.screen == "options" else None
+        w = self.named.get("scaling") if self.panel == "options" else None
         if w is not None:
             w.set_enabled(self.wrapper_var.get())
 
+    def _files_body(self, body):
+        """Provisional: Task 11 owns Repair, Uninstall, the folder and log."""
+        x0, y0, _, _ = body
+        self._small_button("Change game folder…", x0, y0 + 4, self.browse,
+                           kind="secondary", name="change folder")
+        self._small_button("Uninstall remaster", x0, y0 + 48, self.restore,
+                           kind="secondary", name="uninstall",
+                           enabled=self.can_restore and not self.busy)
+        self._small_button("Show log", x0, y0 + 92, self.toggle_details,
+                           kind="secondary", name="show log")
+
+    def _about_body(self, body):
+        """Provisional: Task 11 owns the versions, the link and licences."""
+        x0, y0, x1, _ = body
+        self._text(x0, y0 + 12, f"Beach Life Remaster {steps.REMASTER_VERSION}",
+                   SIZE["row"], weight="bold")
+        self._text(x0, y0 + 40, "beachlife-remaster.netlify.app", SIZE["row"],
+                   fill=W.MUTED)
+
+    # --- the folder's state (provisional: Task 9 replaces it with classify) ---
+
+    def _refresh_home(self):
+        if self.screen != "home" or self.busy:
+            return
+        game = self._game()
+        ok = bool(self.report and self.report.ok)
+        if self.report is None:
+            self.set_dock(NO_GAME, NO_FOLDER, "grey")
+            self.set_main("INSTALL", self.install, enabled=False)
+            return
+        if self.can_restore:
+            title, dot = "Ready to play", "green"
+            self.set_main("PLAY", self.play)
+        elif ok:
+            title, dot = "Not remastered yet", "amber"
+            self.set_main("INSTALL REMASTER", self.install)
+        else:
+            title = (self.report.messages[0] if self.report.messages
+                     else "This folder cannot be remastered.")
+            dot = "amber"
+            self.set_main("CHOOSE ANOTHER FOLDER", self.browse)
+        detail = _fit(self.dock_font, "", game, self.detail_room())
+        self.set_dock(title, detail, dot)
+
+    # --- installing (provisional: Task 10 restyles it) ----------------------------
+
     def show_installing(self, what):
-        self._clear()
         self.screen = "installing"
+        self.panel = None
         self.what = what
         self.art_index = 0
-        self._art_item = self._backdrop(gui_art.LOADING[0])
-        bx, by, bw, bh = LOADBAR
-        self._bar = W.Bar(self.canvas, self.art(bx), self.art(by),
-                          self.art(bw), self.art(bh), frame=False)
-        self._widgets.append(self._bar)
-        self.step_shadow, self.step_id = W.shadow_text(
-            self.canvas, self.width // 2, self.art(by) - self.px(18),
-            "Installing the remaster mod…" if what == "Install"
-            else "Uninstalling the mod…",
-            self.px(16), anchor="center")
-        self._row("details", self.width // 2 - self.px(65),
-                  self.art(by + bh) + self.px(24), self.px(130),
-                  self.toggle_details, label="Details (F1)", size=12,
-                  rule=False)
+        self._draw_installing()
+
+    def _draw_installing(self):
+        self._clear()
+        self._backdrop()
+        x0, y0, x1, y1 = DOCK
+        left, right = x0 + DOCK_PAD_LEFT, x1 - DOCK_PAD_LEFT
+        details = W.text_width(self.canvas, "Details ▴",
+                               self.px(SIZE["small_button"]))
+        link_x = self.px(right) - details
+        bar_right = link_x - self.px(27)
+        self.step_id = self._text(left, 537, "Installing the remaster…"
+                                  if self.what == "Install"
+                                  else "Uninstalling the remaster…",
+                                  SIZE["step"], weight="heavy")
+        self.step_count_id = W.text(self.canvas, bar_right, self.px(537), "",
+                                    self.px(SIZE["dock_detail"]),
+                                    fill=W.MUTED, anchor="e")
+        self.bar = W.Bar(self.canvas, self.px(left), self.px(558),
+                         bar_right - self.px(left), self.px(15))
+        self._widgets.append(self.bar)
+        self._add("details", W.Button(
+            self.canvas, link_x, self.px(555), details, self.px(24),
+            "Details ▴", self.toggle_details, "link",
+            size=self.px(SIZE["small_button"]), anchor="w"))
 
     def _progress(self, i, n, label):
         if self.screen != "installing":
@@ -470,51 +682,21 @@ class InstallerWindow:
         if k != self.art_index:
             self.art_index = k
             self.canvas.delete("backdrop")
-            item = self._backdrop(gui_art.LOADING[k])
-            self.canvas.tag_lower(item)
-        self._bar.set(i, n)
-        for item in (self.step_shadow, self.step_id):
-            self.canvas.itemconfigure(item, text=f"{label}   ({i}/{n})")
-
-    def show_done(self, what):
-        self._clear()
-        self.screen = "done"
-        self.what = what
-        if what == "Install":
-            self._backdrop(gui_art.DONE)
-            x, w = self.px(790), self.px(300)
-            self._text(x, self.px(392), "The remaster mod is installed.", 24,
-                       anchor="w", width=w)
-            self._row("PLAY BEACH LIFE", x, self.px(448), w, self.play)
-            self._row("CLOSE", x, self.px(494), w, self.on_close)
-            self._focus_first("PLAY BEACH LIFE")
-        else:
-            self._backdrop(gui_art.MAIN)
-            x0, x1 = self.art(MENU_X[0]), self.art(MENU_X[1])
-            self._text(x0, self.art(MENU_RULES[0] - ABOVE_RULE),
-                       "The mod is uninstalled. Your game is as it was.", 17,
-                       width=x1 - x0)
-            self._row("BACK", x0, self.art(MENU_RULES[1] - ABOVE_RULE),
-                      x1 - x0, self.back, rule=False)
-            self._row("QUIT", x0, self.art(MENU_RULES[2] - ABOVE_RULE),
-                      x1 - x0, self.on_close, rule=False)
-            self._focus_first("BACK")
-        self._footer()
+            self.canvas.tag_lower(self._backdrop())
+        self.bar.set(i, n)
+        self.canvas.itemconfigure(self.step_id, text=label)
+        self.canvas.itemconfigure(self.step_count_id, text=f"step {i} of {n}")
 
     def show_failed(self, what):
-        self._clear()
-        self.screen = "failed"
         self.what = what
-        self._backdrop(gui_art.LOADING[self.art_index])
-        x, w = self.px(48), self.px(440)
-        self._text(x, self.px(440), FAILED.get(what, f"{what} failed."), 18,
-                   fill=W.RED, anchor="w", width=w)
-        self._row("BACK", x, self.px(500), self.px(300), self.back)
-        self._footer()
-        self._focus_first("BACK")
+        self.screen = "failed"
+        self.panel = None
+        self.show_home()
+        self.set_dock(FAILED.get(what, f"{what} failed."), "", "red")
+        self.set_main("BACK", self.back_home)
         self.toggle_details()
 
-    # --- the log --------------------------------------------------------------
+    # --- the log (Details; Task 10 restyles it) -------------------------------
 
     def toggle_details(self):
         if self.details_open:
@@ -522,49 +704,39 @@ class InstallerWindow:
             for w in self._widgets:
                 if hasattr(w, "covered"):
                     w.covered = False
-            self._panel = self.log_text_id = None
-            copy = self.named.pop("COPY LOG", None)
-            if copy is not None:
-                if copy in self.focusables:
-                    if self.focused is copy:
-                        self._set_focus(None)
-                    idx = self.focusables.index(copy)
-                    self.focusables.remove(copy)
-                    if self.focus_index is not None and self.focus_index > idx:
-                        self.focus_index -= 1
-                self._widgets.remove(copy)
-                copy.destroy()
+            self._panel_box = self.log_text_id = None
+            self._drop("Copy log")
             self.details_open = False
             return
-        x0, y0 = self.width // 2 + self.px(10), self.px(20)
-        x1, y1 = self.width - self.px(20), self.height - self.px(56)
-        self._panel = (x0, y0, x1, y1)
-        # See-through: the backdrop under the panel, darkened, as its fill.
-        art = self._art_img if self._art_img is not None else gui_art.gradient(
+        x0, y0, x1, y1 = b = self.box(PANEL)
+        self._panel_box = b
+        art = self.backdrop if self.backdrop is not None else gui_art.gradient(
             (self.width, self.height))
-        glass = gui_art.dimmed(art.crop((x0, y0, x1, y1)), 0.78)
+        glass = gui_art.frosted(art, b, self.px(PANEL_RADIUS),
+                                blur=self.px(FROST_BLUR), white=0.94)
         self._photos["details"] = ImageTk.PhotoImage(glass, master=self.root)
         self.canvas.create_image(x0, y0, anchor="nw",
                                  image=self._photos["details"],
                                  tags=("details",))
-        self.canvas.create_rectangle(x0, y0, x1, y1, outline=W.WHITE,
-                                     tags=("details",))
-        pad = self.px(12)
+        pad_x, pad_y = self.px(PANEL_PAD_X), self.px(PANEL_PAD_Y)
+        W.text(self.canvas, x0 + pad_x, y0 + pad_y + self.px(14), "Details",
+               self.px(SIZE["panel_title"]), weight="heavy", tags=("details",))
         self.log_text_id = self.canvas.create_text(
-            x0 + pad, y0 + pad, anchor="nw", width=x1 - x0 - 2 * pad,
-            font=self.log_font, fill="#eaf6ff", text="", tags=("details",))
+            x0 + pad_x, y0 + self.px(PANEL_TITLE_H), anchor="nw",
+            width=x1 - x0 - 2 * pad_x, font=self.log_font, fill=W.INK,
+            text="", tags=("details",))
         # What the panel hides is out of reach until it closes.
         for w in self._widgets:
             if hasattr(w, "covered"):
-                bx0, by0, bx1, by1 = w.box
-                w.covered = bx1 > x0 and bx0 < x1 and by1 > y0 and by0 < y1
-        self._row("COPY LOG", x0 + pad, y1 - self.px(24), self.px(140),
-                  self.copy_log, size=13, rule=False)
+                w.covered = _overlaps(w.box, b)
+        self._small_button("Copy log", PANEL[0] + PANEL_PAD_X,
+                           PANEL[3] - PANEL_PAD_Y - SMALL_BUTTON_H,
+                           self.copy_log, kind="secondary")
         self.details_open = True
         self.log_scroll = 0
         self._render_log()
         if self.focused is None or self.focused.covered:
-            self._set_focus(self.named["COPY LOG"])
+            self._set_focus(self.named["Copy log"])
 
     def _render_log(self):
         """As many of the newest lines (less `log_scroll`) as fit."""
@@ -582,13 +754,14 @@ class InstallerWindow:
             start += 1
 
     def _log_room(self):
-        x0, y0, x1, y1 = self._panel
-        return y1 - y0 - 2 * self.px(12) - self.px(34)
+        x0, y0, x1, y1 = self._panel_box
+        return (y1 - y0 - self.px(PANEL_TITLE_H) - self.px(PANEL_PAD_Y)
+                - self.px(SMALL_BUTTON_H) - self.px(12))
 
     def scroll_log(self, lines):
         """Positive goes back in time. Clamped so the furthest back still
         fills the panel from the first line."""
-        if self._panel is None:
+        if self._panel_box is None:
             return
         page = max(1, self._log_room() // max(1, self.log_font.metrics("linespace")))
         top = max(0, len(self.log_lines) - page)
@@ -596,9 +769,9 @@ class InstallerWindow:
         self._render_log()
 
     def _wheel(self, e):
-        if self._panel is None:
+        if self._panel_box is None:
             return
-        x0, y0, x1, y1 = self._panel
+        x0, y0, x1, y1 = self._panel_box
         if x0 <= e.x <= x1 and y0 <= e.y <= y1:
             self.scroll_log(+3 if e.delta > 0 else -3)
 
@@ -646,7 +819,7 @@ class InstallerWindow:
 
     def finish(self, ok, what):
         if ok:
-            self.show_done(what)
+            self.back_home()
         else:
             self.show_failed(what)
 
@@ -669,7 +842,7 @@ class InstallerWindow:
         game = self._game()
         if not game:
             self.report, self.can_restore = None, False
-            self._refresh_main()
+            self._refresh_home()
             return
         try:
             report = preflight.check(game)
@@ -694,7 +867,7 @@ class InstallerWindow:
             self.can_restore = backup.exists(game)
         except OSError:
             self.can_restore = False
-        self._refresh_main()
+        self._refresh_home()
 
     def _start(self, work, what):
         if self.busy:
@@ -745,8 +918,8 @@ class InstallerWindow:
         game = self._game()
         if not messagebox.askyesno(
                 TITLE,
-                "This removes the remaster mod and puts the game back "
-                "exactly as it was before the mod was installed.\n\n"
+                "This removes the remaster and puts the game back exactly "
+                "as it was. The original game stays installed.\n\n"
                 "Continue?", parent=self.root):
             return
 
@@ -791,8 +964,9 @@ def _dpi_aware():
 
 def main(initial_dir="") -> int:
     _dpi_aware()
+    _family()                    # the bundled font, before Tk makes any font
     root = tk.Tk()
-    InstallerWindow(root, initial_dir)
+    LauncherWindow(root, initial_dir)
     root.mainloop()
     return 0
 

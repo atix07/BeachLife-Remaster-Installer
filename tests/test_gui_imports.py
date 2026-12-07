@@ -3,7 +3,7 @@
 The install path is proven byte-for-byte by `tests/test_install_fidelity.py`,
 which drives `installer.cli`. A GUI that built its own step list, or called
 tools directly, would be a second path that proof does not cover -- so these
-tests check that it stays a shell.
+tests check that every GUI module stays a shell.
 """
 import ast
 from pathlib import Path
@@ -11,7 +11,13 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-GUI = ROOT / "installer" / "gui.py"
+PACKAGE = ROOT / "installer"
+GUI = PACKAGE / "gui.py"
+MODULES = ("gui.py", "gui_widgets.py", "gui_art.py", "gui_fonts.py")
+
+
+def _tree(name):
+    return ast.parse((PACKAGE / name).read_text(encoding="utf-8"))
 
 
 @pytest.fixture(scope="module")
@@ -27,23 +33,27 @@ def tree(source):
 def test_gui_module_imports():
     pytest.importorskip("tkinter")      # no tkinter in the Linux test Python
     import installer.gui                                    # noqa: F401
+    import installer.gui_widgets                            # noqa: F401
 
 
-def test_gui_does_not_invoke_tools(tree):
+@pytest.mark.parametrize("name", MODULES)
+def test_gui_does_not_invoke_tools(name):
+    tree = _tree(name)
     names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     assert "run_tool" not in names | attrs, (
-        "the GUI must not invoke tools; that belongs in the orchestrator")
+        f"{name} must not invoke tools; that belongs in the orchestrator")
 
 
-def test_gui_does_not_build_the_step_list(tree):
-    for node in ast.walk(tree):
+@pytest.mark.parametrize("name", MODULES)
+def test_gui_does_not_build_the_step_list(name):
+    for node in ast.walk(_tree(name)):
         if (isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr == "build"
                 and isinstance(node.func.value, ast.Name)
                 and node.func.value.id == "steps"):
-            pytest.fail("the GUI must not call steps.build(); "
+            pytest.fail(f"{name} must not call steps.build(); "
                         "runner.install owns the sequence")
 
 
@@ -63,6 +73,15 @@ def test_gui_never_touches_widgets_from_the_worker_thread(source, tree):
     assert thread_targets, "the work should run off the main thread"
     assert "self.messages.put" in source
     assert "configure" in source
+
+
+@pytest.mark.parametrize("name", MODULES[1:])
+def test_only_the_window_starts_threads(name):
+    """The worker thread is the window's; the widget, art and font modules
+    run on the Tk thread only."""
+    for node in ast.walk(_tree(name)):
+        if isinstance(node, ast.Attribute) and node.attr == "Thread":
+            pytest.fail(f"{name} must not start threads")
 
 
 def test_every_option_is_exposed(source):
