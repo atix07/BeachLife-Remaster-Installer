@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Zip a release: the installer folder, the README and both licences.
+"""Pack a release: the app folder, the README and the licences.
+
+Windows writes dist/Beach-Life-Remaster-Installer.zip, Linux writes
+dist/Beach-Life-Remaster-Linux.tar.gz. The names are stable so the site's
+releases/latest/download/ links survive every release; the version is the
+folder inside (BeachLifeRemaster-<version>/).
 
     python tools/make_ble_diffs.py
     python tools/build_payload.py
@@ -18,8 +23,8 @@ they downloaded is the file that was built.
 import argparse
 import hashlib
 import os
-import shutil
 import sys
+import tarfile
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,16 +36,24 @@ with open(os.path.join(ROOT, "installer", "steps.py"), encoding="utf-8") as _f:
     VERSION = next(line.split('"')[1] for line in _f
                    if line.startswith("REMASTER_VERSION = "))
 DIST = "dist"
-APP_DIR = os.path.join(DIST, "BeachLifeRemaster")
-APP_EXE = os.path.join(APP_DIR, "BeachLifeRemaster.exe")
-OUT = os.path.join(DIST, f"BeachLifeRemaster-{VERSION}.zip")
+WINDOWS_ZIP = "Beach-Life-Remaster-Installer.zip"
+LINUX_TAR = "Beach-Life-Remaster-Linux.tar.gz"
 
-# (source, name inside the zip). The app folder is added recursively.
-EXTRA_FILES = [
+# (source, name in the archive), under the installer folder.
+WINDOWS_EXTRAS = [
     ("README.md", "README.md"),
     ("LICENSE", "LICENSE.txt"),
     (os.path.join("installer", "data", "wrapper", "LICENSE.txt"),
      "DDrawCompat-LICENSE.txt"),
+]
+# The stand-in fonts' licences travel with the Linux build, which ships them.
+LINUX_EXTRAS = [
+    ("README.md", "README.md"),
+    ("LICENSE", "LICENSE.txt"),
+    (os.path.join("payload", "fonts", "LICENSE-Liberation.txt"),
+     "LICENSE-Liberation.txt"),
+    (os.path.join("payload", "fonts", "COPYING.LIB-Wine.txt"),
+     "COPYING.LIB-Wine.txt"),
 ]
 
 
@@ -56,6 +69,76 @@ def md5_of(path):
     return h.hexdigest()
 
 
+def _inputs(root, exe_name, extras):
+    app_dir = os.path.join(root, DIST, "BeachLifeRemaster")
+    if not os.path.isdir(app_dir):
+        die(f"{app_dir} not found -- run pyinstaller first.\n"
+            f"If it vanished after a successful build, your anti-virus "
+            f"removed it; exclude this folder and build again.")
+    if not os.path.isfile(os.path.join(app_dir, exe_name)):
+        die(f"{exe_name} is missing from an otherwise complete build -- "
+            f"almost certainly quarantined by anti-virus.")
+    for src, _ in extras:
+        if not os.path.isfile(os.path.join(root, src)):
+            die(f"missing {src}")
+    return app_dir
+
+
+def _app_files(app_dir, version):
+    """(full path, archive name) for the app folder, renamed with the version."""
+    for dirpath, dirs, names in os.walk(app_dir):
+        dirs.sort()
+        for name in sorted(names):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, app_dir).replace(os.sep, "/")
+            yield full, f"BeachLifeRemaster-{version}/{rel}"
+
+
+def build(platform, root, version):
+    """Write the archive for `platform` ("win32" or a Linux one) under
+    root/dist and return its path."""
+    if platform.startswith("linux"):
+        return _build_linux(root, version)
+    return _build_windows(root, version)
+
+
+def _build_windows(root, version):
+    app_dir = _inputs(root, "BeachLifeRemaster.exe", WINDOWS_EXTRAS)
+    out = os.path.join(root, DIST, WINDOWS_ZIP)
+    if os.path.isfile(out):
+        os.remove(out)
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for full, arc in _app_files(app_dir, version):
+            z.write(full, arc)
+        for src, arc in WINDOWS_EXTRAS:
+            z.write(os.path.join(root, src), arc)
+    return out
+
+
+def _build_linux(root, version):
+    app_dir = _inputs(root, "BeachLifeRemaster", LINUX_EXTRAS)
+    out = os.path.join(root, DIST, LINUX_TAR)
+    if os.path.isfile(out):
+        os.remove(out)
+    main_binary = f"BeachLifeRemaster-{version}/BeachLifeRemaster"
+
+    def tidy(info):
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        if info.name == main_binary:
+            info.mode = 0o755
+        elif info.name.count("/") == 0:     # README and the licences
+            info.mode = 0o644
+        return info                          # the rest keeps its mode
+
+    with tarfile.open(out, "w:gz") as t:
+        for full, arc in _app_files(app_dir, version):
+            t.add(full, arc, recursive=False, filter=tidy)
+        for src, arc in LINUX_EXTRAS:
+            t.add(os.path.join(root, src), arc, filter=tidy)
+    return out
+
+
 def main():
     os.chdir(ROOT)
     ap = argparse.ArgumentParser(description=__doc__,
@@ -63,44 +146,15 @@ def main():
     ap.add_argument("--version", default=VERSION)
     a = ap.parse_args()
 
-    out = os.path.join(DIST, f"BeachLifeRemaster-{a.version}.zip")
-
-    if not os.path.isdir(APP_DIR):
-        die(f"{APP_DIR} not found -- run pyinstaller first.\n"
-            f"If it vanished after a successful build, your anti-virus "
-            f"removed it; exclude this folder and build again.")
-    if not os.path.isfile(APP_EXE):
-        die(f"{APP_EXE} is missing from an otherwise complete build -- "
-            f"almost certainly quarantined by anti-virus.")
-    for src, _ in EXTRA_FILES:
-        if not os.path.isfile(src):
-            die(f"missing {src}")
-
-    if os.path.isfile(out):
-        os.remove(out)
-
-    files = 0
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for root, _dirs, names in os.walk(APP_DIR):
-            for name in sorted(names):
-                full = os.path.join(root, name)
-                arc = os.path.join(
-                    "BeachLifeRemaster",
-                    os.path.relpath(full, APP_DIR))
-                z.write(full, arc)
-                files += 1
-        for src, arc in EXTRA_FILES:
-            z.write(src, arc)
-            files += 1
-
-    size = os.path.getsize(out)
-    print(f"wrote {out}  ({files} files, {size / 1e6:.1f} MB)")
+    out = build(sys.platform, ROOT, a.version)
+    exe = "BeachLifeRemaster.exe" if not sys.platform.startswith("linux")         else "BeachLifeRemaster"
+    exe_path = os.path.join(ROOT, DIST, "BeachLifeRemaster", exe)
+    print(f"wrote {out}  ({os.path.getsize(out) / 1e6:.1f} MB)")
     print()
-    print(f"  installer md5  {md5_of(APP_EXE)}")
-    print(f"  zip md5        {md5_of(out)}")
+    print(f"  {exe:<22} md5 {md5_of(exe_path)}  {os.path.getsize(exe_path)} bytes")
+    print(f"  {os.path.basename(out):<22} md5 {md5_of(out)}  {os.path.getsize(out)} bytes")
     print()
-    print("Publish the installer md5 in the README so players can check "
-          "their download.")
+    print("Publish the md5 in the README so players can check their download.")
     return 0
 
 

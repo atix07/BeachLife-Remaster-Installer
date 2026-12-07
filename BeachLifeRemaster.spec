@@ -30,6 +30,38 @@ and sprite art on the player's machine. Everything excluded below is a
 development dependency that would otherwise be dragged in through them.
 """
 
+import sys
+
+ON_LINUX = sys.platform.startswith("linux")
+
+# The window's imports are the same on both systems. Linux adds what the Wine
+# download needs: `ssl` and `lzma` (the tar.xz) are only imported when the
+# player presses the button, so the analysis does not see them. Windows adds
+# nothing: its window carries no network code.
+hidden = [
+    "PIL._tkinter_finder",
+    "PIL.Image", "PIL.ImageFont", "PIL.ImageDraw",
+    "numpy",
+]
+if ON_LINUX:
+    hidden += ["_lzma", "lzma", "ssl"]
+
+# Windows-only EXE options (this spec has no .ico or version resource; they
+# would go here too). On Linux the binary is BeachLifeRemaster, no .exe, and
+# there is no UAC.
+windows_only = {}
+if not ON_LINUX:
+    # No administrator at start. The launcher is opened every time the player
+    # plays, and a UAC prompt each time is wrong for a launcher. The game
+    # often lives in Program Files, where writing needs elevation: the window
+    # checks the folder first (launcher_state.classify, preflight's write
+    # probe) and offers "Restart as administrator" only for an action that
+    # must write there, so an install never fails half-way on WinError 5.
+    # A remastered game in Program Files still plays un-elevated.
+    windows_only.update(
+        uac_admin=False,
+    )
+
 a = Analysis(
     ["installer/gui.py"],
     pathex=["."],
@@ -42,11 +74,7 @@ a = Analysis(
     # importlib. PyInstaller never analyses them, and installer/ itself
     # imports neither Pillow nor numpy -- so without these the frozen build
     # gets as far as "Pillow is required: pip install Pillow" and rolls back.
-    hiddenimports=[
-        "PIL._tkinter_finder",
-        "PIL.Image", "PIL.ImageFont", "PIL.ImageDraw",
-        "numpy",
-    ],
+    hiddenimports=hidden,
     hookspath=[],
     runtime_hooks=[],
     excludes=[
@@ -74,14 +102,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    # No administrator at start. The launcher is opened every time the player
-    # plays, and a UAC prompt each time is wrong for a launcher. The game
-    # often lives in Program Files, where writing needs elevation: the window
-    # checks the folder first (launcher_state.classify, preflight's write
-    # probe) and offers "Restart as administrator" only for an action that
-    # must write there, so an install never fails half-way on WinError 5.
-    # A remastered game in Program Files still plays un-elevated.
-    uac_admin=False,
+    **windows_only,
 )
 
 coll = COLLECT(

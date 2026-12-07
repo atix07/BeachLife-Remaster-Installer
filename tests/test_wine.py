@@ -595,3 +595,49 @@ def test_explain_keeps_each_cases_own_sentence(tmp_path):
     code = "pinned-unreadable:" + str(exc.value)
     assert wine.explain(code) == str(exc.value)
     assert wine.explain(code).startswith(f"the pinned Wine description {f} is unreadable: ")
+
+
+def _frozen_linux(monkeypatch, cafile):
+    import ssl
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ssl, "get_default_verify_paths",
+                        lambda: ssl.DefaultVerifyPaths(
+                            cafile=cafile, capath=None, openssl_cafile_env="X",
+                            openssl_cafile=cafile, openssl_capath_env="Y",
+                            openssl_capath=None))
+
+
+def test_the_ca_fallback_picks_the_first_existing_bundle(tmp_path, monkeypatch):
+    import ssl
+    first, second = tmp_path / "a.crt", tmp_path / "b.crt"
+    second.write_text("x")
+    first_real = tmp_path / "c.crt"
+    first_real.write_text("x")
+    monkeypatch.setattr(wine, "CA_BUNDLES",
+                        (str(first), str(first_real), str(second)))
+    _frozen_linux(monkeypatch, str(tmp_path / "missing.pem"))
+    seen = {}
+    monkeypatch.setattr(ssl, "create_default_context",
+                        lambda cafile=None: seen.setdefault("cafile", cafile) or "ctx")
+    wine._default_opener()
+    assert seen["cafile"] == str(first_real)
+
+
+def test_a_working_default_ca_path_is_left_alone(tmp_path, monkeypatch):
+    import ssl
+    good = tmp_path / "good.pem"
+    good.write_text("x")
+    monkeypatch.setattr(wine, "CA_BUNDLES", (str(good),))
+    _frozen_linux(monkeypatch, str(good))
+    monkeypatch.setattr(ssl, "create_default_context",
+                        lambda cafile=None: pytest.fail("no context needed"))
+    assert wine._default_opener() is wine.urllib.request.urlopen
+
+
+def test_no_ca_bundle_is_a_clear_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(wine, "CA_BUNDLES", (str(tmp_path / "none.crt"),))
+    _frozen_linux(monkeypatch, str(tmp_path / "missing.pem"))
+    with pytest.raises(WineError, match="No CA certificates found"):
+        wine.download(tmp_path / "data", _pin(), lambda m: None)
+    assert not (tmp_path / "data").exists()
