@@ -10,12 +10,12 @@ without driving a window.
 """
 import argparse
 import os
-import shutil
+import shutil  # noqa: F401  (tests patch cli.shutil.which)
 import subprocess
 import sys
 from pathlib import Path
 
-from installer import (disc, manifest, platforms, preflight, runner, steps,
+from installer import (disc, launch, platforms, preflight, runner, steps,
                        wine)
 
 # What --from-disc accepts; README.md and docs/reference/installer.md use the
@@ -178,9 +178,7 @@ def _holds_the_game(game_dir) -> bool:
         return False
 
 
-_MIN_SCREEN = (1920, 1080)
-PLAY_CHECK_SECONDS = 5           # how long --play waits to see the game stay up
-_LOG_TAIL_LINES = 20
+PLAY_CHECK_SECONDS = launch.PLAY_CHECK_SECONDS
 _popen = subprocess.Popen        # tests replace it; nothing real starts
 
 
@@ -188,27 +186,8 @@ def _is_linux() -> bool:
     return platforms.current().NAME == "linux"
 
 
-def _small_screen():
-    """(w, h) when this is Linux and the screen is known and under 1920x1080."""
-    if not _is_linux():
-        return None
-    size = platforms.current().screen_size()
-    if size and (size[0] < _MIN_SCREEN[0] or size[1] < _MIN_SCREEN[1]):
-        return size
-    return None
-
-
 def _small_screen_warning():
-    """The install-time advice, or None (big or unknown screen, Windows, or
-    gamescope already installed)."""
-    size = _small_screen()
-    if not size or shutil.which("gamescope"):
-        return None
-    return (f"This screen is {size[0]}x{size[1]}. Beach Life's menus need "
-            "1920x1080, so on this screen the game starts through gamescope. "
-            "Install it before playing: Debian/Ubuntu `sudo apt install "
-            "gamescope`, Fedora `sudo dnf install gamescope`, Arch `sudo "
-            "pacman -S gamescope`. A Steam Deck already has it.")
+    return launch.small_screen_advice()
 
 
 def _get_wine(log) -> int:
@@ -256,31 +235,12 @@ def _download_offer() -> str:
             "distribution.")
 
 
-def _windows_copy(game_dir, made) -> bool:
-    """Was this folder remastered for Windows (DDrawCompat in it)? A manifest
-    with no target (a stage 1 install) counts as Windows."""
-    if (made.options or {}).get("target") != "wine":
-        return True
-    try:
-        return any(p.name.lower() == "ddraw.dll" for p in Path(game_dir).iterdir())
-    except OSError:
-        return False
-
-
-def _log_tail(logfile):
-    try:
-        text = Path(logfile).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    return text.splitlines()[-_LOG_TAIL_LINES:]
-
-
-def _stopped_at_once(found, code, logfile, log) -> int:
-    log(f"The game stopped right away (exit code {code}). Wine's log is "
-        f"{logfile}.")
-    for line in _log_tail(logfile):
+def _stopped_at_once(stopped, log) -> int:
+    log(f"The game stopped right away (exit code {stopped.code}). Wine's log "
+        f"is {stopped.logfile}.")
+    for line in stopped.tail:
         log("  " + line)
-    if found.source == "system":
+    if stopped.system_wine:
         log("This Wine is the one from your system. Run again with "
             "--play --get-wine to use the launcher's own Wine.")
     return 1
@@ -288,65 +248,45 @@ def _stopped_at_once(found, code, logfile, log) -> int:
 
 def _play(args, log) -> int:
     game_dir = Path(args.game_dir)
+    state = launch.check(game_dir)
+    if isinstance(state, launch.Blocked):
+        if state.code == "no-wine":
+            log(state.detail)
+            log(_download_offer())
+        elif state.code == "small-screen":
+            size = launch.small_screen()
+            log(f"This screen is {size[0]}x{size[1]}. Beach Life needs "
+                "1920x1080, or gamescope to scale it: install gamescope "
+                "and run this again.")
+        elif state.code == "windows-copy":
+            log(f"{game_dir} was remastered for Windows. Run the installer "
+                "on it here first (without --play). Windows will then need "
+                "its own installer run again.")
+        else:
+            log(state.detail)
+        return 1
+    if _is_linux() and platforms.current().screen_size() is None:
+        log("Screen size unknown; starting normally.")
     try:
-        made = manifest.read(game_dir)
-    except manifest.ManifestError:
-        made = None
-    if made is None:
-        log(f"{game_dir} is not remastered yet. Install first.")
-        return 1
-    if not _is_linux():
-        exe = game_dir / preflight.EXE_NAME
-        try:
-            _popen([str(exe)], cwd=str(game_dir))
-        except OSError as exc:
-            log(f"could not start {exe}: {exc}")
-            return 1
-        log("Started.")
-        return 0
-
-    if _windows_copy(game_dir, made):
-        log(f"{game_dir} was remastered for Windows. Run the installer on it "
-            "here first (without --play). Windows will then need its own "
-            "installer run again.")
-        return 1
-    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-        log("No display found. Start the game from your desktop session.")
-        return 1
-    data = platforms.current().data_dir()
-    found, reason = wine.find_wine(data)
-    if found is None:
-        log(reason)
-        log(_download_offer())
-        return 1
-    try:
-        size = platforms.current().screen_size()
-        gamescope = None
-        if size is None:
-            log("Screen size unknown; starting normally.")
-        elif size[0] < _MIN_SCREEN[0] or size[1] < _MIN_SCREEN[1]:
-            if not shutil.which("gamescope"):
-                log(f"This screen is {size[0]}x{size[1]}. Beach Life needs "
-                    "1920x1080, or gamescope to scale it: install gamescope "
-                    "and run this again.")
-                return 1
-            gamescope = size
-        wine.ensure_prefix(found, data, log)
-        proc = wine.start(found, game_dir, data, gamescope=gamescope,
-                          popen=_popen)
+        # The seams tests use: this module's _popen and PLAY_CHECK_SECONDS.
+        result = launch.start(state, log, popen=_popen,
+                              wait=PLAY_CHECK_SECONDS)
     except wine.WineError as exc:
         log(str(exc))
         return 1
     except OSError as exc:
-        log(f"could not start the game: {exc}")
+        if _is_linux():
+            log(f"could not start the game: {exc}")
+        else:
+            log(f"could not start {game_dir / preflight.EXE_NAME}: {exc}")
         return 1
-    logfile = Path(data) / "logs" / "wine.log"
-    try:
-        code = proc.wait(timeout=PLAY_CHECK_SECONDS)
-    except subprocess.TimeoutExpired:
-        log(f"Started. Wine's output goes to {logfile}.")
-        return 0
-    return _stopped_at_once(found, code, logfile, log)
+    if isinstance(result, launch.Stopped):
+        return _stopped_at_once(result, log)
+    if result.logfile is None:
+        log("Started.")
+    else:
+        log(f"Started. Wine's output goes to {result.logfile}.")
+    return 0
 
 
 def _run(args, payload, log) -> int:
