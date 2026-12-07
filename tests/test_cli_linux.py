@@ -1,0 +1,308 @@
+"""The command line on Linux: --play, --get-wine and the default folders.
+
+Nothing here starts a real Wine, reaches the network or writes outside
+tmp_path: the platform is a stub, Wine is tests/fakewine.py and Popen is a
+recorder.
+"""
+import hashlib
+import io
+import json
+import sys
+import tarfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from installer import cli, manifest, runner, wine
+from installer.wine import Pinned, Wine
+
+FAKE = str(Path(__file__).with_name("fakewine.py"))
+FOLDER = "wine-11.0-amd64-wow64"
+
+
+class Rig:
+    """A stub platform plus the recorders the tests read."""
+
+    def __init__(self, tmp_path, monkeypatch, name="linux", screen=(1920, 1080)):
+        self.tmp = tmp_path
+        self.data = tmp_path / "data"
+        self.game = tmp_path / "game"
+        self.game.mkdir()
+        self.found = None
+        self.screen = screen
+        self.popen_calls = []
+        self.lines = []
+        self.platform = SimpleNamespace(
+            NAME=name, DEFAULT_TARGET="wine" if name == "linux" else "windows",
+            default_game_dir=lambda: tmp_path / "default-game",
+            find_game=lambda: self.found,
+            data_dir=lambda: self.data,
+            screen_size=lambda: self.screen)
+        monkeypatch.setattr(cli.platforms, "current", lambda: self.platform)
+        monkeypatch.setattr(cli, "_popen", self._popen)
+        monkeypatch.setenv("DISPLAY", ":0")
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.setattr(cli.shutil, "which", lambda n: None)
+        self.log = tmp_path / "calls.jsonl"
+        monkeypatch.setenv("FAKEWINE_LOG", str(self.log))
+        monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (
+            Wine((sys.executable, FAKE), (11, 0), "system"), ""))
+        monkeypatch.setattr(cli.wine, "load_pinned", lambda path=None: Pinned(
+            "11.0", "https://example.invalid/w.tar.xz", 73144724, "0" * 64, FOLDER))
+
+    def _popen(self, argv, **kw):
+        self.popen_calls.append((argv, kw))
+        return object()
+
+    def remaster(self, folder=None):
+        manifest.write(folder or self.game, manifest.Manifest(
+            version="1", installed_at="now", source_md5="x"))
+
+    def run(self, *argv, capsys=None):
+        code = cli.main(list(argv))
+        return code
+
+    def wine_calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(l) for l in self.log.read_text().splitlines()]
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    return Rig(tmp_path, monkeypatch)
+
+
+def play(rig, capsys, *extra):
+    code = cli.main(["--game-dir", str(rig.game), "--play", *extra])
+    return code, capsys.readouterr().out
+
+
+def test_play_refuses_an_unremastered_folder(rig, capsys):
+    code, out = play(rig, capsys)
+    assert code == 1
+    assert f"{rig.game} is not remastered yet. Install first." in out
+    assert rig.popen_calls == []
+
+
+def test_play_without_a_display_says_so(rig, capsys, monkeypatch):
+    rig.remaster()
+    monkeypatch.delenv("DISPLAY")
+    code, out = play(rig, capsys)
+    assert code == 1
+    assert "No display found. Start the game from your desktop session." in out
+    assert rig.popen_calls == []
+
+
+def test_play_without_wine_offers_the_download(rig, capsys, monkeypatch):
+    rig.remaster()
+    monkeypatch.setattr(cli.wine, "find_wine",
+                        lambda data, **kw: (None, "no Wine found"))
+    code, out = play(rig, capsys)
+    assert code == 1
+    assert "no Wine found" in out
+    assert "--get-wine" in out and "11.0" in out and "70 MB" in out
+    assert "Wine 10.0 or newer from your distribution" in out
+    assert rig.popen_calls == []
+
+
+def test_play_starts_the_game(rig, capsys):
+    rig.remaster()
+    code, out = play(rig, capsys)
+    assert code == 0
+    argv, kw = rig.popen_calls[0]
+    assert argv == [sys.executable, FAKE, "BeachLife.exe"]
+    assert kw["cwd"] == str(rig.game)
+    assert f"Started. Wine's output goes to {rig.data / 'logs' / 'wine.log'}." in out
+    assert (rig.data / "prefix" / "system.reg").exists()
+
+
+def test_play_small_screen_uses_gamescope(rig, capsys, monkeypatch):
+    rig.remaster()
+    rig.screen = (1280, 800)
+    monkeypatch.setattr(cli.shutil, "which", lambda n: "/usr/bin/gamescope")
+    code, out = play(rig, capsys)
+    assert code == 0
+    argv = rig.popen_calls[0][0]
+    assert argv[:11] == ["gamescope", "-w", "1920", "-h", "1080", "-W", "1280",
+                         "-H", "800", "-f", "--"]
+
+
+def test_play_small_screen_without_gamescope_refuses(rig, capsys):
+    rig.remaster()
+    rig.screen = (1920, 1000)
+    code, out = play(rig, capsys)
+    assert code == 1
+    assert ("This screen is 1920x1000. Beach Life needs 1920x1080, or gamescope "
+            "to scale it: install gamescope and run this again.") in out
+    assert rig.popen_calls == []
+
+
+def test_play_unknown_screen_starts_anyway(rig, capsys):
+    rig.remaster()
+    rig.screen = None
+    code, out = play(rig, capsys)
+    assert code == 0
+    assert "Screen size unknown; starting normally." in out
+    assert rig.popen_calls[0][0] == [sys.executable, FAKE, "BeachLife.exe"]
+
+
+def test_play_ignores_the_players_wineprefix(rig, capsys, monkeypatch):
+    rig.remaster()
+    monkeypatch.setenv("WINEPREFIX", str(rig.tmp / "home" / ".wine"))
+    code, _ = play(rig, capsys)
+    assert code == 0
+    calls = rig.wine_calls()
+    assert calls
+    assert all(c["env"]["WINEPREFIX"] == str(rig.data / "prefix") for c in calls)
+    assert rig.popen_calls[0][1]["env"]["WINEPREFIX"] == str(rig.data / "prefix")
+
+
+def test_play_on_windows_starts_the_exe(tmp_path, monkeypatch, capsys):
+    r = Rig(tmp_path, monkeypatch, name="windows")
+    r.remaster()
+    code, out = play(r, capsys)
+    assert code == 0 and "Started." in out
+    argv, kw = r.popen_calls[0]
+    assert argv == [str(r.game / "BeachLife.exe")]
+    assert kw == {"cwd": str(r.game)}
+
+
+def _archive(tmp_path):
+    src = tmp_path / "src"
+    (src / FOLDER / "bin").mkdir(parents=True)
+    (src / FOLDER / "bin" / "wine").write_bytes(b"#!/bin/sh\n")
+    path = tmp_path / "pack" / f"{FOLDER}.tar.xz"
+    path.parent.mkdir()
+    with tarfile.open(path, "w:xz") as tar:
+        tar.add(src / FOLDER, arcname=FOLDER)
+    return path
+
+
+def test_get_wine_reports_wine_ok(tmp_path, monkeypatch, capsys):
+    real = wine.find_wine
+    r = Rig(tmp_path, monkeypatch)
+    arc = _archive(tmp_path)
+    raw = arc.read_bytes()
+    pin = Pinned("11.0", arc.as_uri(), len(raw), hashlib.sha256(raw).hexdigest(),
+                 FOLDER)
+    monkeypatch.setattr(cli.wine, "load_pinned", lambda path=None: pin)
+    monkeypatch.setattr(cli.wine, "find_wine",
+                        lambda data, **kw: real(data, pinned=pin,
+                                                which=lambda n: None))
+    code = cli.main(["--get-wine"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "state: wine-ok 11.0" in out
+    assert (r.data / "wine" / FOLDER / "bin" / "wine").is_file()
+    # a second run does not download again
+    arc.unlink()
+    assert cli.main(["--get-wine"]) == 0
+    assert "state: wine-ok 11.0" in capsys.readouterr().out
+
+
+def test_get_wine_failure_says_so(tmp_path, monkeypatch, capsys):
+    r = Rig(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (None, ""))
+
+    def boom(*a, **k):
+        raise wine.WineError("the Wine download failed: no network")
+    monkeypatch.setattr(cli.wine, "download", boom)
+    code = cli.main(["--get-wine"])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "state: wine-failed" in out and "no network" in out
+
+
+def test_get_wine_on_windows_is_refused(tmp_path, monkeypatch, capsys):
+    Rig(tmp_path, monkeypatch, name="windows")
+    code = cli.main(["--get-wine"])
+    assert code == 1
+    assert "Wine is only used on Linux." in capsys.readouterr().out
+
+
+def test_from_disc_defaults_the_game_dir(rig):
+    args = cli.parse_args(["--from-disc", "disc.iso"])
+    assert args.game_dir == str(rig.tmp / "default-game")
+
+
+def test_play_defaults_to_the_found_game_else_the_default(rig):
+    rig.found = rig.game
+    assert cli.parse_args(["--play"]).game_dir == str(rig.game)
+    rig.found = None
+    assert cli.parse_args(["--play"]).game_dir == str(rig.tmp / "default-game")
+
+
+def test_game_dir_still_required_for_a_plain_install(rig, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args([])
+    assert exc.value.code == 2
+    assert "--game-dir is required" in capsys.readouterr().err
+
+
+WARNING_START = "This screen is 1280x800. Beach Life's menus need 1920x1080"
+
+
+def _install(rig, monkeypatch, capsys, *extra):
+    seen = []
+    monkeypatch.setattr(runner, "install",
+                        lambda *a, **k: seen.append("install") or True)
+    monkeypatch.setattr(runner, "install_from_disc",
+                        lambda *a, **k: seen.append("disc") or True)
+    payload = rig.tmp / "payload"
+    payload.mkdir()
+    code = cli.main(["--game-dir", str(rig.tmp / "new"), "--payload-dir",
+                     str(payload), *extra])
+    return code, capsys.readouterr().out, seen
+
+
+def test_install_on_a_small_screen_warns_and_proceeds(rig, monkeypatch, capsys):
+    rig.screen = (1280, 800)
+    code, out, seen = _install(rig, monkeypatch, capsys)
+    assert code == 0 and seen == ["install"]
+    assert out.count(WARNING_START) == 2
+    assert "sudo apt install gamescope" in out
+    assert "A Steam Deck already has it." in out
+
+
+def test_install_from_disc_on_a_small_screen_warns_twice(rig, monkeypatch, capsys):
+    rig.screen = (1280, 800)
+    code, out, seen = _install(rig, monkeypatch, capsys, "--from-disc", "d.iso")
+    assert code == 0 and seen == ["disc"]
+    assert out.count(WARNING_START) == 2
+
+
+def test_install_warning_comes_back_after_a_failure(rig, monkeypatch, capsys):
+    rig.screen = (1280, 800)
+    monkeypatch.setattr(runner, "install", lambda *a, **k: False)
+    (rig.tmp / "payload").mkdir()
+    code = cli.main(["--game-dir", str(rig.tmp / "new"), "--payload-dir",
+                     str(rig.tmp / "payload")])
+    assert code == 1
+    assert capsys.readouterr().out.count(WARNING_START) == 2
+
+
+def test_install_on_a_small_screen_with_gamescope_says_nothing(rig, monkeypatch, capsys):
+    rig.screen = (1280, 800)
+    monkeypatch.setattr(cli.shutil, "which", lambda n: "/usr/bin/gamescope")
+    code, out, seen = _install(rig, monkeypatch, capsys)
+    assert code == 0 and seen == ["install"]
+    assert "gamescope" not in out
+
+
+def test_install_on_a_big_screen_says_nothing_about_gamescope(rig, monkeypatch, capsys):
+    code, out, _ = _install(rig, monkeypatch, capsys)
+    assert code == 0 and "gamescope" not in out
+
+
+def test_install_on_an_unknown_screen_says_nothing(rig, monkeypatch, capsys):
+    rig.screen = None
+    code, out, _ = _install(rig, monkeypatch, capsys)
+    assert code == 0 and "gamescope" not in out
+
+
+def test_install_on_windows_says_nothing_about_gamescope(tmp_path, monkeypatch, capsys):
+    r = Rig(tmp_path, monkeypatch, name="windows", screen=(1280, 800))
+    code, out, _ = _install(r, monkeypatch, capsys)
+    assert code == 0 and "gamescope" not in out

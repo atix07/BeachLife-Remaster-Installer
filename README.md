@@ -189,6 +189,22 @@ The folder must not exist yet or be empty; add `--check` to only test the disc.
 Don't want the new keys? Untick **modern controls** in the installer and the
 original layout stays exactly as it was.
 
+## 🐧 Linux (experimental)
+
+The game is a 2002 Windows program; on Linux it runs through Wine. Wine 10.0
+or newer is needed. The installer can fetch its own copy, and it keeps its own
+Wine prefix beside it, so your `~/.wine` is never touched.
+
+```
+python -m installer.cli --from-disc /path/to/Beachlife.iso    # install from your disc
+python -m installer.cli --get-wine                            # download Wine (about 70 MB)
+python -m installer.cli --play                                # start the game
+```
+
+Without `--game-dir` the game lives in `~/Games/beach-life`. On a screen
+smaller than 1920x1080 the game starts through gamescope, which you install
+yourself (a Steam Deck already has it).
+
 ## ↩️ How to uninstall
 
 Run the installer again and press **Uninstall mod**. Everything goes back to
