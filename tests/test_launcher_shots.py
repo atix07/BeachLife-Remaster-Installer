@@ -1,7 +1,8 @@
 """tools/launcher_shots.py: the owner's screenshots, one per launcher state.
 
 The grab itself (the screen under the window) is replaced: these tests check
-that each state is reached with the stand-ins, and that the stand-ins are
+that each state is reached, that what it shows is the product's own text
+(the real preflight, classify and runner, M12), and that the stand-ins are
 undone, not what the pixels look like (the owner reviews those)."""
 import sys
 
@@ -14,7 +15,7 @@ from paths import ROOT                                           # noqa: E402
 sys.path.insert(0, str(ROOT / "tools"))
 import launcher_shots as shots                                   # noqa: E402
 
-from installer import gui                                        # noqa: E402
+from installer import gui, launcher_state, preflight, steps      # noqa: E402
 
 
 def test_the_states_are_the_briefs_in_order(capsys):
@@ -27,9 +28,24 @@ def test_the_states_are_the_briefs_in_order(capsys):
         f"{n}-{name}" for n, name in enumerate(shots.STATES, 1)]
 
 
-def test_each_state_is_reached_and_the_stand_ins_undone(monkeypatch, tmp_path,
-                                                        tk_root):
-    seen = {}
+def _tile(w):
+    c = w.canvas
+    return "".join(c.itemcget(i, "text") for i in c.find_withtag("tile-folder")
+                   if c.type(i) == "text")
+
+
+def _real():
+    return (gui.platforms.current, gui.launcher_state.classify,
+            gui.launcher_state.check_run, gui.runner.install, gui._scale_for,
+            gui._is_dir, steps.build, preflight.writable,
+            launcher_state.disc.open_source, launcher_state.disc.recognise)
+
+
+@pytest.mark.skipif(not shots.PRISTINE.is_file(),
+                    reason="no pristine exe to build the shots' folders")
+def test_each_state_is_reached_from_the_products_own_text(monkeypatch,
+                                                          tmp_path, tk_root):
+    seen, tiles, logs = {}, {}, {}
 
     def grab(self, path):
         w = self.win
@@ -37,13 +53,26 @@ def test_each_state_is_reached_and_the_stand_ins_undone(monkeypatch, tmp_path,
         title = w.dock_title_id if w.screen != "installing" else w.step_id
         seen[path.name] = (w.screen, w.panel, main.label if main else None,
                            w.canvas.itemcget(title, "text"))
+        tiles[path.name] = _tile(w)
+        logs[path.name] = list(w.log_lines)
         return w.width, w.height
     monkeypatch.setattr(shots.Shot, "grab", grab)
-    real = (gui.platforms.current, gui.launcher_state.classify,
-            gui.runner.install, gui._scale_for, gui._is_dir)
-    assert shots.main(["--out", str(tmp_path)], master=tk_root) == 0
-    assert (gui.platforms.current, gui.launcher_state.classify,
-            gui.runner.install, gui._scale_for, gui._is_dir) == real
+    work = tmp_path / "work"
+    work.mkdir()
+    def mkdtemp(prefix=""):
+        made = work / f"{prefix}{len(seen)}"
+        made.mkdir()
+        return str(made)
+    monkeypatch.setattr(shots.tempfile, "mkdtemp", mkdtemp)
+    real = _real()
+    assert shots.main(["--out", str(tmp_path / "out")], master=tk_root) == 0
+    assert _real() == real
+    assert list(work.iterdir()) == []            # the game folders are gone
+    plan = shots.real_plan(shots.make_game(tmp_path / "plan", shots.GAME),
+                           gui.cli.default_payload_dir())
+    restart = ("RESTART AS ADMINISTRATOR"
+               if gui.platforms.current().can_elevate()
+               else "CHOOSE ANOTHER FOLDER")
     assert seen == {
         "1-first-start-nothing.png": ("home", None, "INSTALL",
                                       "Where is your Beach Life?"),
@@ -51,7 +80,7 @@ def test_each_state_is_reached_and_the_stand_ins_undone(monkeypatch, tmp_path,
                                     "Not remastered yet"),
         "3-disc-chosen.png": ("home", None, "INSTALL", "Ready to install"),
         "4-installing.png": ("installing", None, None,
-                             "Building the 1.25x HUD"),
+                             plan[shots.INSTALLING_AT - 1]),
         "5-options-over-ready.png": ("home", "options", "PLAY",
                                      "Ready to play"),
         "6-ready.png": ("home", None, "PLAY", "Ready to play"),
@@ -59,7 +88,20 @@ def test_each_state_is_reached_and_the_stand_ins_undone(monkeypatch, tmp_path,
                            f"Remaster 1.1 installed; this launcher has "
                            f"{shots.VERSION}"),
         "8-failed-update.png": ("failed", None, "BACK", "The update failed."),
-        "9-refused-restart-admin.png": ("home", None,
-                                        "RESTART AS ADMINISTRATOR",
+        "9-refused-restart-admin.png": ("home", None, restart,
                                         "This folder cannot be written to…"),
     }
+    assert shots.INSTALLING_AT and plan[shots.INSTALLING_AT - 1] == (
+        "Building the 1.25x HUD")
+    # preflight's own lines, not the tool's
+    assert "Beach Life v1.1, original and unmodified." in tiles[
+        "2-first-start-found.png"]
+    assert "✓ Found it: " + shots.FOUND in tiles["2-first-start-found.png"]
+    nine = tiles["9-refused-restart-admin.png"]
+    assert nine.endswith("move the game out of Program Files.")
+    assert "original and unmodified" not in nine
+    # the real runner's words for the failed update, the folder as shown
+    eight = logs["8-failed-update.png"]
+    assert "Rolled back. Your game is as it was." in eight
+    assert f"FAILED at step {shots.FAIL_AT}: {plan[shots.FAIL_AT - 1]}" in eight
+    assert not any("blr-shots-" in line for line in eight)

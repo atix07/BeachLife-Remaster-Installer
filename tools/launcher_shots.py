@@ -4,19 +4,30 @@ against the mockups (docs/superpowers/specs/2026-12-07-launcher-mockups/).
     python tools/launcher_shots.py --out E:/BeachLife-launcher-screenshots
 
 Run from installer/. It opens the real `gui.LauncherWindow` once per state,
-with stand-ins for the game search, `launcher_state.classify` /
-`check_disc`, `backup.exists` and the runner, so nothing reads or writes a
-game folder, the Start menu or the real launcher settings (the data folder
-is a fresh temp folder). The window is laid out at `--scale` (1.0: the
-mockups' 1120x630), and each state is saved as OUT/<n>-<state>.png,
-grabbed from the screen over the window's canvas with PIL.ImageGrab, so
-keep the window unobstructed while it runs. The keyboard focus is cleared
-before each grab, as the mockups show none.
+and every text on screen is the product's own: the states come from the real
+`launcher_state.classify` and `preflight` on game folders built for the shot
+in a temp folder from the pristine exe (`BeachLife-backup.exe` beside
+installer/), the disc tile from the real `check_disc` (only the disc reading
+is stood in: there is no disc image), the busy dock from the real install
+plan's labels, and the failed update from the real `runner.install` with
+one step made to fail. Shot 9 is the real unwritable folder: the folder
+under "Program Files (x86)" with the write probe (`preflight.writable`)
+denied.
+
+The window shows the paths a player would see (FOUND, GAME) in place of the
+temp folders; nothing reads or writes a real game folder, the Start menu or
+the real launcher settings (the data folder is a temp folder too). The
+window is laid out at `--scale` (1.0: the mockups' 1120x630), and each state
+is saved as OUT/<n>-<state>.png, grabbed from the screen over the window's
+canvas with PIL.ImageGrab, so keep the window unobstructed while it runs.
+The keyboard focus is cleared before each grab, as the mockups show none.
 
 `--only NAME` (repeatable) grabs only those states; `--list` names them.
 """
 import argparse
+import dataclasses
 import random
+import shutil
 import sys
 import tempfile
 import threading
@@ -31,73 +42,25 @@ import tkinter as tk                                             # noqa: E402
 
 from PIL import ImageGrab                                        # noqa: E402
 
-from installer import gui, launcher_state, preflight, steps     # noqa: E402
-from installer.launcher_state import Kind, View                 # noqa: E402
+from installer import (cli, disc, editions, gui, launcher_state,  # noqa: E402
+                       manifest, preflight, runner, steps)
 
 FOUND = r"C:\Program Files (x86)\Eidos Interactive\Beach Life"
 GAME = r"C:\Games\Beach Life"
 ISO = r"D:\Downloads\Beachlife.iso"
 VERSION = steps.REMASTER_VERSION
-
-MADE = {"resolution": "1920x1080", "controls": True, "cursors": True,
-        "wrapper": True, "multicore": True, "hud_scale": "auto",
-        "display_filter": "smooth", "target": "windows"}
+PRISTINE = ROOT.parent / "BeachLife-backup.exe"
 
 STATES = ("first-start-nothing", "first-start-found", "disc-chosen",
           "installing", "options-over-ready", "ready", "outdated",
           "failed-update", "refused-restart-admin")
+# The busy shot: this step of the real plan, about a minute left (mockup 3).
+INSTALLING_AT = 40
+# The failed shot: the real plan, failing at this step.
+FAIL_AT = 13
 
 
-# --- the Views classify would give -------------------------------------------
-
-def _made(version):
-    return types.SimpleNamespace(version=version, edition="English",
-                                 options=dict(MADE))
-
-
-def no_game(game):
-    return View(Kind.NO_GAME, "Where is your Beach Life?", "", "none")
-
-
-def original(game):
-    report = preflight.Report(
-        state=preflight.State.FRESH, game_dir=str(game),
-        messages=["Beach Life v1.1, English, original and unmodified."])
-    return View(Kind.ORIGINAL, "Not remastered yet",
-                "Your original files are backed up first, and one click "
-                "puts them back.", "install-remaster", report=report)
-
-
-def ready(game):
-    return View(Kind.READY, "Ready to play",
-                f"Remaster {VERSION} · Game v1.1 English · 1920x1080 · {game}",
-                "play", made=_made(VERSION))
-
-
-def outdated(game):
-    return View(Kind.OUTDATED,
-                f"Remaster 1.1 installed; this launcher has {VERSION}", "",
-                "update", made=_made("1.1"))
-
-
-def refused_unwritable(game):
-    title = ("This folder cannot be written to, so the install would fail "
-             "part way through. Close the game if it is running. "
-             + gui.platforms.current().unwritable_advice())
-    report = preflight.Report(state=preflight.State.NOT_WRITABLE,
-                              game_dir=str(game), messages=[title])
-    return View(Kind.REFUSED, title, "", "restart-elevated", report=report)
-
-
-def disc_ready(disc, target, payload):
-    return View(Kind.DISC_READY, "Ready to install",
-                "The game is unpacked from your disc image and checked file "
-                "by file, then remastered.", "install",
-                facts={"disc": "Beach Life, English disc", "needs_gb": 1.2,
-                       "target": str(target)})
-
-
-# --- stand-ins -----------------------------------------------------------------
+# --- stand-ins, undone after each shot ---------------------------------------
 
 class Patches:
     """setattr with undo, so each state starts from the real modules."""
@@ -127,26 +90,99 @@ def _platform(found, data):
     return fake
 
 
-class FakeRunner:
-    """runner.install: reports steps up to `stop` of `n`, then waits on the
-    gate (the installing shot) or fails (the failed shot)."""
+# --- real game folders ------------------------------------------------------------
 
-    def __init__(self, stop, n=52, label="Building the 1.25x HUD", fail=False):
-        self.stop, self.n, self.label, self.fail = stop, n, label, fail
-        self.gate = threading.Event()
+def make_game(root, display):
+    """A folder preflight accepts (the pristine exe, the data it checks),
+    at `root` plus the display path without its drive, so a folder shown
+    under Program Files is one there too (preflight's advisory)."""
+    if not PRISTINE.is_file():
+        raise SystemExit(f"needs {PRISTINE} to build the shots' game folders")
+    game = Path(root) / display.split(":", 1)[-1].lstrip("\\/")
+    for sub in ("Screens", "Fonts", "Sprites", "Script/GUI"):
+        (game / "Data" / sub).mkdir(parents=True, exist_ok=True)
+    (game / "Data" / "text_uk.ble").write_bytes(b"text")
+    (game / "Data" / "Sprites" / "BLSprite.hdr").write_bytes(b"hdr")
+    (game / "Data" / "Sprites" / "BLSprite.dat").write_bytes(b"dat")
+    shutil.copy2(PRISTINE, game / preflight.EXE_NAME)
+    (game / "BeachLife.ini").write_bytes(
+        b"[Video]\r\nResWidth=1920\r\nResHeight=1080\r\n")
+    return game
+
+
+def remaster(game, payload, version=VERSION):
+    """The real runner's install with the plan emptied: the backup, the
+    pristine copy and the manifest a remastered folder has."""
+    p = Patches()
+    p.set(steps, "build", lambda *a, **k: [])
+    p.set(runner, "_clear_radar_cache", lambda *a: None)
+    try:
+        if not runner.install(game, payload, steps.Options(), lambda m: None,
+                              lambda *a: None):
+            raise RuntimeError(f"could not prepare {game}")
+    finally:
+        p.undo()
+    if version != VERSION:
+        made = manifest.read(game)
+        made.version = version
+        manifest.write(game, made)
+
+
+def real_plan(game, payload):
+    """The labels of the real install plan for this folder."""
+    return [s.label for s in steps.build(game, payload, steps.Options(),
+                                         edition=editions.ENGLISH)]
+
+
+def shown(view, game, display):
+    """`view` as the window shows it for the folder at `display`."""
+    if view.detail and str(game) in view.detail:
+        view = dataclasses.replace(
+            view, detail=view.detail.replace(str(game), display))
+    return view
+
+
+class BusyRunner:
+    """runner.install for the busy shot: once `go` is set (the run's clock
+    started), the real plan's labels up to INSTALLING_AT, then it waits on
+    the gate."""
+
+    def __init__(self, labels):
+        self.labels = labels
+        self.go, self.gate = threading.Event(), threading.Event()
 
     def install(self, game, payload, options, log, progress, on_refused=None):
-        log(f"Installing the remaster into {game}")
-        for i in range(1, self.stop + 1):
-            progress(i, self.n, self.label if i == self.stop else f"Step {i}")
-        if self.fail:
-            log("Patching BeachLife.exe …")
-            log("ERROR: the HUD build failed: tool exited with status 1")
-            log("Rolling back: restoring the original files …")
-            log("Rolled back. The game is the original again.")
-            return False
+        self.go.wait(60)
+        for i, label in enumerate(self.labels[:INSTALLING_AT], 1):
+            log(f"[{i}/{len(self.labels)}] {label}")
+            progress(i, len(self.labels), label)
         self.gate.wait(60)
         return True
+
+
+def failing_install(game, display, labels):
+    """The real runner.install on the shot's folder, its plan the real
+    labels with step FAIL_AT failing as a tool does (run_tool's words)."""
+    real = runner.install
+
+    def fail():
+        raise RuntimeError("make_islands.py returned 1")
+
+    def plan(*a, **k):
+        return [steps.Step(label, fail if i == FAIL_AT else (lambda: None))
+                for i, label in enumerate(labels, 1)]
+
+    def install(_game, payload, options, log, progress, on_refused=None):
+        p = Patches()
+        p.set(steps, "build", plan)
+        p.set(runner, "_clear_radar_cache", lambda *a: None)
+        try:
+            return real(game, payload, options,
+                        lambda m: log(m.replace(str(game), display)),
+                        progress, on_refused=on_refused)
+        finally:
+            p.undo()
+    return install
 
 
 # --- one state ---------------------------------------------------------------------
@@ -167,7 +203,7 @@ class Shot:
         self.pump(lambda: not self.win.refreshing)
         return self.win
 
-    def pump(self, until, timeout=10.0):
+    def pump(self, until, timeout=20.0):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             self.root.update()
@@ -193,47 +229,75 @@ class Shot:
 
     def close(self):
         if self.win is not None:
-            self.win.busy = False
+            self.win.busy = self.win.playing = False
             self.win.on_close()
+
+
+class _Disc:
+    """A disc source that is never read (the recognition is stood in)."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 def take(name, out_path, scale, master):
     p = Patches()
-    data = Path(tempfile.mkdtemp(prefix="blr-shots-"))
-    found = {"first-start-nothing": None, "disc-chosen": None}.get(name, FOUND)
+    work = Path(tempfile.mkdtemp(prefix="blr-shots-"))
+    data = work / "data"
+    payload = cli.default_payload_dir()
+    display = {"first-start-nothing": None, "disc-chosen": None}.get(
+        name, FOUND)
     if name in ("options-over-ready", "ready", "outdated", "failed-update"):
-        found = GAME
-    table = {"first-start-nothing": no_game, "first-start-found": original,
-             "disc-chosen": no_game, "installing": original,
-             "options-over-ready": ready, "ready": ready,
-             "outdated": outdated, "failed-update": outdated,
-             "refused-restart-admin": refused_unwritable}
-    view = table[name]
-    p.set(gui.platforms, "current", lambda fake=_platform(found, data): fake)
-    p.set(gui.launcher_state, "classify",
-          lambda game: view(game) if game else no_game(game))
-    p.set(gui.launcher_state, "check_disc", disc_ready)
-    p.set(gui.launcher_state, "check_run",
-          lambda kind, game_dir, target=None: None)
-    p.set(gui, "_is_dir", lambda path: bool(path))
-    p.set(gui, "_scale_for", lambda root, area: scale)
-    runner = None
-    if name == "installing":
-        runner = FakeRunner(41)
-    elif name == "failed-update":
-        runner = FakeRunner(13, label="Step 13", fail=True)
-    if runner is not None:
-        p.set(gui.runner, "install", runner.install)
+        display = GAME
+    busy = None
     shot = Shot(master)
     try:
+        game = make_game(work / "games", display) if display else None
+        if name in ("options-over-ready", "ready"):
+            remaster(game, payload)
+        elif name in ("outdated", "failed-update"):
+            remaster(game, payload, version="1.1")
+        if name == "refused-restart-admin":
+            p.set(preflight, "writable", lambda folder: False)
+        real_classify = launcher_state.classify
+        p.set(gui.platforms, "current",
+              lambda fake=_platform(display, data): fake)
+        p.set(gui.launcher_state, "classify",
+              lambda g: shown(real_classify(game), game, display)
+              if g and game else real_classify(None))
+        # the disc: the real check against the payload's manifest; only
+        # the image itself is stood in
+        p.set(launcher_state.disc, "open_source", lambda path: _Disc())
+        p.set(launcher_state.disc, "recognise",
+              lambda source, known: disc.DiscReport(True, [known.title]))
+        p.set(gui, "_is_dir", lambda path: bool(path))
+        p.set(gui, "_scale_for", lambda root, area: scale)
+        if name == "installing":
+            busy = BusyRunner(real_plan(game, payload))
+            p.set(gui.runner, "install", busy.install)
+        elif name == "failed-update":
+            p.set(gui.runner, "install",
+                  failing_install(game, display, real_plan(game, payload)))
+        # the run's real pre-check, on the shot's folder (the window passes
+        # the path it shows)
+        real_check = launcher_state.check_run
+        p.set(gui.launcher_state, "check_run",
+              lambda kind, g, target=None: real_check(kind, game,
+                                                      target=target))
         win = shot.open()
         if name == "disc-chosen":
             win.set_disc(ISO)
             shot.pump(lambda: not win.refreshing)
         elif name == "installing":
             win.named["main"].invoke()
-            shot.now[0] = 205.0                    # the ETA's pace: ~1 min left
-            shot.pump(lambda: win.step_count_id is not None and "41" in
+            shot.pump(lambda: win.busy)       # the run's clock starts at 0
+            shot.now[0] = 440.0               # the pace: about a minute left
+            busy.go.set()
+            shot.pump(lambda: win.step_count_id is not None and
+                      f"step {INSTALLING_AT} " in
                       win.canvas.itemcget(win.step_count_id, "text"))
         elif name == "failed-update":
             win.named["main"].invoke()
@@ -242,10 +306,12 @@ def take(name, out_path, scale, master):
             win.show_panel("options")
         size = shot.grab(out_path)
     finally:
-        if runner is not None:
-            runner.gate.set()
+        if busy is not None:
+            busy.go.set()
+            busy.gate.set()
         shot.close()
         p.undo()
+        shutil.rmtree(work, ignore_errors=True)
     return size
 
 
