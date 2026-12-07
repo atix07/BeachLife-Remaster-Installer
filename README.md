@@ -10,7 +10,9 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 
 <br>
 
-<a href="https://github.com/atix07/BeachLife-Remaster-Installer/releases/latest"><img src="https://img.shields.io/badge/Download-Windows_installer-2ea44f?style=for-the-badge&logo=github&logoColor=white" alt="Download the installer" height="40"></a>
+<a href="https://github.com/atix07/BeachLife-Remaster-Installer/releases/latest"><img src="https://img.shields.io/badge/Download-Windows-2ea44f?style=for-the-badge&logo=github&logoColor=white" alt="Download the launcher for Windows" height="40"></a>
+&nbsp;
+<a href="https://github.com/atix07/BeachLife-Remaster-Installer/releases/latest"><img src="https://img.shields.io/badge/Download-Linux_(experimental)-8a8a8a?style=for-the-badge&logo=linux&logoColor=white" alt="Download the launcher for Linux (experimental)" height="40"></a>
 &nbsp;
 <a href="https://beachlife-remaster.netlify.app/"><img src="https://img.shields.io/badge/See_it-Screenshots-0a84ff?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Screenshots and before/after pictures" height="40"></a>
 
@@ -19,6 +21,7 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 <img src="https://img.shields.io/github/v/release/atix07/BeachLife-Remaster-Installer?style=flat-square&label=latest&color=ff7a59" alt="Latest release">
 <img src="https://img.shields.io/github/downloads/atix07/BeachLife-Remaster-Installer/total?style=flat-square&label=downloads&color=2ea44f" alt="Downloads">
 <img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square&logo=windows&logoColor=white" alt="Windows">
+<img src="https://img.shields.io/badge/platform-Linux_(experimental)-8a8a8a?style=flat-square&logo=linux&logoColor=white" alt="Linux (experimental)">
 <img src="https://img.shields.io/badge/languages-EN_FR_IT_DE_ES_PL-f4b400?style=flat-square" alt="Six languages">
 <img src="https://img.shields.io/github/license/atix07/BeachLife-Remaster-Installer?style=flat-square&color=8250df" alt="MIT licence">
 
@@ -92,7 +95,7 @@ can see where your resort ends.
 ### 🧭 A HUD that fits your screen <sup>new in 1.2</sup>
 The in-game toolbar, panels and text grow with your resolution: **1.25×** at
 1920×1080 and **1.75×** at 2560×1440. Prefer it smaller? Pick a size in the
-installer.
+launcher.
 
 </td>
 </tr>
@@ -103,7 +106,7 @@ installer.
 The game's software drawing now runs on several CPU cores, **2 to 3x faster
 at 1440p** (measured: 2.5x by day, 2.9x at night, 3.1x in the heat haze, at
 the widest zoom). Switch it off, or pick a thread count, in
-`BeachLifeRender.ini`, or untick it in the installer.
+`BeachLifeRender.ini`, or untick it in the launcher.
 
 </td>
 <td valign="top">
@@ -141,6 +144,7 @@ the widest zoom). Switch it off, or pick a thread count, in
 | 🏝️ **The game** | _Beach Life_ / _Virtual Resort: Spring Break_ **version 1.1**, installed. Any language: English, French, Italian, German, Spanish or Polish |
 | 🔖 **Version 1.1** | Beach Life v1.1 is required; a v1.0 game needs the official 1.1 patch first. |
 | 🪟 **Windows** | That's all. No Python, no extra downloads — everything is in the zip |
+| 🐧 **Or Linux** | Experimental, see [Linux](#-linux-experimental) below. Wine 10.0 or newer, which the launcher can download for you |
 | ⏱️ **Five minutes** | Most of it is a one-time backup of the game's sprite file |
 
 > **Don't have the game?** It's abandonware. The
@@ -170,15 +174,24 @@ That's it — press **PLAY**. 🎉 From then on, start the game from the launche
 game is ready, starts it, and offers **UPDATE** when you run a newer
 launcher. Your saves and your in-game settings are kept.
 
+**Check your download.** The files on the release page have these md5 sums
+(`certutil -hashfile <file> MD5` on Windows, `md5sum <file>` on Linux):
+
+| file | md5 |
+| --- | --- |
+| `Beach-Life-Remaster-Installer.zip` (Windows) | `<md5 after the build>` |
+| `Beach-Life-Remaster-Linux.tar.gz` (Linux) | `<md5 after the build>` |
+
 > 🛟 **Your files are safe.** Everything is backed up before a single change is
 > made, and if anything goes wrong it is all put back automatically, and the
 > launcher says so. You can install as often as you like; it always starts from
 > your original files.
 
-**No installed game, only the disc?** The command-line installer can build the
-game from your own Beach Life disc (an .iso image, or the folder or drive that
-holds the disc's files):
-`python -m installer.cli --from-disc Beachlife.iso --game-dir C:\Games\BeachLife`.
+**No installed game, only the disc?** The window's disc tile does it (above).
+The command line can too (see **Command line** below): it builds the game from
+your own Beach Life disc (an .iso image, or the folder or drive that holds the
+disc's files):
+`BeachLifeRemaster.exe --from-disc Beachlife.iso --game-dir C:\Games\BeachLife`.
 The folder must not exist yet or be empty; add `--check` to only test the disc.
 
 ## ⌨️ Controls
@@ -198,19 +211,45 @@ Don't want the new keys? Untick **Modern controls** in the launcher's
 
 ## 🐧 Linux (experimental)
 
-The game is a 2002 Windows program; on Linux it runs through Wine. Wine 10.0
-or newer is needed. The installer can fetch its own copy, and it keeps its own
-Wine prefix beside it, so your `~/.wine` is never touched.
+**Experimental: proven in a test environment only.** The launcher has been run
+on Ubuntu 26.04 under WSL, on a private X server, and nowhere else: not on a
+real Linux desktop, not on a real graphics card (so no frame rates), not with
+gamescope, not with sound, not with someone playing by keyboard. It is not
+tested on a Steam Deck and nothing here claims it works there. If you try it,
+[tell me how it went](https://github.com/atix07/BeachLife-Remaster-Installer/issues).
+
+The game is a 2002 Windows program; on Linux it runs through Wine. The same
+launcher window opens:
+
+1. **[Download the Linux launcher](https://github.com/atix07/BeachLife-Remaster-Installer/releases/latest)**
+   (`Beach-Life-Remaster-Linux.tar.gz`), unpack it anywhere, and run
+   `BeachLifeRemaster` from the unpacked folder. It is built on Ubuntu 22.04,
+   so it needs a distribution with glibc 2.35 or newer and an X11 or XWayland
+   display.
+2. Install from your disc image or from a game folder, as on Windows. Without
+   a choice the game goes in `~/Games/beach-life`.
+3. **Wine 10.0 or newer is needed.** The launcher uses a `wine` on your `PATH`
+   if it is new enough. Otherwise the dock offers **DOWNLOAD WINE** (about
+   70 MB, the pinned build, checked before it is used). It is fetched only when
+   you press that button, and the launcher keeps its own Wine prefix: your
+   `~/.wine` is never read or written.
+4. Press **PLAY**. The first start makes the prefix and can take a few minutes.
+
+The launcher writes an application-menu entry (**Beach Life Remaster**) and
+follows the folder if you move it; **Game files** has **Remove menu entry**.
+Its settings are in `$XDG_CONFIG_HOME/beachlife-remaster/` and its Wine, prefix
+and logs in `$XDG_DATA_HOME/beachlife-remaster/` (`~/.config` and
+`~/.local/share` when those are unset). Nothing runs as root.
+
+On a screen smaller than 1920x1080 the game needs **gamescope**, which you
+install yourself: the dock says "This screen needs gamescope" and the link
+beside it shows the commands. The command line works too, with the same steps:
 
 ```
 python -m installer.cli --from-disc /path/to/Beachlife.iso    # install from your disc
-python -m installer.cli --get-wine                            # download Wine (69 MB)
+python -m installer.cli --get-wine                            # download Wine (about 70 MB)
 python -m installer.cli --play                                # start the game
 ```
-
-Without `--game-dir` the game lives in `~/Games/beach-life`. On a screen
-smaller than 1920x1080 the game starts through gamescope, which you install
-yourself (a Steam Deck already has it).
 
 ## ↩️ How to uninstall
 
@@ -237,8 +276,9 @@ The installer isn't code-signed (that costs money). Click **More info** →
 
 Some scanners flag _any_ app packaged with PyInstaller, because some malware is
 packaged the same way. You don't have to just trust me: all of the code is in
-this repository, MIT licensed and unobfuscated, and the installer prints every
-single thing it does as it runs. It never uses the internet.
+this repository, MIT licensed and unobfuscated, and the launcher prints every
+single thing it does as it runs. On Windows it never uses the internet. On
+Linux it connects only when you press **DOWNLOAD WINE**.
 
 </details>
 
@@ -392,11 +432,16 @@ output — and the right thing to attach to a bug report.
 
 ```
 pip install -r requirements-dev.txt
-python -m pytest                                    # about 1300 tests
+python -m pytest                                    # about 3600 tests
 python tools/build_payload.py
 python -m PyInstaller --clean --noconfirm BeachLifeRemaster.spec
 python tools/build_release.py                       # prints the md5 to publish
 ```
+
+`build_release.py` writes `dist/Beach-Life-Remaster-Installer.zip` on Windows
+and `dist/Beach-Life-Remaster-Linux.tar.gz` on Linux, each from that system's
+own PyInstaller build. Build the Linux one on an older distribution (Ubuntu
+22.04) so it runs on the newer ones.
 
 **No copy of the game is needed.** Everything that ships is committed here: the
 remastered screens in `assets/`, the script patches in `installer/data/ble/`,
@@ -409,7 +454,7 @@ scripts/     the toolchain -- these do the actual work, driven unmodified
 tools/       build the payload, author the script patches, cut a release
 assets/      what ships: 21 screens, 2 charts, ddraw.dll, 2 ini files
 docs/        the pictures on this page
-tests/       about 1300 fast, 13 slow (`-m slow`)
+tests/       about 3600 fast, 13 slow (`-m slow`)
 ```
 
 Three things in this build are load-bearing and should not be tidied away:
