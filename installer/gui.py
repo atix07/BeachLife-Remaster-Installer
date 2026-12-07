@@ -2251,9 +2251,11 @@ class LauncherWindow:
         self._redraw()
 
     def on_close(self):
-        if self.busy:
+        if self.busy or self.playing:
             # Closing now would kill a half-done install; the runner's
-            # rollback needs this process alive.
+            # rollback needs this process alive. While the game starts, the
+            # start would go on with no window left to say what came of it
+            # (a start closes the window itself).
             self.root.bell()
             return
         if self._after is not None:

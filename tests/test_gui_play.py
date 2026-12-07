@@ -157,6 +157,45 @@ def test_a_second_click_while_starting_is_ignored(make, views, fake):
     assert len(fake.checks) == 1 and len(fake.starts) == 1
 
 
+@pytest.mark.parametrize("kind", ["repair", "update", "uninstall", "apply",
+                                  "apply-reinstall", "install"])
+def test_no_run_starts_while_the_game_is_starting(make, views, fake,
+                                                  monkeypatch, kind):
+    """M9: Game files stays reachable during "Starting Beach Life…"; a
+    Repair must not start beside the game start (on Linux that can last a
+    minute)."""
+    win = window(make, views, fake)
+    checked = []
+    monkeypatch.setattr(gui.launcher_state, "check_run",
+                        lambda *a, **k: checked.append(a))
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    win.can_restore = True
+    fake.gate = threading.Event()
+    win.play()
+    assert wait_until(win, lambda: fake.starts)
+    win.run(kind, gui.steps.Options())
+    time.sleep(0.1)
+    win.process_messages()
+    assert checked == [] and not win.busy and not win.prechecking
+    fake.gate.set()
+    assert wait_until(win, lambda: not win.root.winfo_exists())
+
+
+def test_closing_while_the_game_starts_is_refused(make, views, fake):
+    """Task 12's minor: closing mid-start still started the game, with no
+    window to say what came of it."""
+    win = window(make, views, fake)
+    fake.gate = threading.Event()
+    bells = []
+    win.root.bell = lambda *a: bells.append(1)
+    win.play()
+    assert wait_until(win, lambda: fake.starts)
+    win.on_close()
+    assert win.root.winfo_exists() and bells == [1]
+    fake.gate.set()
+    assert wait_until(win, lambda: not win.root.winfo_exists())
+
+
 def test_a_refresh_while_starting_does_not_redraw_the_old_dock(make, views, fake):
     win = window(make, views, fake)
     fake.gate = threading.Event()
