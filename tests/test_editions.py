@@ -261,6 +261,9 @@ def test_preflight_accepts_a_localised_game_whose_scripts_match(tmp_path):
     assert r.state is preflight.State.FRESH, r.messages
     assert r.edition == "German"
     assert any("German edition" in m for m in r.messages)
+    # the window shows it beside the state (M5), not only in Details
+    assert any("German edition" in a for a in r.advisories)
+    assert r.reason == "Beach Life v1.1, original and unmodified."
 
     # ...and one whose layout differs is refused, naming the file.
     menu = gui / "MainMenu_ger.ble"

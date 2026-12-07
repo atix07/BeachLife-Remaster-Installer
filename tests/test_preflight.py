@@ -409,6 +409,24 @@ def test_the_reason_of_a_good_folder_is_its_first_line(tmp_path,
     assert preflight.Report(preflight.State.FRESH, "x").reason == ""
 
 
+def test_the_advisories_are_kept_apart(tmp_path, pristine_bytes, monkeypatch):
+    """M5: the warnings the window shows beside the state, not only in
+    Details: low disk space first, then the Program Files note."""
+    game = make_game_dir(tmp_path, pristine_bytes, name="Program Files")
+    monkeypatch.setattr(preflight, "free_space", lambda path: 10 ** 8)
+    r = preflight.check(game)
+    assert r.ok
+    assert len(r.advisories) == 2
+    assert r.advisories[0].startswith("Only 0.1 GB free on this drive")
+    assert "VirtualStore" in r.advisories[1]
+    assert all(a in r.messages for a in r.advisories)
+    assert r.reason == "Beach Life v1.1, original and unmodified."
+
+
+def test_a_plain_folder_has_no_advisories(tmp_path, pristine_bytes):
+    assert preflight.check(make_game_dir(tmp_path, pristine_bytes)).advisories == []
+
+
 def test_writable_probes_the_folder(tmp_path):
     folder = tmp_path / "game"
     folder.mkdir()

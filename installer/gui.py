@@ -104,6 +104,7 @@ TILE_BUTTON_H, TILE_BUTTON_GAP = 34, 9  # as rendered in mockups 1-2
 TILE_WHITE = 0.85
 TILE_TEXT = "#3d5a7d"          # .tile small
 TILE_OK = "#1f8a4d"            # .tile .ok
+TILE_WARN = "#9a5b00"          # preflight's warnings: an amber that reads
 # box-shadow: 0 .6cqw 2cqw rgba(0,40,90,.25)
 TILE_SHADOW_ALPHA = 0.25
 # .chip { left: 3.4cqw; top: 3.2cqw; padding: .8cqw 2.2cqw .8cqw 1.2cqw;
@@ -1470,7 +1471,16 @@ class LauncherWindow:
             if line:
                 self._line(0, k, start if k == 0 else left, line,
                            self.body_font, TILE_TEXT, tag)
-        self._paragraph(0, len(path), message, tag)
+        used = len(path) + self._paragraph(0, len(path), message, tag)
+        # preflight's warnings (low disk space, Program Files, a localised
+        # edition), in amber, while there is room; all of them are in
+        # Details too.
+        _, y0, _, bottom = self._tile_inner(0)
+        room = int((bottom - (y0 + TILE_BODY_Y)) // TILE_LINE)
+        for advice in (v.report.advisories if v.report is not None else []):
+            if used >= room:
+                break
+            used += self._paragraph(0, used, advice, tag, fill=TILE_WARN)
         self._tile_button(0, CHOOSE_OTHER_FOLDER, self.browse, "folder-choose")
 
     def _disc_tile(self):

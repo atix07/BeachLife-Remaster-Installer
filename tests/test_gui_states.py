@@ -431,6 +431,41 @@ def test_the_left_tile_when_the_game_is_found(make, views, platform):
     assert label(win, "folder-choose") == "Choose another folder…"
 
 
+LOW_DISK = ("Only 0.3 GB free on this drive; about 0.6 GB is needed, mostly "
+            "for a one-time backup of the sprite archive.")
+
+
+def test_the_left_tile_shows_preflights_advisories(make, views, platform):
+    """M5: low disk space (and the other warnings) on the tile, in amber,
+    under the state's line, not only in Details."""
+    platform.found = Path(TARGET)
+    view = original(TARGET)
+    view.report.advisories = [LOW_DISK]
+    view.report.messages.append(LOW_DISK)
+    views[TARGET] = view
+    win = make("")
+    text = tile_text(win, "folder")
+    assert "original and unmodified." in text
+    assert "Only 0.3 GB free on this drive" in text
+    c = win.canvas
+    warn = [i for i in c.find_withtag("tile-folder") if c.type(i) == "text"
+            and c.itemcget(i, "text").startswith("Only 0.3 GB")]
+    assert warn and c.itemcget(warn[0], "fill") == gui.TILE_WARN
+    _inside(win, c.find_withtag("tile-folder"), win.box(gui.TILES[0]))
+
+
+def test_advisories_give_way_when_the_tile_is_full(make, views, platform):
+    """A long path and a long line leave no room: the advisories stay in
+    Details, and nothing spills out of the tile."""
+    platform.found = Path(LONG)
+    view = original(LONG, message="x " * 120)
+    view.report.advisories = [LOW_DISK] * 3
+    views[LONG] = view
+    win = make("")
+    _inside(win, win.canvas.find_withtag("tile-folder"),
+            win.box(gui.TILES[0]))
+
+
 def test_the_left_tile_when_nothing_is_found(make):
     win = make("")
     assert tile_text(win, "folder") == "The game is installed" + NOT_FOUND

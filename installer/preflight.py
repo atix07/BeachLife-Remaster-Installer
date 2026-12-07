@@ -101,6 +101,9 @@ class Report:
     # which is NOT messages[0]: that is still the state's own line ("Beach
     # Life v1.1, original and unmodified.").
     refusal: str = ""
+    # The warnings that do not refuse (low disk space, Program Files, a
+    # localised edition's note), most important first; also in `messages`.
+    advisories: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -442,6 +445,7 @@ def _advisories(game_dir: Path, r: Report) -> None:
             f"Only {free / 1e9:.1f} GB free on this drive; about "
             f"{needed / 1e9:.1f} GB is needed, mostly for a one-time backup "
             f"of the sprite archive.")
+        r.advisories.append(r.messages[-1])
 
     if not writable(game_dir):
         r.state = State.NOT_WRITABLE
@@ -456,6 +460,7 @@ def _advisories(game_dir: Path, r: Report) -> None:
             "The game is under Program Files. Windows may silently redirect "
             "changes to VirtualStore, which makes an install look like it "
             "worked when it did not. Moving the game elsewhere avoids this.")
+        r.advisories.append(r.messages[-1])
 
 
 def check(game_dir, patch_dir=None) -> Report:
@@ -518,6 +523,7 @@ def check(game_dir, patch_dir=None) -> Report:
             f"{edition.name} edition ({evidence}): its menu scripts match, so "
             f"the remastered menus keep the {edition.name} buttons and text."))
         r.messages[2:2] = notes
+        r.advisories += [r.messages[1]] + list(notes)
     return r
 
 
