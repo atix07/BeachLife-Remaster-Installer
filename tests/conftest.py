@@ -68,3 +68,12 @@ def tk_root():
     root.withdraw()
     yield root
     root.destroy()
+
+
+@pytest.fixture(scope="session")
+def render_lib(tmp_path_factory):
+    """The fast-render x64 test library (`render_lib.py`), built ONCE per
+    session for every test module, with its worker pool started. Skips
+    without MSVC."""
+    from render_lib import build_render_lib
+    return build_render_lib(tmp_path_factory.mktemp("render_test_lib"))

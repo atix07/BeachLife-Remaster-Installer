@@ -32,7 +32,9 @@ have to be seeded before it could work at all. Copying finished files is
 smaller, faster and has fewer ways to go wrong. The two `scenarioscreen`
 PNGs still ship, because `make_islands.py` cuts the island frames from them.
 """
+import re
 import shutil
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -71,6 +73,10 @@ class Options:
     hud_scale: str | None = None
     # DDrawCompat's DisplayFilter: a DISPLAY_FILTERS key.
     display_filter: str = "smooth"
+    # BeachLifeRender.dll (the multi-core software renderer) and DDrawCompat's
+    # `CpuAffinity = app`. Off is exactly the single-core setup the remaster
+    # shipped before.
+    multicore: bool = True
 
 
 # HudScale is a CEILING on the tier the resolution picks (1x below 1920x1080,
@@ -134,12 +140,22 @@ def build(game_dir, payload_dir, options, log=None,
         "--wide-zoom",
         # the in-game HUD at 1.25x / 1.75x; needs the tier files built below
         "--hud-scale",
+        # the renderer's loader stub; harmless with no DLL beside the exe
+        "--fast-render",
     ]
     if options.cursors:
         patch_argv += ["--cursors", str(CURSOR_SIZE)]
     if options.controls:
         patch_argv += ["--controls"]
     tool("Patching the game executable", "patch_beachlife.py", patch_argv)
+    # Beside the exe; the patched exe looks for it at start-up and runs
+    # its original code when it is not there.
+    if options.multicore:
+        action("Installing the multi-core renderer",
+               _renderer_installer(game_dir, payload_dir))
+    else:
+        # Off means no DLL beside the exe, whatever an earlier install left.
+        action("Removing any old renderer files", _renderer_remover(game_dir))
 
     # The binary slots, these labels and DDrawCompat's SupportedResolutions
     # must all agree or a mode is listed but dead.
@@ -326,6 +342,67 @@ def _island_art_copier(game_dir, payload_dir):
     return run
 
 
+RENDERER_FILES = ("BeachLifeRender.dll", "BeachLifeRender.ini")
+
+
+def _renderer_installer(game_dir, payload_dir):
+    """BeachLifeRender.dll always; its INI only when absent. The step itself
+    never overwrites an INI already in the folder, but a full (re)install
+    restores the backup first, which removes the INI, so after an install it
+    is always the shipped default."""
+    def run():
+        src = Path(payload_dir) / "render"
+        dst = Path(game_dir)
+        for name in RENDERER_FILES:
+            if not (src / name).is_file():
+                raise FileNotFoundError(f"missing renderer file: {src / name}")
+        shutil.copy2(src / "BeachLifeRender.dll", dst / "BeachLifeRender.dll")
+        if not (dst / "BeachLifeRender.ini").exists():
+            shutil.copy2(src / "BeachLifeRender.ini",
+                         dst / "BeachLifeRender.ini")
+    return run
+
+
+def _renderer_remover(game_dir):
+    """Delete a renderer DLL and INI left in the folder (missing is fine)."""
+    def run():
+        for name in RENDERER_FILES:
+            (Path(game_dir) / name).unlink(missing_ok=True)
+    return run
+
+
+def read_multicore(game_dir) -> bool:
+    """The multi-core tick box's starting state for this game folder.
+
+    Unticked only when the folder's BeachLife.exe is a fast-render build (it
+    has a `.fastr` section) and BeachLifeRender.dll is not beside it: an
+    install with the option off. Ticked in every other case: a stock game, a
+    v1.2 install (no `.fastr`), an install with the DLL, or an exe that
+    cannot be read.
+    """
+    game_dir = Path(game_dir)
+    if (game_dir / "BeachLifeRender.dll").exists():
+        return True
+    return ".fastr" not in _pe_section_names(game_dir / "BeachLife.exe")
+
+
+def _pe_section_names(exe) -> list[str]:
+    """The section names in a PE file's header; [] when it cannot be read."""
+    try:
+        with open(exe, "rb") as f:
+            head = f.read(0x1000)
+        pe = struct.unpack_from("<I", head, 0x3C)[0]
+        if head[pe:pe + 4] != b"PE\0\0":
+            return []
+        count, opt_size = struct.unpack_from("<H12xH", head, pe + 6)
+        table = pe + 24 + opt_size
+        return [head[table + 40 * i:table + 40 * i + 8].rstrip(b"\0")
+                .decode("latin-1") for i in range(count)
+                if table + 40 * (i + 1) <= len(head)]
+    except (OSError, struct.error):
+        return []
+
+
 def _config_writer(game_dir, payload_dir, options, edition=ENGLISH):
     def run():
         game_dir_p, payload = Path(game_dir), Path(payload_dir)
@@ -351,6 +428,8 @@ def _config_writer(game_dir, payload_dir, options, edition=ENGLISH):
         if options.display_filter != "smooth":
             set_display_filter(game_dir_p / "DDrawCompat-BeachLife.ini",
                                options.display_filter)
+        set_cpu_affinity(game_dir_p / "DDrawCompat-BeachLife.ini",
+                         options.multicore)
     return run
 
 
@@ -482,6 +561,32 @@ def set_display_filter(ini_path, key: str) -> None:
     cr = b"\r" if lines[i].endswith(b"\r") else b""
     lines[i] = f"DisplayFilter = {value}".encode("ascii") + cr
     path.write_bytes(b"\n".join(lines))
+
+
+def set_cpu_affinity(ini_path, multicore: bool) -> None:
+    """Make the DDrawCompat ini's uncommented `CpuAffinity` lines exactly
+    one `CpuAffinity = app` (multicore) or none. DDrawCompat's default pins
+    every thread of the process to one core, the renderer's workers too;
+    `app` leaves that to the game, which pins its own main thread. Comments
+    and every other byte are kept, line endings included."""
+    path = Path(ini_path)
+    lines = path.read_bytes().split(b"\n")
+    cr = b"\r" if any(ln.endswith(b"\r") for ln in lines) else b""
+    kept, placed = [], False
+    for ln in lines:
+        # The key exactly: not `CpuAffinityRotation = ...`.
+        if re.match(rb"[ \t]*CpuAffinity[ \t]*=", ln):
+            if multicore and not placed:
+                kept.append(b"CpuAffinity = app" + cr)
+                placed = True
+            continue
+        kept.append(ln)
+    if multicore and not placed:
+        if kept and kept[-1] == b"":
+            kept[-1:] = [b"CpuAffinity = app" + cr, b""]
+        else:
+            kept.append(b"CpuAffinity = app" + cr)
+    path.write_bytes(b"\n".join(kept))
 
 
 def set_language(ini_path, index) -> None:

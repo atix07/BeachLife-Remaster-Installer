@@ -275,6 +275,22 @@ def test_hud_preselects_from_the_ini(win, tmp_path):
     assert win.hud_scale_var.get() == "Auto"
 
 
+def test_multicore_preselects_from_the_folder(win, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(steps, "read_multicore",
+                        lambda game: calls.append(game) or False)
+    win.run_preflight()
+    assert win.multicore_var.get() is False
+    assert [str(c) for c in calls] == [str(tmp_path)]
+    monkeypatch.setattr(steps, "read_multicore", lambda game: True)
+    win.run_preflight()
+    assert win.multicore_var.get() is True
+    # a quiet re-check keeps what the player picked
+    win.multicore_var.set(False)
+    win.run_preflight(quiet=True)
+    assert win.multicore_var.get() is False
+
+
 def test_scaling_greyed_without_wrapper(win):
     win.show_options()
     win.wrapper_var.set(False)
@@ -428,3 +444,38 @@ def test_the_log_scrolls_back(win):
     assert "line 299" in shown and "line 0\n" not in shown
     win.scroll_log(+400)
     assert "line 0" in win.canvas.itemcget(win.log_text_id, "text")
+
+
+def test_multicore_option_defaults_on_with_its_note(ready):
+    win, seen = ready
+    assert win.multicore_var.get() is True
+    win.show_options()
+    box = win.named["multicore"]
+    assert win.canvas.itemcget(box.text_id, "text") == gui.MULTICORE_LABEL
+    texts = [win.canvas.itemcget(i, "text") for i in win.canvas.find_all()
+             if win.canvas.type(i) == "text"]
+    assert gui.MULTICORE_NOTE in texts
+    win.install()
+    assert pump(win, lambda: win.screen == "done")
+    assert seen["options"].multicore is True
+
+    win.show_options()
+    win.named["multicore"].invoke()
+    assert win.multicore_var.get() is False
+    win.install()
+    assert pump(win, lambda: win.screen == "done")
+    assert seen["options"].multicore is False
+
+
+def test_the_options_rows_fit_above_back(win):
+    """The fourth tick box and its note end above the BACK row, and the
+    note sits clear of the SCALING note above the rows."""
+    win.show_options()
+    texts = {win.canvas.itemcget(i, "text"): i for i in win.canvas.find_all()
+             if win.canvas.type(i) == "text"}
+    note = win.canvas.bbox(texts[gui.MULTICORE_NOTE])
+    scaling = win.canvas.bbox(texts[gui.SCALING_NOTE])
+    first = win.canvas.bbox(win.named["controls"].text_id)
+    back = win.canvas.bbox(win.named["BACK"].text_id)
+    assert scaling[3] <= first[1]
+    assert note[3] <= back[1]

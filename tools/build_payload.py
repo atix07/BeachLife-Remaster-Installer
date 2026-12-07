@@ -15,6 +15,7 @@ Run from the installer root (the folder this repo's `.git` lives in):
                     make_islands.py cuts the twelve island frames out of
     wrapper/        ddraw.dll and DDrawCompat's ISC licence
     config/         both .ini files
+    render/         BeachLifeRender.dll and its ini (refused when stale)
 
 Everything comes from `assets/` and `installer/data/`, both committed, so
 this repo builds a release **without a copy of the game present**. That is
@@ -50,6 +51,9 @@ SCREEN_SRC = os.path.join(ASSETS, "screens")
 ISLAND_SRC = os.path.join(ASSETS, "islands")
 CONFIG_SRC = os.path.join(ASSETS, "config")
 WRAPPER_DLL = os.path.join(ASSETS, "ddraw.dll")
+
+RENDER_SRC = os.path.join(ASSETS, "render")
+RENDER_FILES = ["BeachLifeRender.dll", "BeachLifeRender.ini"]
 
 ISLAND_ART = ["scenarioscreen_lit.png", "scenarioscreen_faded.png"]
 CONFIG_FILES = ["DDrawCompat-BeachLife.ini", "BeachLife.ini"]
@@ -114,10 +118,28 @@ def refresh_assets(game_dir):
                                     "BeachLife.ini"))):
         if os.path.isfile(src):
             shutil.copy2(src, os.path.join(CONFIG_SRC, name))
+    # The shipped ini never carries `CpuAffinity`: the installer adds it for
+    # the multi-core option, and a dev game root may hold it already.
+    shipped_ini = os.path.join(CONFIG_SRC, "DDrawCompat-BeachLife.ini")
+    if os.path.isfile(shipped_ini):
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
+        from installer import steps
+        steps.set_cpu_affinity(shipped_ini, False)
     dll = os.path.join(game_dir, "ddraw.dll")
     if os.path.isfile(dll):
         shutil.copy2(dll, WRAPPER_DLL)
     print("  refreshed config and ddraw.dll")
+
+
+def require_fresh_render():
+    """Refuse to bundle a BeachLifeRender.dll that no longer matches
+    native/render (build_render_dll.py --check, hashes only)."""
+    if os.path.join(ROOT, "tools") not in sys.path:
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import build_render_dll
+    if build_render_dll.check() != 0:
+        die("assets/render is stale: run python tools/build_render_dll.py")
 
 
 def required_scripts():
@@ -178,13 +200,16 @@ def main():
         die(f"{BLE_SRC} is empty -- run tools/make_ble_diffs.py first")
 
     missing = [p for p in (SCREEN_SRC, ISLAND_SRC, CONFIG_SRC, WRAPPER_DLL,
-                           LICENCE_SRC) if not os.path.exists(p)]
+                           LICENCE_SRC, RENDER_SRC) if not os.path.exists(p)]
     missing += [os.path.join(ISLAND_SRC, n) for n in ISLAND_ART
                 if not os.path.isfile(os.path.join(ISLAND_SRC, n))]
     missing += [os.path.join(CONFIG_SRC, n) for n in CONFIG_FILES
                 if not os.path.isfile(os.path.join(CONFIG_SRC, n))]
+    missing += [os.path.join(RENDER_SRC, n) for n in RENDER_FILES
+                if not os.path.isfile(os.path.join(RENDER_SRC, n))]
     if missing:
         die("missing inputs:\n  " + "\n  ".join(missing))
+    require_fresh_render()
 
     if a.check:
         print("all inputs present")
@@ -229,6 +254,12 @@ def main():
         shutil.copy2(os.path.join(CONFIG_SRC, name),
                      os.path.join(PAYLOAD, "config", name))
     print(f"  config    {len(CONFIG_FILES)} ini")
+
+    os.makedirs(os.path.join(PAYLOAD, "render"), exist_ok=True)
+    for name in RENDER_FILES:
+        shutil.copy2(os.path.join(RENDER_SRC, name),
+                     os.path.join(PAYLOAD, "render", name))
+    print(f"  render    {len(RENDER_FILES)} files")
 
     total = sum(os.path.getsize(os.path.join(root, f))
                 for root, _, files in os.walk(PAYLOAD) for f in files)
