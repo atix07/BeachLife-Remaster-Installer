@@ -8,9 +8,10 @@ from installer import platforms, steps
 from installer import gui_widgets as W
 from installer.gui_layout import (ABOUT_LINE, ACTS_GAP, ADVANCED,
     APPLY_UNWRITABLE, CONTROLS_LABEL, CURSORS_LABEL, FILE_ROWS, LICENCES,
-    LICENCES_TITLE, MULTICORE_LABEL, OPTIONS_NOTE, PANEL, PANELS, PANEL_PAD_X,
-    PANEL_PAD_Y, PANEL_TITLE_H, PILLS, RESTART_LABEL, ROW_H, SITE_LABEL,
-    SITE_URL, SIZE, SMALL_BUTTON_H, WRAPPER_LABEL, _fit, _is_dir)
+    LICENCES_TITLE, MENU_REMOVED, MENU_ROW, MULTICORE_LABEL, NO_MENU_ENTRY,
+    OPTIONS_NOTE, PANEL, PANELS, PANEL_PAD_X, PANEL_PAD_Y, PANEL_TITLE_H,
+    PILLS, RESTART_LABEL, ROW_H, SITE_LABEL, SITE_URL, SIZE, SMALL_BUTTON_H,
+    TOO_LARGE, ABOUT_LINUX, WRAPPER_LABEL, _fit, _is_dir)
 
 
 class PanelsMixin:
@@ -21,6 +22,7 @@ class PanelsMixin:
             raise ValueError(f"no panel {name!r}; one of {sorted(PANELS)}")
         self.panel = name
         self.apply_refused = False
+        self.files_note = ""
         if name == "options":
             # DDrawCompat off is shown, not hidden under the fold (it is
             # also why Picture scaling is grey).
@@ -30,6 +32,7 @@ class PanelsMixin:
     def close_panel(self):
         self.panel = None
         self.apply_refused = False
+        self.files_note = ""
         self.show_home()
 
     # --- the panel ------------------------------------------------------------
@@ -95,7 +98,8 @@ class PanelsMixin:
         width = self.px(x1 - x0)
         size = self.px(SIZE["row"])
         windows = self._windows()
-        rows = [("resolution", "Resolution", self.res_var, steps.SLOTS),
+        slots, too_large = self._slots_for_screen()
+        rows = [("resolution", "Resolution", self.res_var, slots),
                 ("hud", "HUD size", self.hud_scale_var,
                  list(steps.HUD_SCALES.values()))]
         if windows:
@@ -117,14 +121,33 @@ class PanelsMixin:
                                       var, size=size, width=width))
             self._rule(body, j)
         n = len(rows) + len(ticks)
+        top = body[1] + ROW_H * n + 8
+        if too_large:
+            self._text(x0, top, TOO_LARGE, SIZE["note"], fill=W.AMBER,
+                       anchor="nw", width=width)
+            top += 20
         if self.apply_refused:
             note = f"{APPLY_UNWRITABLE} {self._unwritable_advice()}".strip()
             fill = W.RED
         else:
             note, fill = OPTIONS_NOTE, W.NOTE
-        self._text(x0, body[1] + ROW_H * n + 8, note, SIZE["note"],
+        self._text(x0, top, note, SIZE["note"],
                    fill=fill, anchor="nw", width=width)
         self._sync_scaling()
+
+    def _slots_for_screen(self):
+        """(the resolutions the cycler offers, whether the saved one is
+        too large for the screen). On Linux, with the screen known and no
+        gamescope to scale it, the slots wider or taller than the screen
+        are skipped (the screen was read on the worker: `View.facts`); a
+        saved one among them stays shown. Elsewhere every slot."""
+        facts = self.view.facts if self.view is not None else {}
+        screen = facts.get("screen")
+        if not (self._linux() and screen and not facts.get("gamescope")):
+            return steps.SLOTS, False
+        fits = [s for s in steps.SLOTS if all(
+            int(a) <= b for a, b in zip(s.split("x"), screen))]
+        return fits, self.res_var.get() not in fits
 
     @staticmethod
     def _unwritable_advice():
@@ -155,12 +178,15 @@ class PanelsMixin:
         live = {"repair": self._remastered() and not self.busy,
                 "uninstall": self.can_restore and not self.busy,
                 "open folder": bool(game) and _is_dir(game)}
-        commands = {"repair": lambda: self.run("repair"),
+        linux = self._linux()
+        rows = FILE_ROWS + (MENU_ROW,) if linux else FILE_ROWS
+        commands = {"remove entry": self.remove_menu_entry,
+                    "repair": lambda: self.run("repair"),
                     "uninstall": lambda: self.run("uninstall"),
                     "change folder": self.browse,
                     "open folder": self.open_folder,
                     "show log": self.toggle_details}
-        for i, (name, label) in enumerate(FILE_ROWS):
+        for i, (name, label) in enumerate(rows):
             hint = ""
             if name == "change folder" and game:
                 room = (width - W.text_width(self.canvas, label, size, "normal")
@@ -171,6 +197,27 @@ class PanelsMixin:
                 commands[name], size=size, width=width, hint=hint,
                 enabled=live.get(name, True)))
             self._rule(body, i)
+        if linux:
+            wine = (self.view.facts.get("wine") if self.view is not None
+                    else None)
+            y = body[1] + ROW_H * len(rows) + 14
+            if wine:
+                self._text(x0, y, f"Wine {wine}", SIZE["dock_detail"],
+                           fill=W.MUTED, anchor="nw")
+                y += 22
+            if self.files_note:
+                self._text(x0, y, self.files_note, SIZE["dock_detail"],
+                           fill=W.MUTED, anchor="nw")
+
+    def remove_menu_entry(self):
+        """Linux: remove the menu entry and icon the launcher wrote."""
+        try:
+            removed = platforms.current().remove_shortcut()
+        except Exception as exc:                       # noqa: BLE001
+            self.log(f"Could not remove the menu entry: {exc}")
+            removed = False
+        self.files_note = MENU_REMOVED if removed else NO_MENU_ENTRY
+        self._redraw()
 
     def _game_line(self):
         """"Game v1.1 English" when the game is known: a remaster's manifest,
@@ -189,8 +236,10 @@ class PanelsMixin:
         """About: the launcher's version, the game's, the website (opened
         only on a click), the licences."""
         x0, y0, x1, _ = body
-        self._text(x0, y0 + 14, f"Beach Life Remaster {steps.REMASTER_VERSION}",
-                   SIZE["row"] + 2, weight="bold")
+        title = f"Beach Life Remaster {steps.REMASTER_VERSION}"
+        if self._linux():
+            title += ABOUT_LINUX
+        self._text(x0, y0 + 14, title, SIZE["row"] + 2, weight="bold")
         y = y0 + 14
         line = self._game_line()
         if line:

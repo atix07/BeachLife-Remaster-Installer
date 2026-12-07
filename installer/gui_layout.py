@@ -205,6 +205,14 @@ RECHECK_EVERY = 2.0
 FILE_ROWS = (("repair", "Repair"), ("uninstall", "Uninstall remaster"),
              ("change folder", "Change game folder"),
              ("open folder", "Open game folder"), ("show log", "Show log"))
+# Linux adds the menu entry the launcher wrote (spec 3), and says what Wine
+# runs the game.
+MENU_ROW = ("remove entry", "Remove menu entry")
+MENU_REMOVED = "Menu entry removed."
+NO_MENU_ENTRY = "There was no menu entry to remove."
+# Options on Linux: a saved resolution the screen cannot hold.
+TOO_LARGE = "Larger than this screen"
+ABOUT_LINUX = " · Linux (experimental)"
 
 # About.
 SITE_URL = "https://beachlife-remaster.netlify.app"

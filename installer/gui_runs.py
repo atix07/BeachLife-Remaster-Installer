@@ -716,11 +716,12 @@ class RunsMixin:
             self.toggle_details()
 
     def _download_advice(self):
-        """A system Wine stopped at once: the CLI's advice (the launcher's
-        own Wine may do better); it is also kept in the log. Linux only, at
+        """A system Wine stopped at once: the download offer in the window's
+        words (the launcher's own Wine may do better); it is also kept in
+        the log. Linux only, at
         the moment of failure, so `wine` is loaded only there."""
         try:
-            advice = cli._download_offer()
+            advice = cli._download_offer(window=True)
         except Exception:                              # noqa: BLE001
             return None
         self._append_log(advice)

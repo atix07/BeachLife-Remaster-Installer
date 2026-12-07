@@ -264,7 +264,7 @@ def test_a_system_wine_that_stops_offers_the_download(make, views, fake,
                                                       on_linux, monkeypatch,
                                                       tmp_path):
     from installer import cli
-    monkeypatch.setattr(cli, "_download_offer", lambda: "Get Wine 11.0 (70 MB).")
+    monkeypatch.setattr(cli, "_download_offer", lambda window=False: "Get Wine 11.0 (70 MB).")
     fake.start_result = launch.Stopped(3, tmp_path / "wine.log", ["boom"], True)
     win = window(make, views, fake)
     win.named["main"].invoke()
@@ -278,10 +278,22 @@ def test_a_system_wine_that_stops_offers_the_download(make, views, fake,
 def test_our_own_wine_that_stops_offers_nothing(make, views, fake, on_linux,
                                                 monkeypatch, tmp_path):
     from installer import cli
-    monkeypatch.setattr(cli, "_download_offer", lambda: "Get Wine.")
+    monkeypatch.setattr(cli, "_download_offer", lambda window=False: "Get Wine.")
     fake.start_result = launch.Stopped(3, tmp_path / "wine.log", ["boom"], False)
     win = window(make, views, fake)
     win.named["main"].invoke()
     assert wait_until(win, lambda: win.details_open)
     assert main(win) == ("PLAY", True)
     assert dock(win)[1] == ""
+
+
+def test_the_window_words_the_download_offer_for_its_button(monkeypatch):
+    from installer import cli
+    monkeypatch.setattr(wine, "load_pinned", lambda: types.SimpleNamespace(
+        version="11.0", size=70 << 20))
+    assert cli._download_offer(window=True) == (
+        "Download Wine 11.0 (70 MB) with the button below, or install Wine "
+        "10.0 or newer from your distribution.")
+    assert cli._download_offer() == (
+        "Run again with --get-wine to download Wine 11.0 (70 MB), or install "
+        "Wine 10.0 or newer from your distribution.")

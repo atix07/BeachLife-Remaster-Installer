@@ -626,3 +626,120 @@ def test_about_names_an_original_games_edition(make, game):
     win = make(game, original(game))
     win.show_panel("about")
     assert "Game v1.1 English" in texts(win)
+
+
+# --- the Linux panels (stage 4, Task 6) ------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _linux_classify(monkeypatch, views):
+    """On Linux the window passes its Wine probe to classify."""
+    inner = gui.launcher_state.classify
+    monkeypatch.setattr(gui.launcher_state, "classify",
+                        lambda game_dir, wine_probe=None: inner(game_dir))
+
+
+def on_linux(platform, removed=True):
+    platform.NAME = "linux"
+    platform.removes = []
+
+    def remove_shortcut():
+        platform.removes.append(1)
+        return removed
+    platform.remove_shortcut = remove_shortcut
+    # The window never reads the screen itself (it runs xrandr).
+    platform.screen_size = lambda: pytest.fail("the window read the screen")
+
+
+def linux_view(game, screen=(1366, 768), gamescope=False, wine=None):
+    facts = {"screen": screen, "gamescope": gamescope}
+    if wine:
+        facts["wine"] = wine
+    return dataclasses.replace(ready(game), facts=facts)
+
+
+def res_values(win):
+    return win.named["resolution"].values
+
+
+def test_linux_options_skip_resolutions_larger_than_the_screen(
+        make, game, platform):
+    on_linux(platform)
+    win = make(game, linux_view(game, (1920, 1080)))
+    win.show_panel("options")
+    assert res_values(win) == ["1280x720", "1366x768", "1920x1080"]
+    win2 = make(game, linux_view(game, (1366, 768)))
+    win2.show_panel("options")
+    assert res_values(win2) == ["1280x720", "1366x768"]
+
+
+def test_linux_options_keep_every_slot_with_gamescope_or_an_unknown_screen(
+        make, game, platform):
+    on_linux(platform)
+    win = make(game, linux_view(game, (1366, 768), gamescope=True))
+    win.show_panel("options")
+    assert res_values(win) == steps.SLOTS
+    win = make(game, linux_view(game, None))
+    win.show_panel("options")
+    assert res_values(win) == steps.SLOTS
+
+
+def test_linux_options_keep_a_saved_resolution_that_is_too_large_with_a_note(
+        make, game, platform):
+    on_linux(platform)
+    win = make(game, linux_view(game, (1920, 1080)))     # saved: 2560x1440
+    assert win.res_var.get() == "2560x1440"
+    win.show_panel("options")
+    assert win.named["resolution"].var.get() == "2560x1440"
+    assert "Larger than this screen" in texts(win)
+    win.res_var.set("1920x1080")
+    win._redraw()
+    assert "Larger than this screen" not in texts(win)
+
+
+def test_linux_game_files_names_the_wine_and_removes_the_menu_entry(
+        make, game, platform):
+    on_linux(platform)
+    win = make(game, linux_view(game, wine="11.0 (downloaded)"))
+    win.show_panel("files")
+    assert "Wine 11.0 (downloaded)" in texts(win)
+    assert label(win, "remove entry") == "Remove menu entry"
+    win.named["remove entry"].invoke()
+    assert platform.removes == [1]
+    assert "Menu entry removed." in texts(win)
+    win.close_panel()
+    win.show_panel("files")
+    assert "Menu entry removed." not in texts(win)     # said once
+
+
+def test_linux_remove_menu_entry_says_when_there_was_none(
+        make, game, platform):
+    on_linux(platform, removed=False)
+    win = make(game, linux_view(game, wine="11.0 (downloaded)"))
+    win.show_panel("files")
+    win.named["remove entry"].invoke()
+    assert "There was no menu entry to remove." in texts(win)
+
+
+def test_linux_about_says_experimental(make, game, platform):
+    on_linux(platform)
+    win = make(game, linux_view(game))
+    win.show_panel("about")
+    assert (f"Beach Life Remaster {steps.REMASTER_VERSION} · Linux "
+            "(experimental)") in texts(win)
+
+
+def test_windows_panels_are_unchanged(make, game):
+    win = make(game, ready(game))
+    win.show_panel("options")
+    assert res_values(win) == steps.SLOTS
+    shown = texts(win)
+    assert NOTE in shown and "Larger than this screen" not in shown
+    win.show_panel("files")
+    assert [label(win, n) for n in win.named
+            if n in FILES] == FILE_LABELS
+    assert "remove entry" not in win.named
+    assert not any(t.startswith("Wine ") for t in texts(win))
+    win.show_panel("about")
+    shown = texts(win)
+    assert f"Beach Life Remaster {steps.REMASTER_VERSION}" in shown
+    assert not any("experimental" in t for t in shown)

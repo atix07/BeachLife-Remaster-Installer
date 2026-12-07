@@ -7,7 +7,7 @@ dock, and the focus re-check when the window comes back to the front.
 """
 import threading
 
-from installer import launcher_state
+from installer import launch, launcher_state
 from installer import gui_widgets as W
 from installer.launcher_state import Kind, View
 from installer.gui_layout import (CHECKING, CHECKING_DISC, DOCK, DOCK_DETAIL_Y,
@@ -278,6 +278,20 @@ class DockMixin:
                     True)
         return (n.title, detail, "amber"), main, link
 
+    @staticmethod
+    def _with_advice(v, detail):
+        """Before an install on Linux: a screen under 1920x1080 with no
+        gamescope adds the advice to the detail (the screen and gamescope
+        were read on the worker, `View.facts`). The install is never
+        refused for it. Elsewhere `detail` as it was."""
+        screen = v.facts.get("screen")
+        if (v.kind in (Kind.ORIGINAL, Kind.DISC_READY) and screen
+                and not v.facts.get("gamescope")):
+            advice = launch.small_screen_advice(screen)
+            if advice:
+                return f"{advice} {detail}".strip()
+        return detail
+
     def _state_dock(self, v):
         """(dock state, main button, link) for View `v` itself."""
         game = self._game()
@@ -288,12 +302,13 @@ class DockMixin:
             return (CHECKING, game, "grey"), None, None
         dot = DOTS.get(v.kind, "amber")
         if self.source == "disc":
-            detail = v.detail or self.disc_path or ""
+            detail = self._with_advice(v, v.detail or self.disc_path or "")
             live = v.kind is Kind.DISC_READY
             return ((v.title, detail, dot),
                     ("INSTALL", lambda: self.run("install-disc"), live), None)
         detail = v.detail or (NO_GAME_DETAIL if v.kind is Kind.NO_GAME
                               else game)
+        detail = self._with_advice(v, detail)
         link = None
         if v.kind is Kind.OUTDATED and v.made is not None:
             link = (f"Play {v.made.version}", self.play)

@@ -129,6 +129,7 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
         self.failure = ""            # the failed screen's text
         self.advanced_open = False   # Options' Advanced fold
         self.apply_refused = False   # Apply found the folder unwritable
+        self.files_note = ""         # Game files' line after Remove menu entry
         # The loading screens' draw and the ETA's clock (tests inject both).
         self.rng = rng if rng is not None else random.Random()
         self.clock = clock if clock is not None else time.monotonic

@@ -938,3 +938,54 @@ def test_the_log_font_is_consolas_on_windows_and_fixed_elsewhere(make):
     assert gui._log_family(win.root, "win32") == "Consolas"
     fixed = gui._log_family(win.root, "linux")
     assert fixed == tkfont.nametofont("TkFixedFont", root=win.root).actual("family")
+
+
+# --- the small-screen warning before an install (stage 4, Task 6) ----------------
+
+def _no_gamescope(view, screen=(1366, 768), gamescope=False):
+    view.facts.update({"screen": screen, "gamescope": gamescope})
+    return view
+
+
+def test_a_small_screen_without_gamescope_warns_before_install(
+        make, views, linux, monkeypatch):
+    monkeypatch.setattr(launch.shutil, "which", lambda n: None)
+    views[FOUND] = _no_gamescope(original())
+    win = make(FOUND)
+    title, detail, dot = win.dock_state
+    assert title == "Not remastered yet"
+    assert "This screen is 1366x768" in detail and "gamescope" in detail
+    assert dot == "amber"
+    assert main(win) == ("INSTALL REMASTER", True)     # never refused for this
+    views.disc_view = _no_gamescope(disc_ready())
+    win.source, win.disc_path = "disc", ISO
+    win.disc_view = views.disc_view
+    state = win._state_dock(win.disc_view)[0]
+    assert "This screen is 1366x768" in state[1] and state[2] == "amber"
+    main_spec = win._state_dock(win.disc_view)[1]
+    assert (main_spec[0], main_spec[2]) == ("INSTALL", True)
+
+
+def test_no_warning_with_gamescope_a_big_screen_or_on_windows(
+        make, views, linux, monkeypatch):
+    monkeypatch.setattr(launch.shutil, "which", lambda n: "/usr/bin/gamescope")
+    views[FOUND] = _no_gamescope(original(), gamescope=True)
+    win = make(FOUND)
+    assert win.dock_state[1] == ORIGINAL_DETAIL
+    monkeypatch.setattr(launch.shutil, "which", lambda n: None)
+    views[FOUND] = _no_gamescope(original(), screen=(1920, 1080))
+    win.refresh()
+    assert settle(win)
+    assert win.dock_state[1] == ORIGINAL_DETAIL
+    views[FOUND] = original()                    # no facts: as on Windows
+    win.refresh()
+    assert settle(win)
+    assert win.dock_state[1] == ORIGINAL_DETAIL
+
+
+def test_the_blocked_small_screen_dock_carries_the_advice(make, views, linux):
+    v = small_screen()
+    v.detail = launch.small_screen_advice((1366, 768)) or "Install gamescope."
+    views[TARGET] = v
+    win = make(TARGET)
+    assert win.dock_state[1] == v.detail and win.dock_state[2] == "amber"
