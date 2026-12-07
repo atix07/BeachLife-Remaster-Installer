@@ -31,3 +31,11 @@ PAYLOAD = ROOT / "payload"
 def have_game() -> bool:
     """A development install with the pristine data the tests need."""
     return PRISTINE_EXE.is_file() and GAME_BACKUP.is_dir()
+
+
+DISC_IMAGE = Path(os.environ.get("BEACHLIFE_ISO", GAME_ROOT / "Beachlife.iso"))
+
+
+def have_disc() -> bool:
+    """The player's own Beach Life disc image, for the disc-install tests."""
+    return DISC_IMAGE.is_file()
