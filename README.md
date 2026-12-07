@@ -179,8 +179,8 @@ launcher. Your saves and your in-game settings are kept.
 
 | file | md5 |
 | --- | --- |
-| `Beach-Life-Remaster-Installer.zip` (Windows) | `<md5 after the build>` |
-| `Beach-Life-Remaster-Linux.tar.gz` (Linux) | `<md5 after the build>` |
+| `Beach-Life-Remaster-Installer.zip` (Windows) | `c7bbe76642990183e09576ab498d9876` |
+| `Beach-Life-Remaster-Linux.tar.gz` (Linux) | `cac1b0789d1c2f8dbdd38cd3df119e1a` |
 
 > 🛟 **Your files are safe.** Everything is backed up before a single change is
 > made, and if anything goes wrong it is all put back automatically, and the
