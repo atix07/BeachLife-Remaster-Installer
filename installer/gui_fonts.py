@@ -3,8 +3,9 @@
 `register()` makes the bundled TTFs available to Tk and says which family to
 ask for. Call it once, before any Tk font is created. On Windows each TTF is
 added with `AddFontResourceExW(path, FR_PRIVATE, 0)`: visible to this process
-only, nothing installed, gone when it exits. Elsewhere it returns the
-fallback for now (the Linux registration is stage 4).
+only, nothing installed, gone when it exits. On Linux each is added to
+fontconfig's application font set (`FcConfigAppFontAddFile`), again for
+this process only. Elsewhere it returns the fallback.
 
 A missing or refused font is cosmetic: the fallback is a system font, and
 the window opens either way. ctypes is imported only inside the two registration calls.

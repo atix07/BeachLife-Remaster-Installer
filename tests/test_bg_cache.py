@@ -887,8 +887,18 @@ def bg1_calls(rng, n, col):
     return calls, low16
 
 
+@pytest.fixture
+def sea_reset(render_lib):
+    """The sea flag back to its default, off, however the test ends: the
+    library is shared by the whole session."""
+    try:
+        yield render_lib
+    finally:
+        render_lib.bgc_set_sea(False)
+
+
 @pytest.mark.parametrize("nthreads", [1, POOL_THREADS])
-def test_zoom01_sea_path_matches_today(render_lib, nthreads):
+def test_zoom01_sea_path_matches_today(render_lib, sea_reset, nthreads):
     """The zoom 0/1 copy's tinted calls take blr_bg1_sea_rows while the
     cache's mode is not off, today's blr_bg1_rows when it is: byte-equal.
     The sea path's hand-backs (rows holding a mode above 1) are counted,
@@ -921,16 +931,15 @@ def test_zoom01_sea_path_matches_today(render_lib, nthreads):
         assert render_lib.bgc_stats()["handed_back"] == 0, mode
     render_lib.bgc_set_sea(True)
     render_lib.bgc_reset(BGC_ON)
-    # the DLL's own path (blr_bg1_copy): the same (the sea flag goes back to
-    # its default, off, at the end: the library is shared)
+    # the DLL's own path (blr_bg1_copy): the same (`sea_reset` puts the
+    # flag back to its default, off)
     got = render_lib.bg_frames([dst0()], QDST,
                                [("call1", c) for c in calls] + [("end",)], nthreads,
                                table_low16=low16)[0]
     assert got == want
-    render_lib.bgc_set_sea(False)
 
 
-def test_sea_flag_defaults_off_and_survives_mode_changes(render_lib):
+def test_sea_flag_defaults_off_and_survives_mode_changes(render_lib, sea_reset):
     """The zoom 0/1 sea path's flag (bgcache.h) is off in a fresh library, is
     kept across blr_bgc_set_mode and blr_bgc_reset, and sets only on 1."""
     assert render_lib.bgc_sea() == 0

@@ -130,12 +130,27 @@ def test_size(where, t, name):
     assert cap_rows(stock) == stock.point_size
     assert cap_rows(tier) == cap, (tier.name, cap_rows(tier), cap)
     assert tier.point_size == cap, "pointSize is the cap height (fonts.md)"
+
+
+# Off Windows the tier fonts are rendered from the stand-in fonts (Liberation
+# Sans for Arial, the stand-in Tahoma Bold): two checks hold only for
+# Arial / Tahoma's own output, and say so as a skip.
+STAND_INS = ("rendered from the stand-in fonts (Liberation Sans, the "
+             "stand-in Tahoma Bold), not Arial / Tahoma: ")
+
+
+@pytest.mark.parametrize("t,name", CASES)
+def test_width(where, t, name):
+    f = T.TIERS[t]
+    stock = sim_text.Font(str(STOCK), name)
+    tier = sim_text.Font(str(where), T.scaled_font_name(name, t))
     r = width(tier) / (f * width(stock))
-    print(f"{tier.name}: cap {cap}, width {width(tier)} = {r:.3f} x f x stock")
-    if sys.platform == "win32":
+    print(f"{tier.name}: width {width(tier)} = {r:.3f} x f x stock")
+    if sys.platform != "win32":
         # the stock fonts are GDI's Arial, so the width is compared only with
         # the real Arial; Liberation Sans is 6.6% off in GuiFont7x15
-        assert abs(r - 1) <= WIDTH_TOLERANCE, (tier.name, r)
+        pytest.skip(STAND_INS + "the width is compared with Arial's only")
+    assert abs(r - 1) <= WIDTH_TOLERANCE, (tier.name, r)
 
 
 @pytest.mark.parametrize("t,name", CASES)
@@ -147,18 +162,34 @@ def test_format(where, t, name):
     assert font.atlas.mode == "P"
     assert set(px) <= {0, 1, 2}
     assert side in (256, 512), f"{out}: a {side} atlas; only 256 / 512 are proven"
-    # the outline: every fill pixel's 8 neighbours are inked, every outline
-    # pixel touches a fill pixel (a 1 px, 8-connected ring and nothing else).
-    # Rows pack with no gap, and a cell's first and last rows are where an
-    # accent above the ascender is clipped (as the default render does), so
-    # the ring is checked inside the row bands.
+    # the container: as gen_fonts --verify checks the stock atlases
+    _, e = G.read_ifd(str(path))
+    _, o = G.read_ifd(str(STOCK / f"{name}.tiff"))
+    for k in (254, 258, 259, 262, 277, 284, 296):
+        assert e[k][:1] == o[k][:1] and e[k][2] == o[k][2], (out, k)
+    assert e[320][:2] == o[320][:2], "the 768-entry ColorMap"
+    assert e[256][2] * e[278][2] == G.STRIP_BYTES
+    assert G.packbits_row_crossings(str(path)) == 0
+
+
+@pytest.mark.parametrize("t,name", CASES)
+def test_outline_ring(where, t, name):
+    """Every fill pixel's 8 neighbours are inked, every outline pixel
+    touches a fill pixel (a 1 px, 8-connected ring and nothing else). Rows
+    pack with no gap, and a cell's first and last rows are where an accent
+    above the ascender is clipped (as the default render does), so the ring
+    is checked inside the row bands."""
+    out = T.scaled_font_name(name, t)
+    font = sim_text.Font(str(where), out)
+    px, side = atlas(font)
     row_h = font.rects[65][3] - font.rects[65][1]
     # The stand-in Tahoma Bold (Linux) spills a few pixels of a wide glyph
     # (an accented capital) past its rect, where the ring cannot close: the
     # ring is checked on Arial / Tahoma's own output (Windows) and on the
-    # installed fonts; the container checks below run everywhere.
-    ring = sys.platform == "win32" or where == LIVE
-    for y in range(side if ring else 0):
+    # installed fonts.
+    if not (sys.platform == "win32" or where == LIVE):
+        pytest.skip(STAND_INS + "a wide glyph spills past its rect")
+    for y in range(side):
         if y % row_h in (0, row_h - 1):
             continue
         for x in range(1, side - 1):
@@ -171,14 +202,6 @@ def test_format(where, t, name):
                 assert 0 not in near, (out, x, y, "fill pixel without its outline")
             else:
                 assert G.IDX_FILL in near, (out, x, y, "outline pixel with no fill")
-    # the container: as gen_fonts --verify checks the stock atlases
-    _, e = G.read_ifd(str(path))
-    _, o = G.read_ifd(str(STOCK / f"{name}.tiff"))
-    for k in (254, 258, 259, 262, 277, 284, 296):
-        assert e[k][:1] == o[k][:1] and e[k][2] == o[k][2], (out, k)
-    assert e[320][:2] == o[320][:2], "the 768-entry ColorMap"
-    assert e[256][2] * e[278][2] == G.STRIP_BYTES
-    assert G.packbits_row_crossings(str(path)) == 0
 
 
 ALNUM = [chr(c) for c in range(48, 58)] + [chr(c) for c in range(65, 91)] + \
