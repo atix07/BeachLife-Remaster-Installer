@@ -224,13 +224,31 @@ class TilesMixin:
 
     # --- choosing: the game folder, the disc image, the disc's target -----------
 
+    def _start_dir(self, windows_start, *choices):
+        """Where a dialog opens: on Windows `windows_start` (None: the
+        dialog's own default), as ever; on Linux the nearest existing folder
+        at or above the first of `choices` given (the current choice, then
+        the default target), else the home folder (the launcher's own
+        folder, where a dialog opens by default, is no place to look)."""
+        if not self._linux():
+            return windows_start
+        for choice in choices:
+            if choice:
+                path = Path(choice)
+                for folder in (path, *path.parents):
+                    if _is_dir(folder):
+                        return str(folder)
+        return str(Path.home())
+
     def browse(self):
         """The game folder chooser (the left tile, CHOOSE ANOTHER FOLDER)."""
         start = self._game() or next(
             (d for d in LIKELY_DIRS if _is_dir(d)), "")
         chosen = filedialog.askdirectory(
             parent=self.root, title="Where is Beach Life installed?",
-            initialdir=start or None)
+            initialdir=self._start_dir(
+                start or None, self._game(),
+                platforms.current().default_game_dir()))
         if chosen:
             self.set_folder(os.path.normpath(chosen))
 
@@ -252,7 +270,7 @@ class TilesMixin:
         start = str(Path(self.disc_path).parent) if self.disc_path else ""
         chosen = filedialog.askopenfilename(
             parent=self.root, title="Choose your Beach Life disc image",
-            initialdir=start or None,
+            initialdir=self._start_dir(start or None, start),
             filetypes=[("Disc images", "*.iso"), ("All files", "*.*")])
         if chosen:
             self.set_disc(os.path.normpath(chosen))
@@ -278,7 +296,7 @@ class TilesMixin:
         chosen = filedialog.askdirectory(
             parent=self.root, title="Choose the Beach Life disc drive or "
                                     "a folder with the disc's files",
-            initialdir=None)
+            initialdir=self._start_dir(None, self.disc_path))
         if chosen:
             self.set_disc(os.path.normpath(chosen))
 
@@ -298,7 +316,9 @@ class TilesMixin:
         """Change folder…: where the disc is installed to."""
         chosen = filedialog.askdirectory(
             parent=self.root, title="Where should Beach Life be installed?",
-            initialdir=self.disc_target or None)
+            initialdir=self._start_dir(
+                self.disc_target or None, self.disc_target,
+                platforms.current().default_game_dir()))
         if not chosen:
             return
         self.disc_target = os.path.normpath(chosen)

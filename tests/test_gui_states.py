@@ -1114,3 +1114,53 @@ def test_the_advice_is_logged_again_when_it_changes(make, real_linux,
     assert settle(win)
     assert len(_apt_lines(win)) == 2
     assert "This screen is 1366x768" in _apt_lines(win)[-1]
+
+
+# I8: on Linux the dialogs start at the nearest existing folder, else home
+
+def _record(monkeypatch, name):
+    asked = []
+    monkeypatch.setattr(filedialog, name, lambda **k: asked.append(k) or "")
+    return asked
+
+
+def test_linux_dialogs_start_at_the_nearest_existing_folder(
+        make, views, linux, platform, monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    (home / "Games").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    target = home / "Games" / "beach-life"            # not made yet
+    platform.default_game_dir = lambda: target
+    win = make("")
+    folders = _record(monkeypatch, "askdirectory")
+    files = _record(monkeypatch, "askopenfilename")
+    win.browse()                       # no folder: the default's parent
+    assert folders[-1]["initialdir"] == str(home / "Games")
+    win.dir_var.set(str(home / "Games" / "gone" / "deeper"))
+    win.browse()                       # a folder that went: its parent
+    assert folders[-1]["initialdir"] == str(home / "Games")
+    win.browse_target()                # the disc's target: the default's
+    assert folders[-1]["initialdir"] == str(home / "Games")
+    win.disc_target = str(home / "elsewhere" / "bl")
+    win.browse_target()
+    assert folders[-1]["initialdir"] == str(home)
+    win.browse_disc()                  # nothing chosen yet: home
+    assert files[-1]["initialdir"] == str(home)
+    win.disc_path = str(home / "Games" / "gone" / "Beachlife.iso")
+    win.browse_disc()
+    assert files[-1]["initialdir"] == str(home / "Games")
+    win.disc_path = None
+    win.browse_drive()
+    assert folders[-1]["initialdir"] == str(home)
+
+
+def test_windows_dialogs_start_where_they_did(make, views, monkeypatch):
+    win = make("")
+    win.disc_target = None
+    folders = _record(monkeypatch, "askdirectory")
+    files = _record(monkeypatch, "askopenfilename")
+    win.browse_drive()
+    win.browse_target()
+    win.browse_disc()
+    assert [k["initialdir"] for k in folders] == [None, None]
+    assert files[-1]["initialdir"] is None
