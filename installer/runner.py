@@ -87,21 +87,13 @@ def disc_lock_path(target) -> Path:
     return target.with_name(target.name + ".lock")
 
 
-def _rmdir_quietly(path):
-    with contextlib.suppress(OSError):
-        path.rmdir()
-
-
 def _locked(path, what, on_refused, log, body):
     """Run `body()` holding the lock at `path`; Refused("busy") when a live
     process has it. The lock is taken before anything is read or written, so
-    a refused run changes nothing. A lock that cannot be made (a folder that
-    cannot be written) is no lock: the run's own checks explain that."""
-    made = not path.parent.exists()
+    a refused run changes nothing (the folders made for the lock go with it,
+    `lock.hold`). A lock that cannot be made (a folder that cannot be
+    written) is no lock: the run's own checks explain that."""
     with contextlib.ExitStack() as stack:
-        if made:
-            # a folder made only for the lock goes with it, when still empty
-            stack.callback(lambda: _rmdir_quietly(path.parent))
         try:
             stack.enter_context(lock.hold(path, what))
         except lock.Busy:

@@ -862,3 +862,53 @@ def test_get_wine_refuses_a_second_download(tmp_path, monkeypatch):
         runner.get_wine(lambda m: None)
     assert inner == [runner.Refused("busy", "Another launcher is downloading Wine.")]
     assert not lock.held(data / "wine" / "lock")      # released on the failure
+
+
+# --- I6: a refused run on a missing folder leaves no folder behind ----------------
+
+def test_refused_runs_on_a_missing_folder_leave_no_folder(tmp_path):
+    """"Refused before it writes anything": the lock's folder and its
+    missing ancestors went with a refusal only one level deep."""
+    payload = make_payload(tmp_path)
+    game = tmp_path / "typo" / "deeper" / "Beach Life"
+    logged = []
+    assert runner.install(game, payload, steps.Options(), logged.append,
+                          lambda *a: None) is False
+    assert any("BeachLife.exe" in m for m in logged)
+    assert not (tmp_path / "typo").exists()
+    assert runner.restore(game, lambda m: None) is False
+    assert not (tmp_path / "typo").exists()
+    assert runner.install_from_disc(tmp_path / "no.iso", game, payload,
+                                    steps.Options(), lambda m: None,
+                                    lambda *a: None) is False
+    assert not (tmp_path / "typo").exists()
+
+
+def test_a_disc_install_keeps_the_folders_it_filled(tmp_path, monkeypatch):
+    from installer import disc
+    payload = make_payload(tmp_path)
+    (payload / "disc").mkdir(exist_ok=True)
+    (payload / "disc" / "english.json").write_text("{}")
+    game = tmp_path / "Games" / "deeper" / "Beach Life"
+
+    class Source:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    monkeypatch.setattr(disc, "manifest_path",
+                        lambda p: Path(p) / "disc" / "english.json")
+    monkeypatch.setattr(disc, "open_source", lambda p: Source())
+    monkeypatch.setattr(disc, "load_manifest", lambda f: {})
+    monkeypatch.setattr(disc, "recognise", lambda s, k: type(
+        "R", (), {"ok": True, "messages": []})())
+    monkeypatch.setattr(steps, "build", lambda *a: [])
+
+    def unpack(source, target, known, log, progress):
+        target.mkdir(parents=True)
+        (target / "BeachLife.exe").write_bytes(b"MZ")
+    monkeypatch.setattr(disc, "unpack", unpack)
+    monkeypatch.setattr(runner, "install", lambda *a, **k: True)
+    assert runner.install_from_disc(tmp_path / "d.iso", game, payload,
+                                    steps.Options(), lambda m: None,
+                                    lambda *a: None) is True
+    assert (game / "BeachLife.exe").is_file()
+    assert not (tmp_path / "Games" / "deeper" / "Beach Life.lock").exists()

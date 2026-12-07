@@ -107,14 +107,38 @@ def _acquire(path) -> int:
     raise Busy("")
 
 
+def _missing_folders(folder) -> list:
+    """`folder` and its ancestors that do not exist, deepest first."""
+    missing = []
+    for f in (folder, *folder.parents):
+        if f.exists():
+            break
+        missing.append(f)
+    return missing
+
+
+def _remove_empty(folders) -> None:
+    """rmdir each of `folders` (deepest first) that is still empty."""
+    for f in folders:
+        with contextlib.suppress(OSError):
+            f.rmdir()
+
+
 @contextlib.contextmanager
 def hold(path, what):
     """Hold the lock at `path` while the block runs; its parent folder is
-    made if missing. Raises Busy(what the holder is doing) when another
-    process (or this one, through another `hold`) has it. OSError (a folder
-    that cannot be written) is not caught."""
+    made if missing, and the folders made for it go again on release when
+    still empty (a refused run leaves none behind; one the run filled
+    stays). Raises Busy(what the holder is doing) when another process (or
+    this one, through another `hold`) has it. OSError (a folder that cannot
+    be written) is not caught."""
     path = Path(path)
-    fd = _acquire(path)
+    made = _missing_folders(path.parent)
+    try:
+        fd = _acquire(path)
+    except BaseException:
+        _remove_empty(made)
+        raise
     try:
         record = json.dumps({
             "pid": os.getpid(), "what": what,
@@ -137,3 +161,4 @@ def hold(path, what):
             # fails (and is left) if another process has already opened it
             with contextlib.suppress(OSError):
                 path.unlink()
+        _remove_empty(made)

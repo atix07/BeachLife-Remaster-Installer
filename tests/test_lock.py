@@ -122,6 +122,36 @@ def test_a_folder_removed_under_the_waiter_is_made_again(tmp_path):
     path = tmp_path / "x" / "lock"
     with lock.hold(path, "a"):
         pass
-    path.parent.rmdir()
+    assert not path.parent.exists()      # made for the lock, gone with it
     with lock.hold(path, "b"):
         assert lock.held(path)
+
+
+def test_the_folders_made_for_the_lock_go_with_it_when_empty(tmp_path):
+    """I6: the ancestors that did not exist before `hold` are removed on
+    release, deepest first, when still empty; nothing that was there."""
+    (tmp_path / "kept").mkdir()
+    with lock.hold(tmp_path / "kept" / "a" / "b" / "lock", "x"):
+        assert (tmp_path / "kept" / "a" / "b").is_dir()
+    assert not (tmp_path / "kept" / "a").exists()
+    assert (tmp_path / "kept").is_dir()          # it was there before
+    with pytest.raises(RuntimeError):
+        with lock.hold(tmp_path / "kept" / "c" / "lock", "x"):
+            raise RuntimeError("boom")
+    assert not (tmp_path / "kept" / "c").exists()
+
+
+def test_a_folder_filled_while_held_stays(tmp_path):
+    with lock.hold(tmp_path / "a" / "b" / "lock", "x"):
+        (tmp_path / "a" / "game.txt").write_text("x")
+    assert not (tmp_path / "a" / "b").exists()   # empty: it goes
+    assert (tmp_path / "a" / "game.txt").is_file()
+
+
+def test_a_refused_holder_removes_nothing(tmp_path):
+    path = tmp_path / "a" / "lock"
+    with lock.hold(path, "x"):
+        with pytest.raises(lock.Busy):
+            with lock.hold(path, "y"):
+                pass
+        assert path.is_file()
