@@ -36,6 +36,9 @@ class View:
     blocked: "launch.Blocked | None" = None
     facts: dict = field(default_factory=dict)
     log: list = field(default_factory=list)   # raw lines for Details
+    # Uninstall is possible: a backup (after a failed run, the player's only
+    # way back to the original) or a remaster.
+    can_restore: bool = False
 
 
 @dataclass
@@ -166,11 +169,24 @@ def _classify(game_dir) -> View:
     return _refused(title, report=report)
 
 
+def _can_restore(game_dir, view) -> bool:
+    if view.kind is Kind.NO_GAME:
+        return False
+    if view.made is not None:
+        return True
+    try:
+        return bool(backup.exists(game_dir))
+    except Exception:                                  # noqa: BLE001
+        return False
+
+
 def classify(game_dir) -> View:
     try:
-        return _classify(game_dir)
+        view = _classify(game_dir)
     except Exception as exc:
         return _refused(f"Could not check this folder: {exc}")
+    view.can_restore = _can_restore(game_dir, view)
+    return view
 
 
 # --- before a run: refused, nothing changed, why, and what to press -------------

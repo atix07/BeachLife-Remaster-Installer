@@ -190,6 +190,30 @@ def test_remastered_and_unwritable_still_ready(rig):
     assert (v.kind, v.action) == (ls.Kind.READY, "play")
 
 
+def test_can_restore_is_part_of_the_view(rig, monkeypatch, tmp_path):
+    """M6: Uninstall is possible with a backup (after a failed run) or a
+    remaster; the window reads it from the View, not from backup itself."""
+    backups = {}
+    monkeypatch.setattr(ls.backup, "exists",
+                        lambda g: backups.get(str(g), False))
+    assert ls.classify(rig.game).can_restore is False         # original
+    backups[str(rig.game)] = True
+    assert ls.classify(rig.game).can_restore is True          # failed run
+    backups.clear()
+    make(rig)
+    assert ls.classify(rig.game).can_restore is True          # remastered
+    assert ls.classify(None).can_restore is False
+    assert ls.classify(tmp_path / "missing").can_restore is False
+
+
+def test_can_restore_never_raises(rig, monkeypatch):
+    def boom(g):
+        raise OSError("gone")
+    monkeypatch.setattr(ls.backup, "exists", boom)
+    v = ls.classify(rig.game)
+    assert v.kind is ls.Kind.ORIGINAL and v.can_restore is False
+
+
 def test_classify_never_raises(rig, monkeypatch):
     def boom(g):
         raise RuntimeError("boom")

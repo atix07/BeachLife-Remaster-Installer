@@ -54,12 +54,12 @@ def made(version="1.2", options=None):
 def ready(game=FOUND, options=None):
     return View(Kind.READY, "Ready to play",
                 f"Remaster 1.2 · Game v1.1 English · 1920x1080 · {game}",
-                "play", made=made("1.2", options))
+                "play", made=made("1.2", options), can_restore=True)
 
 
 def outdated(options=None):
     return View(Kind.OUTDATED, "Remaster 1.1 installed; this launcher has 1.2",
-                "", "update", made=made("1.1", options))
+                "", "update", made=made("1.1", options), can_restore=True)
 
 
 def disc_ready(target=TARGET):
@@ -107,7 +107,6 @@ def views(monkeypatch):
     monkeypatch.setattr(gui.launcher_state, "classify", classify)
     monkeypatch.setattr(gui.launcher_state, "check_disc",
                         lambda disc, target, payload: disc_ready(target))
-    monkeypatch.setattr(gui.backup, "exists", lambda game: False)
     ns = types.SimpleNamespace(table=table, calls=table_calls, refusal=None,
                                checked=[])
 

@@ -45,8 +45,8 @@ from tkinter import font as tkfont
 
 from PIL import ImageTk
 
-from installer import backup, cli, finder, gui_art, gui_fonts, launcher_state
-from installer import launch, platforms, runner, steps, wine
+from installer import cli, finder, gui_art, gui_fonts, launcher_state
+from installer import launch, platforms, runner, steps
 from installer import gui_widgets as W
 from installer.launcher_state import Kind, View
 
@@ -1254,29 +1254,23 @@ class LauncherWindow:
         self._pending += 1
 
         def run():
-            can_restore = False
             try:
                 view = work()
             except Exception as exc:                   # noqa: BLE001
                 view = View(Kind.REFUSED, f"Could not check this: {exc}", "",
                             "choose-folder")
-            if kind == "folder" and game:
-                try:
-                    can_restore = backup.exists(game)
-                except OSError:
-                    can_restore = False
-            self.messages.put(("view", (kind, token, view, can_restore, log)))
+            self.messages.put(("view", (kind, token, view, log)))
 
         threading.Thread(target=run, daemon=True).start()
 
-    def _on_view(self, kind, token, view, can_restore, log):
+    def _on_view(self, kind, token, view, log):
         self._pending = max(0, self._pending - 1)
         if token != self._tokens[kind]:
             return                       # an older check, overtaken
         self._checking.discard(kind)
         if kind == "folder":
             self.view, self.report = view, view.report
-            self.can_restore = can_restore or view.made is not None
+            self.can_restore = view.can_restore
             if view.made is not None:
                 # A remastered game: Options start from what it was made
                 # with (after an Apply, that is what was applied).
@@ -2277,9 +2271,9 @@ class LauncherWindow:
                 result = launch.start(result, self.log)
                 outcome = (("started" if isinstance(result, launch.Started)
                             else "stopped"), result)
-        except (OSError, wine.WineError) as exc:
-            outcome = ("error", str(exc))
         except Exception as exc:                       # noqa: BLE001
+            # OSError, wine.WineError (launch.start's), or anything else:
+            # the dock says it, the window stays.
             outcome = ("error", str(exc))
         self.messages.put(("play", outcome))
 

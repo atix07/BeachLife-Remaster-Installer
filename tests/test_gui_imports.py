@@ -13,7 +13,34 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "installer"
 GUI = PACKAGE / "gui.py"
-MODULES = ("gui.py", "gui_widgets.py", "gui_art.py", "gui_fonts.py")
+# Every window module, found rather than listed: a stage 4 gui_*.py is
+# guarded from the moment it exists. gui.py first.
+MODULES = tuple(sorted((p.name for p in PACKAGE.glob("gui*.py")),
+                       key=lambda n: (n != "gui.py", n)))
+
+
+def test_the_guard_finds_every_window_module():
+    assert MODULES[0] == "gui.py"
+    assert {"gui.py", "gui_widgets.py", "gui_art.py",
+            "gui_fonts.py"} <= set(MODULES)
+
+
+def _imports(tree):
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found |= {f"{node.module}.{a.name}" for a in node.names}
+    return found
+
+
+def test_the_window_reads_no_backup_and_imports_no_wine():
+    """M6: what Uninstall may do comes from the View (launcher_state);
+    PLAY's errors are launch's to catch. gui.py imports neither module."""
+    found = _imports(_tree("gui.py"))
+    for name in ("installer.backup", "installer.wine"):
+        assert name not in found, name
 
 
 def _tree(name):

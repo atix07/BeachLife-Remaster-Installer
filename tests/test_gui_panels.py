@@ -7,6 +7,7 @@ real settings file or the real game. The game folder is a tmp folder, so
 the Options' starting values can be read from real files. Skipped where Tk
 cannot open a display.
 """
+import dataclasses
 import threading
 import time
 import types
@@ -77,17 +78,18 @@ def platform(monkeypatch, tmp_path):
 @pytest.fixture
 def views(monkeypatch):
     """folder -> View for the stand-in classify (NO_GAME for anything
-    else); `backup[folder]` for backup.exists."""
+    else); `backup[folder]`: a backup there (the View's can_restore, as
+    launcher_state sets it: a backup or a remaster)."""
     table, backups = {}, {}
 
     def classify(game_dir):
         key = None if game_dir is None else str(game_dir)
-        return table.get(key) or View(Kind.NO_GAME, "Where is your Beach Life?",
-                                      "", "none")
+        v = table.get(key) or View(Kind.NO_GAME, "Where is your Beach Life?",
+                                   "", "none")
+        return dataclasses.replace(v, can_restore=bool(backups.get(key))
+                                   or v.made is not None)
 
     monkeypatch.setattr(gui.launcher_state, "classify", classify)
-    monkeypatch.setattr(gui.backup, "exists",
-                        lambda game: backups.get(str(game), False))
     ns = types.SimpleNamespace(table=table, backups=backups, refusal=None)
     monkeypatch.setattr(gui.launcher_state, "check_run",
                         lambda kind, game_dir, target=None: ns.refusal)

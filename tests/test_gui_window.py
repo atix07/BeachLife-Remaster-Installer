@@ -95,7 +95,6 @@ def ready(make, tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(gui.launcher_state, "classify",
                         lambda game: original(game))
-    monkeypatch.setattr(gui.backup, "exists", lambda game: False)
     monkeypatch.setattr(gui.launcher_state, "check_run",
                         lambda kind, game_dir, target=None: None)
 

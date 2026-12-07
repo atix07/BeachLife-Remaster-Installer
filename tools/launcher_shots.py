@@ -215,7 +215,6 @@ def take(name, out_path, scale, master):
     p.set(gui.launcher_state, "check_disc", disc_ready)
     p.set(gui.launcher_state, "check_run",
           lambda kind, game_dir, target=None: None)
-    p.set(gui.backup, "exists", lambda game: view in (ready, outdated))
     p.set(gui, "_is_dir", lambda path: bool(path))
     p.set(gui, "_scale_for", lambda root, area: scale)
     runner = None
