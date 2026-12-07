@@ -174,18 +174,15 @@ def _strs(pair):
     return tuple(None if p is None else str(p) for p in pair)
 
 
-def test_windows_live_ini_follows_virtualstore(tmp_path):
-    local = tmp_path / "Local"
-    env = {"ProgramFiles(x86)": r"C:\Program Files (x86)", "LOCALAPPDATA": str(local)}
+def test_windows_live_ini_follows_virtualstore():
+    local = r"C:\Users\p\AppData\Local"
+    env = {"ProgramFiles(x86)": r"C:\Program Files (x86)", "LOCALAPPDATA": local}
     game = r"C:\Program Files (x86)\Beach Life"
-    copy = ntpath.join(str(local), "VirtualStore", "Program Files (x86)",
-                       "Beach Life", "BeachLife.ini")
-    ini = ntpath.join(game, "BeachLife.ini")
-    assert _strs(windows.live_ini(game, env=env)) == (ini, copy)
-    Path(copy).parent.mkdir(parents=True)
-    Path(copy).write_bytes(b"x")
-    assert _strs(windows.live_ini(game, env=env)) == (copy, copy)
-    outside = windows.live_ini(r"C:\Games\Beach Life", env=env)
+    copy = local + r"\VirtualStore\Program Files (x86)\Beach Life\BeachLife.ini"
+    ini = game + r"\BeachLife.ini"
+    assert _strs(windows.live_ini(game, env=env, exists=lambda p: False)) == (ini, copy)
+    assert _strs(windows.live_ini(game, env=env, exists=lambda p: p == copy)) == (copy, copy)
+    outside = windows.live_ini(r"C:\Games\Beach Life", env=env, exists=lambda p: True)
     assert _strs(outside) == (r"C:\Games\Beach Life\BeachLife.ini", None)
 
 

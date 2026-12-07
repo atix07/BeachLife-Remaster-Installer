@@ -123,7 +123,7 @@ def game_running(game_dir, processes=None) -> bool:
     return False
 
 
-def live_ini(game_dir, env=None):
+def live_ini(game_dir, env=None, exists=None):
     """(the BeachLife.ini the game reads, None): no VirtualStore here."""
     return Path(game_dir) / "BeachLife.ini", None
 

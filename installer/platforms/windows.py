@@ -100,16 +100,17 @@ def _virtual_store_path(path, env):
     return None
 
 
-def live_ini(game_dir, env=None):
+def live_ini(game_dir, env=None, exists=None):
     """(the BeachLife.ini the game reads, its VirtualStore copy or None).
     An unelevated game reads the VirtualStore copy when there is one."""
     env = os.environ if env is None else env
+    exists = os.path.isfile if exists is None else exists
     ini = ntpath.join(str(game_dir), "BeachLife.ini")
     vs = _virtual_store_path(ini, env)
     if vs is None:
         return Path(ini), None
     copy = Path(vs)
-    return (copy, copy) if copy.is_file() else (Path(ini), copy)
+    return (copy, copy) if exists(vs) else (Path(ini), copy)
 
 
 def unwritable_advice() -> str:
