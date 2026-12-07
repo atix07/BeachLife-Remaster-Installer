@@ -27,7 +27,7 @@ def test_lists_and_reads_joliet_names(tmp_path):
 
 def test_lookup_ignores_case_and_slash_direction(tmp_path):
     with IsoImage(image(tmp_path)) as iso:
-        assert iso.read("miles\MSS32.DLL") == FILES["Miles/Mss32.dll"]
+        assert iso.read("miles\\MSS32.DLL") == FILES["Miles/Mss32.dll"]
 
 
 def test_partial_reads(tmp_path):
@@ -77,6 +77,66 @@ def test_a_truncated_image_fails_on_read(tmp_path):
     with IsoImage(p) as iso, pytest.raises(IsoError, match="ends before"):
         for n in iso.names():
             iso.read(n)
+
+
+def _patched(tmp_path, edit, files=FILES, **kw):
+    data = bytearray(build_iso(files, **kw))
+    edit(data)
+    p = tmp_path / "bad.iso"
+    p.write_bytes(data)
+    return p
+
+
+def _root_extent(data):
+    """Byte offset of the Joliet root directory and its first file record."""
+    desc = 17 * 2048
+    return int.from_bytes(data[desc + 158:desc + 162], "little") * 2048
+
+
+def _first_file_record(data):
+    # root: "." and ".." (34 bytes each), then the first entry
+    return _root_extent(data) + 68
+
+
+def test_a_short_directory_record_is_refused(tmp_path):
+    def edit(d):
+        d[_first_file_record(d)] = 20   # shorter than a record header
+    with pytest.raises(IsoError, match="damaged directory record"):
+        IsoImage(_patched(tmp_path, edit))
+
+
+def test_a_name_running_past_its_record_is_refused(tmp_path):
+    def edit(d):
+        d[_first_file_record(d) + 32] = 250
+    with pytest.raises(IsoError, match="damaged directory record"):
+        IsoImage(_patched(tmp_path, edit))
+
+
+def test_a_folder_that_contains_itself_is_refused(tmp_path):
+    def edit(d):
+        # the root's "." and ".." records are skipped; make the first entry a
+        # directory that points back at the root extent
+        r = _first_file_record(d)
+        d[r + 25] = 2
+        d[r + 2:r + 6] = d[_root_extent(d) + 2:_root_extent(d) + 6]
+        d[r + 10:r + 14] = d[_root_extent(d) + 10:_root_extent(d) + 14]
+    with pytest.raises(IsoError, match="contains itself"):
+        IsoImage(_patched(tmp_path, edit))
+
+
+def test_a_directory_past_the_end_of_the_image_is_refused(tmp_path):
+    def edit(d):
+        desc = 17 * 2048
+        d[desc + 166:desc + 170] = (0xFFFFFFF0).to_bytes(4, "little")
+    with pytest.raises(IsoError, match="past the end"):
+        IsoImage(_patched(tmp_path, edit))
+
+
+def test_duplicate_names_are_refused(tmp_path):
+    p = tmp_path / "dup.iso"
+    p.write_bytes(build_iso({"Data.bin": b"a", "DATA.BIN": b"b"}))
+    with pytest.raises(IsoError, match="twice"):
+        IsoImage(p)
 
 
 @pytest.mark.skipif(not have_disc(), reason="no Beach Life disc image")

@@ -61,11 +61,17 @@ class IsoImage:
         chosen = joliet or primary
         if chosen is None:
             raise IsoError(_NOT_ISO)
-        self._walk(chosen[156:190], "", joliet is not None)
+        self._walk(chosen[156:190], "", joliet is not None, set())
 
-    def _walk(self, rec, prefix, joliet):
+    def _walk(self, rec, prefix, joliet, seen):
         extent = int.from_bytes(rec[2:6], "little")
         length = int.from_bytes(rec[10:14], "little")
+        where = prefix or "/"
+        if extent in seen:
+            raise IsoError(f"{where}: damaged directory tree (a folder contains itself)")
+        seen.add(extent)
+        if extent * SECTOR + length > self._size:
+            raise IsoError(f"{where}: the directory runs past the end of the image")
         data = self._at(extent * SECTOR, length)
         pos = 0
         while pos < len(data):
@@ -75,16 +81,23 @@ class IsoImage:
                 continue
             r = data[pos:pos + n]
             pos += n
+            if len(r) < n or n < 34 or n < 33 + r[32]:
+                raise IsoError(f"{where}: damaged directory record")
             raw = r[33:33 + r[32]]
             if raw in (b"\x00", b"\x01"):
                 continue
-            name = raw.decode("utf-16-be" if joliet else "latin-1")
+            try:
+                name = raw.decode("utf-16-be" if joliet else "latin-1")
+            except UnicodeDecodeError:
+                raise IsoError(f"{where}: damaged directory record") from None
             if name.endswith(";1"):
                 name = name[:-2]
             full = prefix + name
             if r[25] & 2:
-                self._walk(r, full + "/", joliet)
+                self._walk(r, full + "/", joliet, seen)
             else:
+                if _norm(full) in self._files:
+                    raise IsoError(f"{full}: the image lists this name twice")
                 self._files[_norm(full)] = (
                     full, int.from_bytes(r[2:6], "little"), int.from_bytes(r[10:14], "little"))
 
