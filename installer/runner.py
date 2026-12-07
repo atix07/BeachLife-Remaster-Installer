@@ -474,10 +474,17 @@ def restore(game_dir, log) -> bool:
     if not backup.exists(game_dir):
         log(f"No backup in {backup.backup_root(game_dir)} -- nothing to undo.")
         return False
-    backup.restore(game_dir, log)
-    path = manifest.path_for(game_dir)
-    if path.is_file():
-        path.unlink()
+    # The manifest goes first, as in _roll_back: a restore that stops half
+    # way must not leave a manifest (and PLAY) on a mixed folder. The carry
+    # folder stays: a later install may still use the player's INIs.
+    try:
+        manifest.remove(game_dir)
+        backup.restore(game_dir, log)
+    except OSError as exc:
+        log(f"Could not put the original files back: {exc}")
+        log("The game folder may be partly restored; run Uninstall remaster "
+            "again to finish.")
+        return False
     log("Restored. BLSprite.dat keeps a few MB of unused space, which the "
         "game ignores.")
     return True

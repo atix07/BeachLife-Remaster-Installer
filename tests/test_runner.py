@@ -369,6 +369,46 @@ def test_restore_without_an_install_says_so(tmp_path):
     assert any("nothing to undo" in m.lower() for m in logged)
 
 
+def _remastered_folder(tmp_path, monkeypatch):
+    """A folder with a manifest and (as far as the runner can tell) a
+    backup; backup.restore is the test's."""
+    game = tmp_path / "game"
+    game.mkdir()
+    manifest.write(game, manifest.Manifest(version="1.2", installed_at="now",
+                                           source_md5="x"))
+    monkeypatch.setattr(runner.backup, "exists", lambda g: True)
+    monkeypatch.setattr(runner.platforms.current(), "game_running",
+                        lambda g, processes=None: False)
+    return game
+
+
+def test_restore_removes_the_manifest_before_the_files(tmp_path, monkeypatch):
+    """The rule _roll_back keeps: no manifest on a folder that is only
+    partly restored, so a restore that stops half way never leaves PLAY."""
+    game = _remastered_folder(tmp_path, monkeypatch)
+    seen = []
+    monkeypatch.setattr(runner.backup, "restore",
+                        lambda g, log: seen.append(manifest.read(game)))
+    assert runner.restore(game, quiet) is True
+    assert seen == [None]
+    assert manifest.read(game) is None
+
+
+def test_a_restore_that_fails_half_way_leaves_no_manifest(tmp_path,
+                                                          monkeypatch):
+    game = _remastered_folder(tmp_path, monkeypatch)
+
+    def half(g, log):
+        (game / "restored-one.txt").write_text("x")
+        raise PermissionError(13, "Access is denied", str(game / "Data"))
+    monkeypatch.setattr(runner.backup, "restore", half)
+    logged = []
+    assert runner.restore(game, logged.append) is False   # no exception
+    assert manifest.read(game) is None
+    assert any("Access is denied" in m for m in logged)
+    assert any("partly restored" in m for m in logged)
+
+
 # --- the INI ---------------------------------------------------------------
 
 @pytest.mark.parametrize("before, width, height", [
