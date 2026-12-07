@@ -405,3 +405,21 @@ def test_read_resolution(tmp_path):
     assert steps.read_resolution(ini) is None
     ini.write_text("[Video]\nResWidth=abc\nResHeight=1\n")
     assert steps.read_resolution(ini) is None
+
+
+@pytest.mark.parametrize("kind", [k for k in WRITES if k != "install-disc"])
+def test_another_launcher_on_the_folder_refuses_every_run(run_rig, kind):
+    from installer import lock
+    with lock.hold(run_rig.game / ".remaster" / "lock", "install"):
+        r = ls.check_run(kind, run_rig.game, target=run_rig.game)
+    assert (r.code, r.title, r.action) == (
+        "busy", "Another launcher is working on this folder.", "none")
+
+
+def test_another_launcher_on_a_disc_target_refuses_the_disc_install(run_rig, tmp_path):
+    from installer import lock
+    target = tmp_path / "Games" / "BL"
+    with lock.hold(tmp_path / "Games" / "BL.lock", "install"):
+        r = ls.check_run("install-disc", None, target=target)
+    assert r.code == "busy"
+    assert not (tmp_path / "Games" / "BL").exists()

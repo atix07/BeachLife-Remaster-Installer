@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
 
-from installer import (backup, disc, launch, manifest, platforms, preflight,
+from installer import (backup, disc, launch, lock, manifest, platforms, preflight,
                        runner, steps)
 
 SETTINGS_NAME = "launcher.json"
@@ -203,8 +203,8 @@ class Refusal:
     """A run refused before it changed anything: what the home dock says
     (`title`, `detail`; an empty detail keeps the folder's) and what its
     button offers (`action`: "restart-elevated", or "none" for the state's
-    own button). `code`: "running", "unwritable", "not-remastered" or
-    "refused"."""
+    own button). `code`: "running", "busy", "unwritable", "not-remastered"
+    or "refused"."""
     code: str
     title: str
     detail: str = ""
@@ -215,6 +215,8 @@ def _refusal(code, reason=""):
     """The player-facing Refusal for `code` (`reason` for "refused")."""
     if code == "running":
         return Refusal("running", runner.RUNNING)
+    if code == "busy":
+        return Refusal("busy", runner.BUSY)
     if code == "unwritable":
         plat = platforms.current()
         return Refusal("unwritable", UNWRITABLE, plat.unwritable_advice(),
@@ -242,6 +244,9 @@ def check_run(kind, game_dir, target=None) -> Refusal | None:
     try:
         folder = Path(target if kind == "install-disc" else game_dir)
         plat = platforms.current()
+        if lock.held(runner.disc_lock_path(folder) if kind == "install-disc"
+                     else runner.lock_path(folder)):
+            return _refusal("busy")
         if plat.game_running(folder):
             return _refusal("running")
         if kind in ON_A_REMASTER:

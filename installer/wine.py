@@ -17,6 +17,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from installer import lock
+
 MIN_VERSION = (10, 0)
 CHUNK = 1 << 20
 PREFIX_TIMEOUT = 900          # seconds; a first wineboot measured 140 s
@@ -108,8 +110,10 @@ def find_wine(data_dir, which=shutil.which, run=None, pinned=None):
     root = Path(data_dir) / "wine"
     final = root / pinned.folder
     aside = root / (pinned.folder + ".old")
-    if not final.exists() and aside.is_dir():
-        # a swap that was cut off: the build that worked goes back
+    if (not final.exists() and aside.is_dir()
+            and not lock.held(root / "lock")):
+        # a swap that was cut off: the build that worked goes back. Not
+        # while a download holds the lock: the swap is then still running.
         try:
             aside.rename(final)
         except OSError:

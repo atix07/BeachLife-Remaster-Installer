@@ -551,6 +551,19 @@ def test_find_wine_restores_an_interrupted_swap(tmp_path):
     assert (tmp_path / "wine" / FOLDER / "bin" / "wine").is_file() and not old.exists()
 
 
+def test_find_wine_leaves_a_swap_alone_while_a_download_holds_the_lock(tmp_path):
+    from installer import lock
+    exe = _own(tmp_path)
+    old = exe.parents[1].with_name(FOLDER + ".old")
+    exe.parents[1].rename(old)
+    with lock.hold(tmp_path / "wine" / "lock", "downloading"):
+        found, why = _find(tmp_path)
+        assert found is None and why == "none"
+        assert old.is_dir() and not (tmp_path / "wine" / FOLDER).exists()
+    found, why = _find(tmp_path)               # the lock is gone: restored
+    assert found is not None and not old.exists()
+
+
 def test_find_wine_returns_codes(tmp_path):
     assert _find(tmp_path) == (None, "none")
     old = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "wine-9.0\n", "")

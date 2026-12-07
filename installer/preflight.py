@@ -564,7 +564,14 @@ def _classify_exe(game_dir) -> Report:
         return r
 
     hint = version_hint(exe)
-    patched = (game_dir / MARKER_DIR).is_dir()
+    # The folder the remaster owns; a lone run lock in it (made before this
+    # check) says nothing about a patch.
+    marker = game_dir / MARKER_DIR
+    try:
+        names = [p.name for p in marker.iterdir()] if marker.is_dir() else None
+        patched = names is not None and (not names or names != ["lock"])
+    except OSError:
+        patched = marker.is_dir()
     state = State.PATCHED_NO_BACKUP if patched else State.UNKNOWN_BUILD
     r = Report(state, str(game_dir), str(exe), digest, size, hint)
 

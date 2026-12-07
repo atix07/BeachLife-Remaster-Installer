@@ -26,8 +26,8 @@ import shutil
 import sys
 from pathlib import Path
 
-from installer import (backup, disc, editions, manifest, platforms, preflight,
-                       steps)
+from installer import (backup, disc, editions, lock, manifest, platforms,
+                       preflight, steps)
 
 # One constant, owned by steps.py: the manifest records the same version the
 # main-menu badge shows. Two copies used to be kept in step by hand.
@@ -40,6 +40,9 @@ PRISTINE_EXE = "BeachLife-backup.exe"
 CARRY_DIR = ".remaster/carry"
 CARRIED = ("BeachLife.ini", "BeachLifeRender.ini")
 RUNNING = "Close the game first"
+BUSY = "Another launcher is working on this folder."
+BUSY_WINE = "Another launcher is downloading Wine."
+LOCK_NAME = "lock"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -48,7 +51,8 @@ class Refused:
     run's `on_refused`. A run that started changing the folder and was
     rolled back is a failure instead, and calls nothing: the caller can
     tell "refused, nothing changed" from "failed" without reading the log.
-    `code`: "running", "unwritable" or "refused" (any other reason)."""
+    `code`: "running", "busy", "unwritable" or "refused" (any other
+    reason)."""
     code: str
     reason: str
 
@@ -60,6 +64,51 @@ def _refuse(on_refused, log, code, reason, logged=False):
     if on_refused is not None:
         on_refused(Refused(code, reason))
     return False
+
+
+class RefusedRun(Exception):
+    """A run that returns a value (`get_wine`) refused before it started;
+    `.refused` is the same Refused the other entry points hand to
+    `on_refused`."""
+
+    def __init__(self, refused):
+        super().__init__(refused.reason)
+        self.refused = refused
+
+
+def lock_path(game_dir) -> Path:
+    """The lock of a game folder: inside the folder the remaster owns."""
+    return Path(game_dir) / manifest.REMASTER_DIR / LOCK_NAME
+
+
+def disc_lock_path(target) -> Path:
+    """The lock of a disc install: beside the target, which may not exist."""
+    target = Path(target)
+    return target.with_name(target.name + ".lock")
+
+
+def _rmdir_quietly(path):
+    with contextlib.suppress(OSError):
+        path.rmdir()
+
+
+def _locked(path, what, on_refused, log, body):
+    """Run `body()` holding the lock at `path`; Refused("busy") when a live
+    process has it. The lock is taken before anything is read or written, so
+    a refused run changes nothing. A lock that cannot be made (a folder that
+    cannot be written) is no lock: the run's own checks explain that."""
+    made = not path.parent.exists()
+    with contextlib.ExitStack() as stack:
+        if made:
+            # a folder made only for the lock goes with it, when still empty
+            stack.callback(lambda: _rmdir_quietly(path.parent))
+        try:
+            stack.enter_context(lock.hold(path, what))
+        except lock.Busy:
+            return _refuse(on_refused, log, "busy", BUSY)
+        except OSError:
+            pass
+        return body()
 
 
 _loaded: dict[str, object] = {}
@@ -245,9 +294,16 @@ def _roll_back(game_dir, payload_dir, log) -> None:
 def install(game_dir, payload_dir, options, log, progress,
             on_refused=None) -> bool:
     """Install the remaster. Returns False and rolls back on any failure.
-    A refusal before anything is changed (the game running, preflight's
-    verdict, a folder that cannot be written) also calls `on_refused`."""
-    game_dir, payload_dir = Path(game_dir), Path(payload_dir)
+    A refusal before anything is changed (another launcher on the folder,
+    the game running, preflight's verdict, a folder that cannot be written)
+    also calls `on_refused`."""
+    game_dir = Path(game_dir)
+    return _locked(lock_path(game_dir), "install", on_refused, log,
+                   lambda: _install(game_dir, Path(payload_dir), options, log,
+                                    progress, on_refused))
+
+
+def _install(game_dir, payload_dir, options, log, progress, on_refused):
 
     if platforms.current().game_running(game_dir):
         return _refuse(on_refused, log, "running", RUNNING)
@@ -393,7 +449,13 @@ def reconfigure(game_dir, payload_dir, options, log, progress,
     an installed game without a reinstall. Returns False, changing the
     manifest not at all, when it cannot; `on_refused` is called when it
     stopped before changing anything."""
-    game_dir, payload_dir = Path(game_dir), Path(payload_dir)
+    game_dir = Path(game_dir)
+    return _locked(lock_path(game_dir), "reconfigure", on_refused, log,
+                   lambda: _reconfigure(game_dir, Path(payload_dir), options,
+                                        log, progress, on_refused))
+
+
+def _reconfigure(game_dir, payload_dir, options, log, progress, on_refused):
     try:
         current = manifest.read(game_dir)
     except manifest.ManifestError as exc:
@@ -459,7 +521,15 @@ def install_from_disc(disc_path, game_dir, payload_dir, options, log, progress,
     the target holds the game, so the remaster step's own refusal is a
     failure (DISC_KEPT).
     """
-    game_dir, payload_dir = Path(game_dir), Path(payload_dir)
+    game_dir = Path(game_dir)
+    return _locked(disc_lock_path(game_dir), "install from disc", on_refused,
+                   log, lambda: _install_from_disc(
+                       disc_path, game_dir, Path(payload_dir), options, log,
+                       progress, on_refused))
+
+
+def _install_from_disc(disc_path, game_dir, payload_dir, options, log,
+                       progress, on_refused):
     manifest_file = disc.manifest_path(payload_dir)
     if not manifest_file.is_file():
         return _refuse(on_refused, log, "refused",
@@ -511,6 +581,11 @@ def restore(game_dir, log, on_refused=None) -> bool:
     """Put the game back as it was before the install. `on_refused` is
     called when it stopped before changing anything."""
     game_dir = Path(game_dir)
+    return _locked(lock_path(game_dir), "restore", on_refused, log,
+                   lambda: _restore(game_dir, log, on_refused))
+
+
+def _restore(game_dir, log, on_refused):
     if platforms.current().game_running(game_dir):
         return _refuse(on_refused, log, "running", RUNNING)
     if not backup.exists(game_dir):
@@ -535,7 +610,8 @@ def restore(game_dir, log, on_refused=None) -> bool:
 
 def get_wine(log, progress=None):
     """The launcher's own Wine: the downloaded one when it is there, else
-    fetch the pinned build. Raises wine.WineError. `progress(phase, done,
+    fetch the pinned build, holding <data>/wine/lock. Raises wine.WineError,
+    or RefusedRun (code "busy") when another launcher is downloading. `progress(phase, done,
     total)` as wine.download. `wine` is imported here, not at module level:
     the Windows window imports this module and must not load urllib."""
     from installer import wine
@@ -546,4 +622,15 @@ def get_wine(log, progress=None):
     found, _ = wine.find_wine(data)
     if found is not None and found.source == "downloaded":
         return found
-    return wine.download(data, wine.load_pinned(), log, progress)
+    try:
+        with lock.hold(Path(data) / "wine" / LOCK_NAME, "downloading Wine"):
+            # another launcher may have finished while this one waited
+            found, _ = wine.find_wine(data)
+            if found is not None and found.source == "downloaded":
+                return found
+            return wine.download(data, wine.load_pinned(), log, progress)
+    except lock.Busy:
+        log(BUSY_WINE)
+        raise RefusedRun(Refused("busy", BUSY_WINE)) from None
+    except OSError as exc:
+        raise wine.WineError(f"could not make the folder for Wine: {exc}")

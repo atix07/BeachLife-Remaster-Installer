@@ -365,7 +365,7 @@ def test_the_failure_texts_are_the_approved_copy():
 def test_the_disc_line_is_the_runners():
     """The disc failure text depends on this exact line from the runner."""
     assert gui_layout.DISC_KEPT == DISC_KEPT_LINE
-    assert DISC_KEPT_LINE in inspect.getsource(runner.install_from_disc)
+    assert DISC_KEPT_LINE in inspect.getsource(runner._install_from_disc)
 
 
 def _fail(win, rec, kind, monkeypatch, **run):

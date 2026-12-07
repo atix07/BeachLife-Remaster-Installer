@@ -752,10 +752,112 @@ def test_get_wine_downloads_under_the_lock_and_returns_the_wine(tmp_path, monkey
     monkeypatch.setattr(wine, "download", lambda d, p, log, progress=None, **kw:
                         real(d, p, log, progress, opener=lambda u, timeout=None:
                              open(arc, "rb")))
-    seen = []
-    got = runner.get_wine(lambda m: None, lambda *a: seen.append(a))
+    from installer import lock
+    seen, held = [], []
+    got = runner.get_wine(lambda m: None,
+                          lambda *a: (seen.append(a),
+                                      held.append(lock.held(data / "wine" / "lock"))))
+    assert held and all(held)
     assert got.source == "downloaded" and (data / "wine" / folder / "bin" / "wine").is_file()
     assert seen and seen[-1][0] == "unpack"
     # a second call finds it and does not download again
     monkeypatch.setattr(wine, "download", lambda *a, **k: 1 / 0)
     assert runner.get_wine(lambda m: None) == got
+
+
+# --- one lock per folder, one for the Wine download -------------------------
+
+def _tree(root):
+    return sorted((str(p.relative_to(root)), p.read_bytes() if p.is_file() else None)
+                  for p in root.rglob("*") if p.name != "lock")
+
+
+@needs_pristine
+def test_install_refuses_while_another_run_holds_the_folder(tmp_path):
+    from installer import lock
+    game = make_installable(tmp_path)
+    payload = make_payload(tmp_path)
+    before = _tree(game)
+    refused, logged = [], []
+    with lock.hold(game / ".remaster" / "lock", "install"):
+        ok = runner.install(game, payload, steps.Options(), logged.append,
+                            lambda *a: None, on_refused=refused.append)
+    assert ok is False
+    assert refused == [runner.Refused("busy", "Another launcher is working on this folder.")]
+    assert logged == ["Another launcher is working on this folder."]
+    after = [e for e in _tree(game) if e[0] != ".remaster"]
+    assert after == [e for e in before if e[0] != ".remaster"]
+    assert not backup.exists(game) and manifest.read(game) is None
+    assert not (game / ".remaster" / "lock").exists()
+
+
+@needs_pristine
+def test_a_lock_left_by_a_dead_run_does_not_block_an_install(tmp_path):
+    import json
+    import subprocess
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    game = make_installable(tmp_path)
+    (game / ".remaster").mkdir()
+    (game / ".remaster" / "lock").write_text(
+        json.dumps({"pid": proc.pid, "what": "install", "started": "x"}))
+    refused = []
+    runner.install(game, make_payload(tmp_path), steps.Options(), lambda m: None,
+                   lambda *a: None, on_refused=refused.append)
+    assert not [r for r in refused if r.code == "busy"]
+    assert not (game / ".remaster" / "lock").exists()
+
+
+def test_restore_reconfigure_and_the_disc_install_refuse_while_held(tmp_path):
+    from installer import lock
+    game = tmp_path / "game"
+    (game / ".remaster").mkdir(parents=True)
+    payload = make_payload(tmp_path)
+    busy = runner.Refused("busy", "Another launcher is working on this folder.")
+    for call in (
+            lambda r: runner.restore(game, lambda m: None, on_refused=r),
+            lambda r: runner.reconfigure(game, payload, steps.Options(),
+                                         lambda m: None, lambda *a: None, r)):
+        with lock.hold(game / ".remaster" / "lock", "x"):
+            seen = []
+            assert call(seen.append) is False
+            assert seen == [busy]
+    target = tmp_path / "Games" / "BL"
+    with lock.hold(tmp_path / "Games" / "BL.lock", "x"):
+        seen = []
+        assert runner.install_from_disc(tmp_path / "d.iso", target, payload,
+                                        steps.Options(), lambda m: None,
+                                        lambda *a: None, on_refused=seen.append) is False
+        assert seen == [busy]
+    assert not target.exists()
+
+
+def _fake_wine_env(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from installer import platforms
+    data = tmp_path / "data"
+    monkeypatch.setattr(platforms, "current",
+                        lambda: SimpleNamespace(NAME="linux", data_dir=lambda: data))
+    return data
+
+
+def test_get_wine_refuses_a_second_download(tmp_path, monkeypatch):
+    from installer import lock, wine
+    data = _fake_wine_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(wine, "find_wine", lambda d, **k: (None, "none"))
+    monkeypatch.setattr(wine, "load_pinned", lambda path=None: object())
+    inner = []
+
+    def download(d, pin, log, progress=None):
+        assert lock.held(data / "wine" / "lock")
+        try:
+            runner.get_wine(lambda m: None)
+        except runner.RefusedRun as exc:
+            inner.append(exc.refused)
+        raise wine.WineError("stop here")
+
+    monkeypatch.setattr(wine, "download", download)
+    with pytest.raises(wine.WineError):
+        runner.get_wine(lambda m: None)
+    assert inner == [runner.Refused("busy", "Another launcher is downloading Wine.")]
+    assert not lock.held(data / "wine" / "lock")      # released on the failure
