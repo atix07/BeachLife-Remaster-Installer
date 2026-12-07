@@ -29,6 +29,17 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 
 ---
 
+> ### 🆕 New in 1.3
+> - **A real launcher.** One window to install, pick your options, update and
+>   **PLAY**. It never asks for administrator unless the game's folder needs it.
+> - **Install from your disc.** No installed game? Point the launcher at your
+>   Beach Life disc image (or the disc itself) and it unpacks and remasters the
+>   game in one go.
+> - **Multi-core rendering.** The game's drawing runs on several CPU cores:
+>   **2 to 3x faster** at 1440p, 165 fps at every zoom on an 8-core desktop.
+> - **Linux (experimental).** The same launcher runs on Linux and starts the
+>   game through Wine, which it can download for you.
+
 ## ✨ What you get
 
 <table>
@@ -84,7 +95,7 @@ DirectDraw games get on Windows 10 and 11.
 <tr>
 <td valign="top">
 
-### 🔭 Zoom all the way out <sup>new in 1.2</sup>
+### 🔭 Zoom all the way out
 The furthest zoom level now works on wide screens too. The island sits in
 the middle, and the sea carries on past the edge of the map, shaded so you
 can see where your resort ends.
@@ -92,7 +103,7 @@ can see where your resort ends.
 </td>
 <td valign="top">
 
-### 🧭 A HUD that fits your screen <sup>new in 1.2</sup>
+### 🧭 A HUD that fits your screen
 The in-game toolbar, panels and text grow with your resolution: **1.25×** at
 1920×1080 and **1.75×** at 2560×1440. Prefer it smaller? Pick a size in the
 launcher.
@@ -102,7 +113,7 @@ launcher.
 <tr>
 <td valign="top">
 
-### 🧵 Multi-core rendering
+### 🧵 Multi-core rendering <sup>new in 1.3</sup>
 The game's software drawing now runs on several CPU cores, **2 to 3x faster
 at 1440p** (measured: 2.5x by day, 2.9x at night, 3.1x in the heat haze, at
 the widest zoom). Switch it off, or pick a thread count, in
@@ -110,6 +121,12 @@ the widest zoom). Switch it off, or pick a thread count, in
 
 </td>
 <td valign="top">
+
+### 🏖️ A real launcher <sup>new in 1.3</sup>
+Install, pick your options, update and **PLAY** from one window, on Windows
+and (experimental) Linux. No installed game? It installs straight from your
+disc image.
+
 </td>
 </tr>
 </table>
@@ -243,12 +260,13 @@ and logs in `$XDG_DATA_HOME/beachlife-remaster/` (`~/.config` and
 
 On a screen smaller than 1920x1080 the game needs **gamescope**, which you
 install yourself: the dock says "This screen needs gamescope" and the link
-beside it shows the commands. The command line works too, with the same steps:
+beside it shows the commands. The command line works too, from the unpacked
+folder, with the same steps:
 
 ```
-python -m installer.cli --from-disc /path/to/Beachlife.iso    # install from your disc
-python -m installer.cli --get-wine                            # download Wine (about 70 MB)
-python -m installer.cli --play                                # start the game
+./BeachLifeRemaster --from-disc /path/to/Beachlife.iso    # install from your disc
+./BeachLifeRemaster --get-wine                            # download Wine (about 70 MB)
+./BeachLifeRemaster --play                                # start the game
 ```
 
 ## ↩️ How to uninstall
@@ -264,7 +282,7 @@ install created. (The command line's `--restore` does the same.)
 
 <br>
 
-The installer isn't code-signed (that costs money). Click **More info** →
+The launcher isn't code-signed (that costs money). Click **More info** →
 **Run anyway**.
 
 </details>
@@ -278,7 +296,10 @@ Some scanners flag _any_ app packaged with PyInstaller, because some malware is
 packaged the same way. You don't have to just trust me: all of the code is in
 this repository, MIT licensed and unobfuscated, and the launcher prints every
 single thing it does as it runs. On Windows it never uses the internet. On
-Linux it connects only when you press **DOWNLOAD WINE**.
+Linux it connects only when you press **DOWNLOAD WINE**. At release, the big
+scanners on VirusTotal (Microsoft, Kaspersky, ESET, BitDefender) report the
+launcher, its zip and the renderer DLL clean; a few small heuristic engines
+flag the zip or the DLL.
 
 </details>
 
@@ -449,12 +470,12 @@ DDrawCompat and its licence. Tests that do need the game look for one at `..`
 (or `BEACHLIFE_DIR`) and skip without it, so a clean clone runs green.
 
 ```
-installer/   preflight, backup, editions, the step sequence, the GUI
+installer/   preflight, backup, editions, the step sequence, the launcher window, Wine and Linux
 scripts/     the toolchain -- these do the actual work, driven unmodified
 tools/       build the payload, author the script patches, cut a release
-assets/      what ships: 21 screens, 2 charts, ddraw.dll, 2 ini files
+assets/      what ships: the screens and charts, ddraw.dll, the renderer DLL, the launcher's art, the Linux stand-in fonts
 docs/        the pictures on this page
-tests/       about 3600 fast, 13 slow (`-m slow`)
+tests/       about 3600 fast, 15 slow (`-m slow`)
 ```
 
 Three things in this build are load-bearing and should not be tidied away:
@@ -527,8 +548,15 @@ format that `installer/iscab.py` reads; no unshield code is shipped.
 The remaster's own code is **MIT licensed** — see `LICENSE`. Read it, build it,
 fork it, or [open an issue](https://github.com/atix07/BeachLife-Remaster-Installer/issues).
 
-Arial is used to generate the menu fonts. It isn't distributed; the installer
-uses the copy already on your system.
+Arial is used to generate the menu fonts on Windows. It isn't distributed; the
+launcher uses the copy already on your system.
+
+**Nunito** is the launcher's font, under the SIL Open Font License. On Linux
+there is no Arial, so **Liberation Sans** (OFL, metric-compatible with Arial)
+stands in for it when the menu fonts are generated, and Wine's own **Tahoma
+Bold** (LGPL) is used as is; both licences ship in the Linux download.
+**[Wine](https://www.winehq.org/)** is under the LGPL; on Linux the launcher
+downloads it only when you ask.
 
 <div align="center">
 <br>
