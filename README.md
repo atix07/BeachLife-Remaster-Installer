@@ -167,6 +167,11 @@ That's it — launch the game and play. 🎉
 > made, and if anything goes wrong it is all put back automatically. You can run
 > the installer as often as you like; it always starts from your original files.
 
+**No installed game, only the disc?** The command-line installer can build the
+game from an image of your own Beach Life disc (an ISO, or the disc's folder):
+`python -m installer.cli --from-disc Beachlife.iso --game-dir C:\Games\BeachLife`.
+The folder must not exist yet or be empty; add `--check` to only test the disc.
+
 ## ⌨️ Controls
 
 | Key | Does |
@@ -430,6 +435,9 @@ patches a copy you supply yourself.
 
 **[DDrawCompat](https://github.com/narzoul/DDrawCompat)** is by narzoul, under
 the ISC licence, shipped with its text as `DDrawCompat-LICENSE.txt`.
+
+**[unshield](https://github.com/twogood/unshield)** is under the MIT licence. Its source documents the InstallShield cabinet
+format that `installer/iscab.py` reads; no unshield code is shipped.
 
 The remaster's own code is **MIT licensed** — see `LICENSE`. Read it, build it,
 fork it, or [open an issue](https://github.com/atix07/BeachLife-Remaster-Installer/issues).
