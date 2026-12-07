@@ -302,6 +302,62 @@ def test_starting_values_else_the_defaults(make, game):
         d.controls, d.cursors, d.wrapper, d.multicore)
 
 
+def test_a_resolution_picked_in_the_game_wins_over_the_manifest(make, game):
+    """M3 (controller's ruling): the live INI holds a slot, so Options start
+    from it, not from what the remaster was made with."""
+    (game / "BeachLife.ini").write_bytes(
+        b"[Video]\r\nResWidth=1366\r\nResHeight=768\r\n")
+    win = make(game, ready(game))                # the manifest: 2560x1440
+    assert win.res_var.get() == "1366x768"
+    assert win.controls_var.get() is False       # the rest: the manifest's
+
+
+def test_a_live_resolution_that_is_no_slot_keeps_the_manifests(make, game):
+    (game / "BeachLife.ini").write_bytes(
+        b"[Video]\r\nResWidth=800\r\nResHeight=600\r\n")
+    win = make(game, ready(game))
+    assert win.res_var.get() == "2560x1440"
+
+
+@pytest.mark.parametrize("kind", ["repair", "update"])
+def test_repair_and_update_keep_the_resolution_picked_in_the_game(
+        make, game, rec, kind):
+    (game / "BeachLife.ini").write_bytes(
+        b"[Video]\r\nResWidth=1280\r\nResHeight=720\r\n")
+    view = ready(game) if kind == "repair" else View(
+        Kind.OUTDATED, "Remaster 1.1 installed; this launcher has 1.2", "",
+        "update", made=made("1.1"))
+    win = make(game, view)
+    win.run(kind)
+    assert wait(win, lambda: not win.busy and rec.calls)
+    options = rec.calls[0][1][1]
+    assert options.resolution == "1280x720"
+    assert options.display_filter == "sharp"     # the manifest's
+
+
+def test_apply_with_only_the_in_game_resolution_different_does_nothing(
+        make, game, rec):
+    (game / "BeachLife.ini").write_bytes(
+        b"[Video]\r\nResWidth=1366\r\nResHeight=768\r\n")
+    win = make(game, ready(game))
+    win.show_panel("options")
+    win.named["Apply"].invoke()
+    time.sleep(0.05)
+    win.process_messages()
+    assert win.panel is None and rec.calls == []
+
+
+def test_hud_size_comes_from_the_live_ini(make, game, tmp_path, platform):
+    """M4: the game reads its VirtualStore copy when there is one; so do
+    the Options' starting values, for the HUD size as for the resolution."""
+    (game / "BeachLife.ini").write_bytes(b"[Video]\r\nHudScale=1\r\n")
+    copy = tmp_path / "VirtualStore.ini"
+    copy.write_bytes(b"[Video]\r\nHudScale=1.25\r\n")
+    platform.live_ini = lambda g, **k: (copy, copy)
+    win = make(game, original(game))
+    assert win.hud_scale_var.get() == "Up to 1.25x"
+
+
 def test_another_folder_starts_from_its_own_values(make, game, tmp_path, views):
     win = make(game, ready(game))
     assert win.controls_var.get() is False

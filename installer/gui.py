@@ -1862,12 +1862,15 @@ class LauncherWindow:
         d = steps.Options()
         self._set_choices(d)
         try:
+            # The INI the game reads (its VirtualStore copy when there is
+            # one), for both of the keys the installer owns.
             live = platforms.current().live_ini(game)[0]
             res = steps.read_resolution(live)
             if res in steps.SLOTS:
                 self.res_var.set(res)
-            hud = steps.read_hud_scale(Path(game) / "BeachLife.ini") or "auto"
-            self.hud_scale_var.set(steps.HUD_SCALES[hud])
+            hud = steps.read_hud_scale(live) or "auto"
+            self.hud_scale_var.set(steps.HUD_SCALES.get(
+                hud, steps.HUD_SCALES["auto"]))
             scaling = steps.read_display_filter(
                 Path(game) / "DDrawCompat-BeachLife.ini") or "smooth"
             self.display_filter_var.set(steps.FILTER_LABELS[scaling])
@@ -1877,11 +1880,22 @@ class LauncherWindow:
 
     def _preselect_made(self, made):
         """The choices a remaster was made with (its manifest's options;
-        keys an older manifest lacks keep the defaults)."""
+        keys an older manifest lacks keep the defaults), the resolution as
+        the game has it now (`_made_options`)."""
         try:
             self._set_choices(self._made_options(made))
         except Exception as exc:                       # noqa: BLE001
             self.log(f"Could not read the remaster's options: {exc}")
+
+    def _live_resolution(self):
+        """The resolution in the INI the game reads, when it is one of the
+        slots (a resolution the player picked in the game), else None."""
+        try:
+            found = steps.read_resolution(
+                platforms.current().live_ini(self._game())[0])
+        except Exception:                              # noqa: BLE001
+            return None
+        return found if found in steps.SLOTS else None
 
     def _set_choices(self, o):
         """The Options panel's variables from steps.Options `o`."""
@@ -2114,6 +2128,11 @@ class LauncherWindow:
             return
         v = self.view
         old = dict(v.made.options or {})
+        # What the game has now: a resolution picked in the game is not a
+        # change to apply (the panel started from it).
+        live = self._live_resolution()
+        if live:
+            old["resolution"] = live
         target = old.get("target") or platforms.current().DEFAULT_TARGET
         new = dataclasses.replace(self._options(), target=target)
         what = runner.apply_kind(old, new)
@@ -2190,15 +2209,19 @@ class LauncherWindow:
         except Exception as exc:                       # noqa: BLE001
             self.log(f"Could not save the launcher settings: {exc}")
 
-    @staticmethod
-    def _made_options(made):
+    def _made_options(self, made):
         """The options the installed remaster was made with (its manifest's,
-        the keys this version still knows), for this system's target."""
+        the keys this version still knows), for this system's target; the
+        resolution is the live INI's when it holds a slot, so one the player
+        picked in the game survives Repair, Update and Apply (the owner's
+        call, made by the controller: M3)."""
         known = {f.name for f in dataclasses.fields(steps.Options)}
         options = steps.Options(**{k: v for k, v in (made.options or {}).items()
                                    if k in known})
+        live = self._live_resolution()
         return dataclasses.replace(
-            options, target=platforms.current().DEFAULT_TARGET)
+            options, target=platforms.current().DEFAULT_TARGET,
+            resolution=live or options.resolution)
 
     def _options(self):
         """The Options from the window's choices, for this system's target."""
