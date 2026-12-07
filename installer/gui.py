@@ -195,6 +195,8 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
 
         self.dir_var = tk.StringVar(root, value=initial_dir)
         self.res_var = tk.StringVar(root, value="1920x1080")
+        self._res_trace = None        # Options' watch on it (gui_panels)
+        self._too_large_id = None
         self.controls_var = tk.BooleanVar(root, value=True)
         self.cursors_var = tk.BooleanVar(root, value=True)
         self.wrapper_var = tk.BooleanVar(root, value=True)

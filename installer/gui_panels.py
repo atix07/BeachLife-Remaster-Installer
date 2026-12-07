@@ -22,6 +22,7 @@ class PanelsMixin:
         self.panel = name
         self.apply_refused = False
         self.files_note = ""
+        self._watch_resolution(name == "options")
         if name == "options":
             # DDrawCompat off is shown, not hidden under the fold (it is
             # also why Picture scaling is grey).
@@ -32,7 +33,32 @@ class PanelsMixin:
         self.panel = None
         self.apply_refused = False
         self.files_note = ""
+        self._watch_resolution(False)
         self.show_home()
+
+    def _watch_resolution(self, on):
+        """While Options is open, a write to `res_var` (the cycler, a
+        pre-selection) shows or hides "Larger than this screen"."""
+        if on and self._res_trace is None:
+            self._res_trace = self.res_var.trace_add(
+                "write", lambda *_: self._show_too_large())
+        elif not on and self._res_trace is not None:
+            self.res_var.trace_remove("write", self._res_trace)
+            self._res_trace = None
+
+    def _show_too_large(self):
+        """The note for the resolution chosen now; the note under it moves
+        down to make room for it, or back up."""
+        if self.panel != "options":
+            self._watch_resolution(False)  # Options went without close_panel
+            return
+        c, note = self.canvas, self._too_large_id
+        if note is None or not c.type(note):
+            return
+        large = self._slots_for_screen()[1]
+        c.itemconfigure(note, state="normal" if large else "hidden")
+        x = c.coords(self._options_note_id)[0]
+        c.coords(self._options_note_id, x, self._options_note_y[large])
 
     # --- the panel ------------------------------------------------------------
 
@@ -97,7 +123,7 @@ class PanelsMixin:
         width = self.px(x1 - x0)
         size = self.px(SIZE["row"])
         windows = self._windows()
-        slots, too_large = self._slots_for_screen()
+        slots, _ = self._slots_for_screen()
         rows = [("resolution", "Resolution", self.res_var, slots),
                 ("hud", "HUD size", self.hud_scale_var,
                  list(steps.HUD_SCALES.values()))]
@@ -121,17 +147,22 @@ class PanelsMixin:
             self._rule(body, j)
         n = len(rows) + len(ticks)
         top = body[1] + ROW_H * n + 8
-        if too_large:
-            self._text(x0, top, TOO_LARGE, SIZE["note"], fill=W.AMBER,
-                       anchor="nw", width=width)
-            top += 20
+        # "Larger than this screen" is drawn whenever slots were skipped,
+        # and shown for the slot chosen now (`_show_too_large`).
+        self._too_large_id = None
+        if len(slots) < len(steps.SLOTS):
+            self._too_large_id = self._text(x0, top, TOO_LARGE, SIZE["note"],
+                                            fill=W.AMBER, anchor="nw",
+                                            width=width)
+        self._options_note_y = (self.px(top), self.px(top + 20))
         if self.apply_refused:
             note = f"{APPLY_UNWRITABLE} {self._unwritable_advice()}".strip()
             fill = W.RED
         else:
             note, fill = OPTIONS_NOTE, W.NOTE
-        self._text(x0, top, note, SIZE["note"],
-                   fill=fill, anchor="nw", width=width)
+        self._options_note_id = self._text(x0, top, note, SIZE["note"],
+                                           fill=fill, anchor="nw", width=width)
+        self._show_too_large()
         self._sync_scaling()
 
     def _slots_for_screen(self):

@@ -696,10 +696,45 @@ def test_linux_options_keep_a_saved_resolution_that_is_too_large_with_a_note(
     assert win.res_var.get() == "2560x1440"
     win.show_panel("options")
     assert win.named["resolution"].var.get() == "2560x1440"
-    assert "Larger than this screen" in texts(win)
+    assert "Larger than this screen" in shown_texts(win)
     win.res_var.set("1920x1080")
     win._redraw()
-    assert "Larger than this screen" not in texts(win)
+    assert "Larger than this screen" not in shown_texts(win)
+
+
+def shown_texts(win):
+    c = win.canvas
+    return [text(win, i) for i in c.find_all()
+            if c.type(i) == "text" and c.itemcget(i, "state") != "hidden"]
+
+
+def test_linux_options_note_follows_the_resolution_cycled_to(make, game,
+                                                             platform):
+    """I7: the note stayed after cycling to a slot that fits (it was
+    computed at draw time only); the note under it makes room for it."""
+    on_linux(platform)
+    win = make(game, linux_view(game, (1920, 1080)))     # saved: 2560x1440
+    win.show_panel("options")
+    note_y = lambda: win.canvas.coords(                  # noqa: E731
+        next(i for i in win.canvas.find_all()
+             if win.canvas.type(i) == "text" and text(win, i) == NOTE))[1]
+    below = note_y()
+    cycler = win.named["resolution"]
+    seen = []
+    assert "Larger than this screen" in shown_texts(win)
+    for _ in cycler.values:
+        cycler.invoke()
+        seen.append((win.res_var.get(),
+                     "Larger than this screen" in shown_texts(win), note_y()))
+    up = below - win.px(20)
+    assert seen == [("1280x720", False, up), ("1366x768", False, up),
+                    ("1920x1080", False, up)]
+    win.res_var.set("2560x1440")                     # back: it returns
+    assert "Larger than this screen" in shown_texts(win)
+    assert note_y() == below
+    win.close_panel()
+    win.res_var.set("2560x1440")                     # no panel: nothing drawn
+    assert "Larger than this screen" not in shown_texts(win)
 
 
 def test_linux_game_files_names_the_wine_and_removes_the_menu_entry(
