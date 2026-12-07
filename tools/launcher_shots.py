@@ -86,6 +86,7 @@ def _platform(found, data):
     fake.unwritable_advice = windows.unwritable_advice
     fake.find_game = lambda: Path(found) if found else None
     fake.data_dir = lambda: data
+    fake.config_dir = lambda: data     # never the developer's launcher.json
     fake.default_game_dir = lambda: Path(GAME)
     fake.ensure_shortcut = lambda target, **kw: None
     fake.restart_elevated = lambda argv, cwd=None: False

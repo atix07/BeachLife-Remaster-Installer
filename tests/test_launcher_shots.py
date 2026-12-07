@@ -107,3 +107,11 @@ def test_each_state_is_reached_from_the_products_own_text(monkeypatch,
     assert "Rolled back. Your game is as it was." in eight
     assert f"FAILED at step {shots.FAIL_AT}: {plan[shots.FAIL_AT - 1]}" in eight
     assert not any("blr-shots-" in line for line in eight)
+
+
+def test_the_shots_never_touch_the_real_settings(tmp_path):
+    """M7: `data_dir` was faked but not `config_dir`, so the tool read (and
+    could overwrite) the developer's real launcher.json."""
+    fake = shots._platform(None, tmp_path)
+    assert fake.data_dir() == tmp_path
+    assert fake.config_dir() == tmp_path
