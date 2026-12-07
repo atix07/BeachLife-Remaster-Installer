@@ -223,11 +223,13 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
                                                  "bold"))
         self.log_scroll = 0          # lines back from the newest
         self.canvas.bind("<MouseWheel>", self._wheel, add="+")
-        # X11 sends the wheel as buttons 4 (up) and 5 (down)
-        self.canvas.bind("<Button-4>", lambda e: self._wheel_step(e, +3),
-                         add="+")
-        self.canvas.bind("<Button-5>", lambda e: self._wheel_step(e, -3),
-                         add="+")
+        if not self._windows():
+            # X11 sends the wheel as buttons 4 (up) and 5 (down); on
+            # Windows they are the mouse's side buttons
+            self.canvas.bind("<Button-4>", lambda e: self._wheel_step(e, +3),
+                             add="+")
+            self.canvas.bind("<Button-5>", lambda e: self._wheel_step(e, -3),
+                             add="+")
 
         for key, call in (("<Up>", lambda: self.move_focus(-1)),
                           ("<Down>", lambda: self.move_focus(+1)),

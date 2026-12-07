@@ -915,7 +915,7 @@ def _event(win, delta=0):
                                  delta=delta)
 
 
-def test_the_wheel_scrolls_the_log_on_x11(make):
+def test_the_wheel_scrolls_the_log_on_x11(make, linux):
     """X11 sends buttons 4 (up, toward older lines) and 5 (down), bound to
     the same step as one MouseWheel notch. The test window is never mapped,
     so a generated event would not arrive: the bindings are checked, and
@@ -931,6 +931,14 @@ def test_the_wheel_scrolls_the_log_on_x11(make):
     assert win.log_scroll == 0
     win._wheel(_event(win, delta=120))     # <MouseWheel>, up
     assert win.log_scroll == 3
+
+
+def test_windows_binds_only_the_mouse_wheel(make):
+    """M12: buttons 4 and 5 are X11's wheel; on Windows they are mouse
+    buttons, so they are bound only off Windows."""
+    bound = make("").canvas.bind()
+    assert "<MouseWheel>" in bound
+    assert "<Button-4>" not in bound and "<Button-5>" not in bound
 
 
 def test_the_x11_wheel_outside_the_log_does_nothing(make):
