@@ -1,5 +1,7 @@
 """lock: one holder per lock file; a dead holder's lock is taken over."""
+import errno
 import json
+import os
 import subprocess
 import sys
 
@@ -155,3 +157,48 @@ def test_a_refused_holder_removes_nothing(tmp_path):
             with lock.hold(path, "y"):
                 pass
         assert path.is_file()
+
+
+def _locking_fails(monkeypatch, err):
+    """The OS lock call fails with `err` (msvcrt on Windows, flock else)."""
+    def fail(*a, **k):
+        raise OSError(err, os.strerror(err))
+    if os.name == "nt":
+        import msvcrt
+        monkeypatch.setattr(msvcrt, "locking", fail)
+    else:
+        import fcntl
+        monkeypatch.setattr(fcntl, "flock", fail)
+
+
+@pytest.mark.parametrize("err", sorted({errno.EWOULDBLOCK, errno.EAGAIN,
+                                        errno.EACCES}))
+def test_a_lock_violation_is_busy(tmp_path, monkeypatch, err):
+    _locking_fails(monkeypatch, err)
+    with pytest.raises(lock.Busy):
+        with lock.hold(tmp_path / "a" / "lock", "x"):
+            pass
+    assert lock.held(tmp_path / "a" / "lock")
+
+
+def test_any_other_lock_error_is_raised_not_busy(tmp_path, monkeypatch):
+    """M6: every OSError was taken for "held"."""
+    _locking_fails(monkeypatch, errno.EIO)
+    with pytest.raises(OSError) as caught:
+        with lock.hold(tmp_path / "a" / "lock", "x"):
+            pass
+    assert not isinstance(caught.value, lock.Busy)
+    assert caught.value.errno == errno.EIO
+    assert not (tmp_path / "a").exists()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "lock").write_text("")
+    assert lock.held(tmp_path / "b" / "lock") is False   # cannot tell: not held
+
+
+def test_the_runner_runs_without_a_lock_it_cannot_take(tmp_path, monkeypatch):
+    from installer import runner
+    _locking_fails(monkeypatch, errno.EIO)
+    ran, refused = [], []
+    assert runner._locked(tmp_path / "lock", "x", refused.append,
+                          lambda m: None, lambda: ran.append(1) or True)
+    assert ran == [1] and refused == []

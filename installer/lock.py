@@ -12,12 +12,16 @@ record (`_LOCK_OFFSET`): other processes can still read the record.
 """
 import contextlib
 import datetime
+import errno
 import json
 import os
 from pathlib import Path
 
 _LOCK_OFFSET = 0x7FFFFFF0
 _ATTEMPTS = 20
+# What a lock call that finds the lock taken fails with: flock's EWOULDBLOCK
+# (EAGAIN), msvcrt.locking's EACCES. Any other error is not "held".
+_HELD = frozenset({errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES})
 
 
 class Busy(Exception):
@@ -25,22 +29,27 @@ class Busy(Exception):
 
 
 def _try_lock(fd) -> bool:
-    """Take the OS lock on `fd` without waiting; False when another holds it."""
+    """Take the OS lock on `fd` without waiting; False when another holds
+    it. Any other failure of the lock call is raised (OSError)."""
     if os.name == "nt":
         import msvcrt
         os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
+        except OSError as exc:
+            if exc.errno in _HELD:
+                return False
+            raise
         finally:
             os.lseek(fd, 0, os.SEEK_SET)
         return True
     import fcntl
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
+    except OSError as exc:
+        if exc.errno in _HELD:
+            return False
+        raise
     return True
 
 
@@ -76,6 +85,8 @@ def held(path) -> bool:
             _unlock(fd)
             return False
         return True
+    except OSError:              # the lock cannot be asked: not held
+        return False
     finally:
         os.close(fd)
 
@@ -96,7 +107,12 @@ def _acquire(path) -> int:
             fd = os.open(str(path), flags)
         except FileNotFoundError:        # the folder went away: try again
             continue
-        if not _try_lock(fd):
+        try:
+            locked = _try_lock(fd)
+        except OSError:
+            os.close(fd)
+            raise
+        if not locked:
             os.close(fd)
             raise Busy(_what_of(path))
         if not _same_file(fd, path):     # the holder before us unlinked it
@@ -136,7 +152,13 @@ def hold(path, what):
     made = _missing_folders(path.parent)
     try:
         fd = _acquire(path)
+    except Busy:
+        _remove_empty(made)
+        raise
     except BaseException:
+        if made:     # its folder is new, so the lock file is this call's own
+            with contextlib.suppress(OSError):
+                path.unlink()
         _remove_empty(made)
         raise
     try:
