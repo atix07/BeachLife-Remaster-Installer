@@ -150,23 +150,30 @@ the widest zoom). Switch it off, or pick a thread count, in
 ## 🚀 How to install
 
 1. **Close the game** if it's running.
-2. **[Download the installer](https://github.com/atix07/BeachLife-Remaster-Installer/releases/latest)**,
-   unzip it anywhere, and run **`BeachLifeRemaster.exe`**.
-3. Click **Yes** when Windows asks for permission — the game usually lives in
-   `Program Files`, and nothing can change files there without it.
-4. The installer finds your game by itself in most cases. If it doesn't,
-   click **Game folder** and choose the folder that contains
-   **`BeachLife.exe`**.
-5. Press **Install mod**, or first open **Options** to pick your resolution,
-   the HUD size and the picture scaling.
+2. **[Download the launcher](https://github.com/atix07/BeachLife-Remaster-Installer/releases/latest)**,
+   unzip it anywhere you like to keep it, and run **`BeachLifeRemaster.exe`**.
+3. The launcher finds your game by itself in most cases ("✓ Found it").
+   If it doesn't, click **Choose game folder…** and pick the folder that
+   contains **`BeachLife.exe`**. No installed game, only the disc? Use the
+   right-hand tile: **Choose disc image…** (or a disc drive or folder) unpacks
+   the game and remasters it in one go.
+4. Press **INSTALL REMASTER**, or first open **Options** to pick your
+   resolution, the HUD size and the picture scaling.
+5. If the game is in `Program Files`, the launcher says it cannot write there
+   and offers **RESTART AS ADMINISTRATOR**: click it, then **Yes** when Windows
+   asks. It only asks when it has to change files there.
 
-<p align="center"><img src="docs/images/installer.webp" alt="The installer's main screen" width="80%"></p>
+<p align="center"><img src="docs/images/installer.webp" alt="The launcher's main screen" width="80%"></p>
 
-That's it — launch the game and play. 🎉
+That's it — press **PLAY**. 🎉 From then on, start the game from the launcher
+(it puts a **Beach Life Remaster** shortcut in the Start menu): it checks the
+game is ready, starts it, and offers **UPDATE** when you run a newer
+launcher. Your saves and your in-game settings are kept.
 
 > 🛟 **Your files are safe.** Everything is backed up before a single change is
-> made, and if anything goes wrong it is all put back automatically. You can run
-> the installer as often as you like; it always starts from your original files.
+> made, and if anything goes wrong it is all put back automatically, and the
+> launcher says so. You can install as often as you like; it always starts from
+> your original files.
 
 **No installed game, only the disc?** The command-line installer can build the
 game from your own Beach Life disc (an .iso image, or the folder or drive that
@@ -186,8 +193,8 @@ The folder must not exist yet or be empty; add `--check` to only test the disc.
 | **Space** or mouse wheel | Rotate a building while placing it |
 | **M** · **F2** · **F4** · **F5** | Music player · Options · Save · Load |
 
-Don't want the new keys? Untick **modern controls** in the installer and the
-original layout stays exactly as it was.
+Don't want the new keys? Untick **Modern controls** in the launcher's
+**Options** and press **Apply**: the original layout stays exactly as it was.
 
 ## 🐧 Linux (experimental)
 
@@ -207,8 +214,9 @@ yourself (a Steam Deck already has it).
 
 ## ↩️ How to uninstall
 
-Run the installer again and press **Uninstall mod**. Everything goes back to
-how it was, including removing `ddraw.dll` and the folders the install created.
+Open the launcher, then **Game files** → **Uninstall remaster**. Everything
+goes back to how it was, including removing `ddraw.dll` and the folders the
+install created. (The command line's `--restore` does the same.)
 
 ## ❓ Common problems
 
@@ -302,7 +310,7 @@ It's the folder containing `BeachLife.exe` — usually
 
 <br>
 
-In the installer's **Options**, **HUD size** sets the largest size the HUD may
+In the launcher's **Options**, **HUD size** sets the largest size the HUD may
 use. **Auto** (the default) gives 1× below 1920×1080, 1.25× at 1920×1080 and
 1.75× at 2560×1440. **Up to 1.25×** and **Classic (1×)** keep it smaller. You
 can also set `HudScale=` under `[Video]` in `BeachLife.ini` to `auto`, `1.25`
@@ -316,7 +324,7 @@ or `1`, with the game closed: the game rewrites that file when it exits.
 <br>
 
 When your screen isn't the resolution the game runs at, DDrawCompat scales the
-picture to fit. In the installer's **Options**, **Picture scaling** chooses
+picture to fit. In the launcher's **Options**, **Picture scaling** chooses
 how: **Smooth** (the default), **Sharp**, or **Pixel-perfect**, which never
 blurs but leaves black borders unless your screen is an exact multiple of the
 game's resolution.
@@ -335,7 +343,9 @@ themselves, or see how it works. **You don't need any of it to play.**
 
 <br>
 
-The window is a thin shell over a headless entry point:
+The launcher window is a thin shell over a headless entry point. With no
+argument (or `--window [--game-dir DIR]`, what "Restart as administrator"
+passes) the window opens; any other argument runs the command line:
 
 ```
 BeachLifeRemaster.exe --game-dir "C:\Games\Beach Life"
@@ -407,7 +417,10 @@ Three things in this build are load-bearing and should not be tidied away:
 - **PyInstaller is onedir, not onefile.** A onefile build unpacks itself into a
   temp directory and runs from there, which is what a dropper does — Kaspersky
   deleted the first onefile build of this seconds after it was written.
-- **`uac_admin=True`**, because the game lives in Program Files.
+- **`uac_admin=False`**: the launcher opens on every play, so it never asks
+  for administrator at start. When the game is in a folder it cannot write to
+  (Program Files), the window offers "Restart as administrator" for the action
+  that must write there; PLAY works un-elevated.
 - **`.gitattributes` marks `*.diff` as `-text`.** Those patches are parsed
   byte-exactly; if git rewrote them to CRLF on checkout they would all fail.
 

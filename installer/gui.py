@@ -312,6 +312,22 @@ def _fit_end(font, text: str, width: int) -> str:
     return text[:lo].rstrip() + "…"
 
 
+def _fit_clause(font, text: str, width: int) -> str:
+    """`text`, or when it does not fit `width`, its longest head that ends a
+    clause (before ", ", ". " or "; ") with an ellipsis; else `_fit_end`.
+    A long dock title then reads as a thought, not a cut word."""
+    if font.measure(text) <= width:
+        return text
+    best = None
+    for i, ch in enumerate(text):
+        if ch in ",.;" and text[i + 1:i + 2] == " ":
+            head = text[:i].rstrip() + "…"
+            if font.measure(head) > width:
+                break
+            best = head
+    return best if best is not None else _fit_end(font, text, width)
+
+
 BREAKS = " \\/"
 
 
@@ -452,6 +468,7 @@ class LauncherWindow:
         self._checking = set()       # the kinds whose latest check is out
         self._pending = 0            # worker checks not yet drained
         self._installed_to = None    # a disc install's folder, until done
+        self._shortcut_checked = False   # the start's Start-menu check ran
         self._widgets = []
         self._photos = {}
         self._after = None
@@ -892,13 +909,13 @@ class LauncherWindow:
 
     def _paint_dock(self):
         """The dock's texts, fitted to the room left of the main button: a
-        long title is cut at its end, a folder at the end of the detail is
+        long title is cut at a clause's end, a folder at the end of the detail is
         shortened from the left (`_fit`)."""
         if self.dock_title_id is None:
             return
         title, detail, dot = self.dock_state
         room = self.detail_room()
-        title = _fit_end(self.title_font, title, room - self.px(17))
+        title = _fit_clause(self.title_font, title, room - self.px(17))
         game = self._game()
         if game and detail.endswith(game):
             detail = _fit(self.dock_font, detail[:-len(game)], game, room)
@@ -1244,6 +1261,7 @@ class LauncherWindow:
                 # A remastered game: Options start from what it was made
                 # with (after an Apply, that is what was applied).
                 self._preselect_made(view.made)
+                self._shortcut_on_start()
             if log and view.report is not None:
                 for message in view.report.messages:
                     self._append_log(message)
@@ -1400,14 +1418,21 @@ class LauncherWindow:
         if v.kind is Kind.ORIGINAL:
             start = self._line(0, 0, left, FOUND_IT, self.body_bold, TILE_OK,
                                tag, bold=True)
-        path = _fit_lines(self.body_font, game,
-                          [width - self.px(start - left), width]) if game else []
+        message = (v.report.messages[0] if v.report is not None
+                   and v.report.messages else v.title)
+        widths = [width - self.px(start - left), width]
+        path = _fit_lines(self.body_font, game, widths) if game else []
+        if len(path) > 1:
+            # A long message (the unwritable folder's) keeps its last words:
+            # the path gives up its second line (the dock shows it whole).
+            _, y0, _, bottom = self._tile_inner(0)
+            room = int((bottom - (y0 + TILE_BODY_Y)) // TILE_LINE)
+            if len(_wrap(self.body_font, message, width, room)) + 2 > room:
+                path = _fit_lines(self.body_font, game, widths[:1])
         for k, line in enumerate(path):
             if line:
                 self._line(0, k, start if k == 0 else left, line,
                            self.body_font, TILE_TEXT, tag)
-        message = (v.report.messages[0] if v.report is not None
-                   and v.report.messages else v.title)
         self._paragraph(0, len(path), message, tag)
         self._tile_button(0, CHOOSE_OTHER_FOLDER, self.browse, "folder-choose")
 
@@ -2032,12 +2057,29 @@ class LauncherWindow:
 
         threading.Thread(target=wrapped, daemon=True).start()
 
+    def _shortcut_on_start(self):
+        """Tk thread, once per start, when a remastered game is known: if the
+        Start-menu shortcut does not point at this launcher (never made, or
+        the launcher was moved or updated into another folder), make it again
+        on the worker. Only the frozen build has a launcher to point at."""
+        if self._shortcut_checked or not getattr(sys, "frozen", False):
+            return
+        self._shortcut_checked = True
+        if self.data_dir is None:
+            return
+        saved = launcher_state.load_settings(self.data_dir).shortcut_target
+        if saved == str(sys.executable):
+            return
+        threading.Thread(target=self._shortcut, daemon=True).start()
+
     def _shortcut(self):
-        """Worker thread, after a successful install of the frozen build: the
-        Start-menu shortcut to this launcher, remembered in the settings.
-        Never fatal: a failure costs a line in the log."""
+        """Worker thread, after a successful install of the frozen build (or
+        on start, see `_shortcut_on_start`): the Start-menu shortcut to this
+        launcher, its target remembered in the settings. Never fatal: a
+        failure costs a line in the log."""
+        target = Path(sys.executable)
         try:
-            link = platforms.current().ensure_shortcut(Path(sys.executable))
+            link = platforms.current().ensure_shortcut(target)
         except Exception:                              # noqa: BLE001
             link = None
         if link is None:
@@ -2047,7 +2089,7 @@ class LauncherWindow:
             return
         try:
             s = launcher_state.load_settings(self.data_dir)
-            s.shortcut_target = str(link)
+            s.shortcut_target = str(target)
             launcher_state.save_settings(self.data_dir, s)
         except Exception as exc:                       # noqa: BLE001
             self.log(f"Could not save the launcher settings: {exc}")

@@ -206,3 +206,13 @@ def test_every_tool_step_names_its_tool():
     named = [s for s in plan if s.tool]
     assert len(named) >= 30, "most steps invoke a tool and should say which"
     assert all(s.tool.endswith(".py") for s in named)
+
+
+def test_the_build_does_not_demand_administrator():
+    """The launcher starts without a UAC prompt and elevates on demand
+    ("Restart as administrator"); the payload, launcher art included, ships
+    whole as data."""
+    import re
+    spec = (ROOT / "BeachLifeRemaster.spec").read_text(encoding="utf-8")
+    assert re.findall(r"^\s*uac_admin\s*=\s*(\w+)", spec, re.M) == ["False"]
+    assert 'datas=[("payload", "payload")]' in spec

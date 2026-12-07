@@ -150,8 +150,9 @@ def _system_program(*parts) -> str:
 def launch_as_player(exe, cwd) -> None:
     """Start `exe` in folder `cwd` as the signed-in player, not elevated.
 
-    The installer runs as administrator (uac_admin=True), and so would a
-    game it started directly. Handing the start to explorer.exe drops the
+    Used when the launcher itself runs elevated ("Restart as administrator"
+    or a player's own "Run as administrator"); a game it started directly
+    would be elevated too. Handing the start to explorer.exe drops the
     elevation but also the working folder: explorer starts programs in
     System32, and the game opens BeachLife.ini and Data\\ relative to its
     working folder. A shortcut carries a working folder, so one is written

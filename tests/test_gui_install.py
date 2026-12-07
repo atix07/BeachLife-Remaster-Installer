@@ -610,14 +610,56 @@ def test_frozen_success_makes_the_start_menu_shortcut(make, views, rec,
     assert len(platform.shortcuts) == 1
     target, thread = platform.shortcuts[0]
     assert target == exe and thread is not threading.main_thread()
+    # the setting is what the link points at, so a moved launcher is seen
     s = launcher_state.load_settings(platform.data)
-    assert s.shortcut_target == str(platform.link)
+    assert s.shortcut_target == str(exe)
+
+
+def test_gui_shortcut_on_start(make, views, platform, monkeypatch, tmp_path):
+    """Frozen, with a remastered game known and the link not pointing at
+    this launcher: the link is (re)made once on start, on the worker; the
+    next start, with the target saved, leaves it alone."""
+    exe = tmp_path / "moved" / "BeachLifeRemaster.exe"
+    frozen(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    launcher_state.save_settings(platform.data, launcher_state.Settings(
+        game_dir=None, shortcut_target=r"C:\old\BeachLifeRemaster.exe"))
+    views.table[FOUND] = ready()
+    win = make(FOUND)
+    assert wait(win, lambda: platform.shortcuts)
+    win.process_messages()
+    assert len(platform.shortcuts) == 1
+    target, thread = platform.shortcuts[0]
+    assert target == exe and thread is not threading.main_thread()
+    assert wait(win, lambda: launcher_state.load_settings(
+        platform.data).shortcut_target == str(exe))
+    win.refresh()
+    assert settle(win)
+    assert len(platform.shortcuts) == 1          # once per start
+    make(FOUND)                                  # the next start
+    time.sleep(0.2)
+    assert len(platform.shortcuts) == 1
+
+
+@pytest.mark.parametrize("case", ["source", "not-remastered", "no-game"])
+def test_no_shortcut_on_start(make, views, platform, monkeypatch, tmp_path,
+                              case):
+    """Not frozen, or no remastered game known: nothing on start."""
+    if case != "source":
+        frozen(monkeypatch, tmp_path)
+    views.table[FOUND] = original() if case == "not-remastered" else ready()
+    make("" if case == "no-game" else FOUND)
+    time.sleep(0.2)
+    assert platform.shortcuts == []
 
 
 def test_no_shortcut_after_a_failure_or_an_uninstall(make, views, rec,
                                                      platform, monkeypatch,
                                                      tmp_path):
     frozen(monkeypatch, tmp_path)
+    # the link already points here, so the start leaves it alone
+    launcher_state.save_settings(platform.data, launcher_state.Settings(
+        shortcut_target=sys.executable))
     views.table[FOUND] = ready()
     win = make(FOUND)
     _fail(win, rec, "install", monkeypatch)

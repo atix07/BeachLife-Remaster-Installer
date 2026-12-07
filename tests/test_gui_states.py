@@ -273,6 +273,43 @@ def test_restart_when_frozen_passes_only_the_window_args(make, views, platform,
     assert platform.cwds == [None]
 
 
+def test_a_long_refusal_keeps_its_last_words_in_the_tile(make, views):
+    """preflight's unwritable message is four lines in the tile: the path
+    gives up its second line so the advice is not cut (the owner's
+    screenshot 9)."""
+    message = ("This folder cannot be written to, so the install would fail "
+               "part way through. Close the game if it is running. Use "
+               "Restart as administrator, or move the game out of Program "
+               "Files.")
+    views[FOUND] = refused(message, "restart-elevated")
+    win = make(FOUND)
+    text = tile_text(win, "folder")
+    assert text.endswith(message)
+    assert "…" in text and "Beach Life" in text
+    # the dock's title, too long beside RESTART AS ADMINISTRATOR, is cut at
+    # the end of a clause rather than mid-sentence
+    assert dock(win)[0] == "This folder cannot be written to…"
+
+
+def test_fit_clause_prefers_a_clause_end():
+    font = types.SimpleNamespace(measure=len)
+    assert gui._fit_clause(font, "short", 10) == "short"
+    assert gui._fit_clause(font, "One two, three four. Five", 12) == "One two…"
+    assert gui._fit_clause(font, "One two, three four. Five", 20) == (
+        "One two, three four…")
+    # no clause end that fits: cut at the end, as _fit_end
+    assert gui._fit_clause(font, "Onetwothree, four", 6) == (
+        gui._fit_end(font, "Onetwothree, four", 6))
+
+
+def test_a_short_refusal_keeps_the_whole_path(make, views):
+    views[FOUND] = refused("The launcher cannot write to this folder.",
+                           "restart-elevated")
+    win = make(FOUND)
+    assert tile_text(win, "folder") == (
+        gui.FOLDER_TITLE + FOUND + "The launcher cannot write to this folder.")
+
+
 def test_restart_refused_by_windows_says_so(make, views, platform):
     views[FOUND] = refused("Cannot write here.", "restart-elevated")
     platform.allow = False

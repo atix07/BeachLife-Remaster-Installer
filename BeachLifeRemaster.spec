@@ -34,6 +34,9 @@ a = Analysis(
     ["installer/gui.py"],
     pathex=["."],
     binaries=[],
+    # payload/ whole: the tools and data the install needs, and
+    # payload/launcher (the window's art and the Nunito font, built by
+    # tools/build_payload.py from assets/launcher).
     datas=[("payload", "payload")],
     # The 12 tools in payload/scripts/ are DATA, loaded at run time with
     # importlib. PyInstaller never analyses them, and installer/ itself
@@ -71,13 +74,14 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    # Embed a UAC manifest requesting administrator. The game usually lives in
-    # Program Files -- that is where its 2002 installer puts it -- and writing
-    # there needs elevation. Without this the install got as far as creating
-    # .remaster, failed with WinError 5, and told the player to re-run as
-    # admin AFTER wasting their time. Asking up front is the whole point of an
-    # installer.
-    uac_admin=True,
+    # No administrator at start. The launcher is opened every time the player
+    # plays, and a UAC prompt each time is wrong for a launcher. The game
+    # often lives in Program Files, where writing needs elevation: the window
+    # checks the folder first (launcher_state.classify, preflight's write
+    # probe) and offers "Restart as administrator" only for an action that
+    # must write there, so an install never fails half-way on WinError 5.
+    # A remastered game in Program Files still plays un-elevated.
+    uac_admin=False,
 )
 
 coll = COLLECT(
