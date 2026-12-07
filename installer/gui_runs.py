@@ -24,8 +24,8 @@ from installer.gui_layout import (BACKDROP_EVERY, BUSY_BAR_H, BUSY_BAR_Y,
     DISC_KEPT, DOCK, DOCK_PAD_LEFT, DOCK_PAD_RIGHT, ELEVATION_REFUSED, FAILED,
     FAILED_BAR_H, FAILED_BAR_Y, FAILED_DETAIL_Y, FAILED_DISC_KEPT,
     FAILED_TITLE_Y, FROST_BLUR, GET_WINE, PANEL, PANEL_PAD_X, PANEL_PAD_Y,
-    PANEL_RADIUS, PANEL_TITLE_H, RUNS, SIZE, SMALL_BUTTON_H, STARTING, TITLE,
-    UNINSTALL_ASK, UNPACKING, _eta, _headline, _overlaps)
+    PANEL_RADIUS, PANEL_TITLE_H, RUNS, SIZE, SMALL_BUTTON_H, START_FAILED,
+    STARTING, TITLE, UNINSTALL_ASK, UNPACKING, _eta, _headline, _overlaps)
 
 
 class RunsMixin:
@@ -676,18 +676,22 @@ class RunsMixin:
 
     def _play_work(self, game):
         """Worker thread: only posts to the queue."""
+        system_wine = False
         try:
             result = launch.check(game)
             if isinstance(result, launch.Blocked):
                 outcome = ("blocked", result)
             else:
+                system_wine = (result.wine is not None
+                               and result.wine.source == "system")
                 result = launch.start(result, self.log)
                 outcome = (("started" if isinstance(result, launch.Started)
                             else "stopped"), result)
         except Exception as exc:                       # noqa: BLE001
             # OSError, wine.WineError (launch.start's), or anything else:
-            # the dock says it, the window stays.
-            outcome = ("error", str(exc))
+            # the dock says it, the window stays. A system Wine that could
+            # not make its prefix gets the download offered.
+            outcome = ("error", (str(exc), system_wine))
         self.messages.put(("play", outcome))
 
     def _on_play(self, what, result):
@@ -703,15 +707,19 @@ class RunsMixin:
             self._append_log(f"{title} Log: {result.logfile}")
             for line in result.tail:
                 self._append_log(line)
-            if result.system_wine:
-                self._play_note(title, "red", self._download_advice())
-                if not self.details_open:
-                    self.toggle_details()
-                return
+            advice = self._download_advice() if result.system_wine else None
+            self._play_note(title, "red", advice or "", get_wine=bool(advice))
         else:
-            title = f"Could not start the game: {result}"
-            self._append_log(title)
-        self._play_note(title, "red")
+            # The dock: the error's first line as a sentence; Details: all
+            # of it (Wine's tail after a prefix failure).
+            text, system_wine = result
+            lines = text.splitlines() or [""]
+            self._append_log(f"{START_FAILED}: {lines[0]}")
+            for line in lines[1:]:
+                self._append_log(line)
+            advice = self._download_advice() if system_wine else None
+            self._play_note(START_FAILED, "red", launch.sentence(lines[0]),
+                            get_wine=bool(advice))
         if not self.details_open:
             self.toggle_details()
 
@@ -727,13 +735,13 @@ class RunsMixin:
         self._append_log(advice)
         return advice
 
-    def _play_note(self, title, dot, advice=None):
-        """The dock says `title` (the home dock's button and link stay, so
-        PLAY can be tried again); with `advice` it is the detail, and
-        DOWNLOAD WINE is the main button."""
+    def _play_note(self, title, dot, detail="", get_wine=False):
+        """The dock says `title` and `detail` (the home dock's button and
+        link stay, so PLAY can be tried again); with `get_wine` DOWNLOAD
+        WINE is the main button."""
         _, self.main_spec, self.link_spec = self._dock_for(self._active())
-        if advice:
+        if get_wine:
             self.main_spec = (GET_WINE, lambda: self.run("get-wine"), True)
             self.link_spec = None
-        self.dock_state = (title, advice or "", dot)
+        self.dock_state = (title, detail, dot)
         self._redraw()

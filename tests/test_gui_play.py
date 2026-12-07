@@ -134,17 +134,20 @@ def test_the_game_already_running_refuses_play(make, views, fake):
     assert wait_until(win, lambda: not win.root.winfo_exists())
 
 
-@pytest.mark.parametrize("exc", [OSError("access denied"),
-                                 wine.WineError("no prefix")])
-def test_a_start_that_raises_is_a_red_dock_and_details(make, views, fake, exc):
+@pytest.mark.parametrize("exc,detail", [
+    (OSError("access denied"), "Access denied."),
+    (wine.WineError("no prefix"), "No prefix.")])
+def test_a_start_that_raises_is_a_red_dock_and_details(make, views, fake, exc,
+                                                       detail):
     fake.start_raises = exc
     win = window(make, views, fake)
     win.named["main"].invoke()
     assert wait_until(win, lambda: win.details_open)
     assert win.root.winfo_exists()
-    assert dock(win)[0] == f"Could not start the game: {exc}"
+    assert dock(win) == ("Could not start the game", detail)
     assert win.dock_dot.colour == W.RED
     assert any(str(exc) in line for line in win.log_lines)
+    assert main(win) == ("PLAY", True)       # try again
 
 
 def test_a_second_click_while_starting_is_ignored(make, views, fake):
@@ -297,3 +300,50 @@ def test_the_window_words_the_download_offer_for_its_button(monkeypatch):
     assert cli._download_offer() == (
         "Run again with --get-wine to download Wine 11.0 (70 MB), or install "
         "Wine 10.0 or newer from your distribution.")
+
+
+PREFIX_FAILED = wine.WineError(
+    "could not create the Wine prefix (exit 1):\nwine: chdir to /d/prefix : "
+    "No such file or directory\nwine: second line")
+
+
+def _system_ready(source="system"):
+    return launch.Ready(Path(TARGET), wine.Wine(("wine",), (11, 0), source),
+                        None)
+
+
+def test_a_prefix_failure_with_a_system_wine_offers_the_download(
+        make, views, fake, on_linux, monkeypatch):
+    """I1: the dock says the error's first line as a sentence, Details holds
+    the whole of it, and DOWNLOAD WINE is the way out (as after a stop)."""
+    from installer import cli
+    monkeypatch.setattr(cli, "_download_offer",
+                        lambda window=False: "Get Wine 11.0 (70 MB).")
+    fake.check_result = _system_ready()
+    fake.start_raises = PREFIX_FAILED
+    win = window(make, views, fake)
+    win.named["main"].invoke()
+    assert wait_until(win, lambda: win.details_open)
+    assert dock(win) == ("Could not start the game",
+                         "Could not create the Wine prefix (exit 1).")
+    assert win.dock_dot.colour == W.RED
+    assert main(win) == ("DOWNLOAD WINE", True)
+    assert "play-old" not in win.named
+    for line in ("wine: chdir to /d/prefix : No such file or directory",
+                 "wine: second line", "Get Wine 11.0 (70 MB)."):
+        assert line in win.log_lines
+
+
+def test_a_prefix_failure_with_our_own_wine_offers_no_download(
+        make, views, fake, on_linux, monkeypatch):
+    from installer import cli
+    monkeypatch.setattr(cli, "_download_offer", lambda window=False: "Get Wine.")
+    fake.check_result = _system_ready("downloaded")
+    fake.start_raises = PREFIX_FAILED
+    win = window(make, views, fake)
+    win.named["main"].invoke()
+    assert wait_until(win, lambda: win.details_open)
+    assert dock(win) == ("Could not start the game",
+                         "Could not create the Wine prefix (exit 1).")
+    assert main(win) == ("PLAY", True)
+    assert "Get Wine." not in win.log_lines

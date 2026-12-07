@@ -45,6 +45,17 @@ class Stopped:
     system_wine: bool
 
 
+def sentence(text) -> str:
+    """`text` as one sentence: the first letter upper case, a full stop at
+    the end (a trailing colon or semicolon gives way to it). Empty stays
+    empty."""
+    text = str(text or "").strip().rstrip(":;,").rstrip()
+    if not text:
+        return ""
+    text = text[0].upper() + text[1:]
+    return text if text[-1] in ".!?" else text + "."
+
+
 def _is_linux() -> bool:
     return platforms.current().NAME == "linux"
 

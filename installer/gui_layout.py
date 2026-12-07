@@ -96,6 +96,7 @@ TILE_LINK_H = 22
 
 CHECKING = "Checking the game folder…"
 STARTING = "Starting Beach Life…"
+START_FAILED = "Could not start the game"
 CHECKING_DISC = "Checking the disc image…"
 NO_GAME_DETAIL = "Choose your game folder or a disc image."
 ELEVATION_REFUSED = ("Windows did not allow it. Run the launcher as "
