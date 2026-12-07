@@ -36,6 +36,7 @@ with open(os.path.join(ROOT, "installer", "steps.py"), encoding="utf-8") as _f:
     VERSION = next(line.split('"')[1] for line in _f
                    if line.startswith("REMASTER_VERSION = "))
 DIST = "dist"
+APP = "BeachLifeRemaster"
 WINDOWS_ZIP = "Beach-Life-Remaster-Installer.zip"
 LINUX_TAR = "Beach-Life-Remaster-Linux.tar.gz"
 
@@ -55,6 +56,11 @@ LINUX_EXTRAS = [
     (os.path.join("payload", "fonts", "COPYING.LIB-Wine.txt"),
      "COPYING.LIB-Wine.txt"),
 ]
+
+
+def exe_name(platform):
+    """The app's binary for `platform` ("win32" or a Linux one)."""
+    return APP if platform.startswith("linux") else APP + ".exe"
 
 
 def die(msg):
@@ -103,7 +109,7 @@ def build(platform, root, version):
 
 
 def _build_windows(root, version):
-    app_dir = _inputs(root, "BeachLifeRemaster.exe", WINDOWS_EXTRAS)
+    app_dir = _inputs(root, exe_name("win32"), WINDOWS_EXTRAS)
     out = os.path.join(root, DIST, WINDOWS_ZIP)
     if os.path.isfile(out):
         os.remove(out)
@@ -115,27 +121,32 @@ def _build_windows(root, version):
     return out
 
 
+def tidy(info, main_binary):
+    """The tar filter: owner root, no names, and every mode set outright
+    (folders and the binary 0755, every other file 0644). The build's own
+    modes are not kept: on drvfs every file is 0777."""
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    info.mode = 0o755 if info.isdir() or info.name == main_binary else 0o644
+    return info
+
+
 def _build_linux(root, version):
-    app_dir = _inputs(root, "BeachLifeRemaster", LINUX_EXTRAS)
+    exe = exe_name("linux")
+    app_dir = _inputs(root, exe, LINUX_EXTRAS)
     out = os.path.join(root, DIST, LINUX_TAR)
     if os.path.isfile(out):
         os.remove(out)
-    main_binary = f"BeachLifeRemaster-{version}/BeachLifeRemaster"
+    main_binary = f"BeachLifeRemaster-{version}/{exe}"
 
-    def tidy(info):
-        info.uid = info.gid = 0
-        info.uname = info.gname = ""
-        if info.name == main_binary:
-            info.mode = 0o755
-        elif info.name.count("/") == 0:     # README and the licences
-            info.mode = 0o644
-        return info                          # the rest keeps its mode
+    def _tidy(info):
+        return tidy(info, main_binary)
 
     with tarfile.open(out, "w:gz") as t:
         for full, arc in _app_files(app_dir, version):
-            t.add(full, arc, recursive=False, filter=tidy)
+            t.add(full, arc, recursive=False, filter=_tidy)
         for src, arc in LINUX_EXTRAS:
-            t.add(os.path.join(root, src), arc, filter=tidy)
+            t.add(os.path.join(root, src), arc, filter=_tidy)
     return out
 
 
@@ -147,7 +158,7 @@ def main():
     a = ap.parse_args()
 
     out = build(sys.platform, ROOT, a.version)
-    exe = "BeachLifeRemaster.exe" if not sys.platform.startswith("linux")         else "BeachLifeRemaster"
+    exe = exe_name(sys.platform)
     exe_path = os.path.join(ROOT, DIST, "BeachLifeRemaster", exe)
     print(f"wrote {out}  ({os.path.getsize(out) / 1e6:.1f} MB)")
     print()
