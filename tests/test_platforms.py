@@ -484,9 +484,12 @@ def test_linux_desktop_entry_quotes_the_path(tmp_path):
                  "Comment=Beach Life Remaster launcher", "Categories=Game;",
                  "Icon=beachlife-remaster", "Terminal=false"):
         assert want in lines
-    copied = (home / ".local" / "share" / "icons" / "hicolor" / "256x256"
+    # M3: the logomark is 128x128, so it goes under 128x128
+    copied = (home / ".local" / "share" / "icons" / "hicolor" / "128x128"
               / "apps" / "beachlife-remaster.png")
     assert copied.read_bytes() == b"\x89PNG"
+    assert not (home / ".local" / "share" / "icons" / "hicolor"
+                / "256x256").exists()
 
 
 def test_linux_desktop_entry_is_rewritten_for_a_new_target(tmp_path):
@@ -517,13 +520,26 @@ def test_linux_remove_shortcut_removes_only_ours(tmp_path):
     path, _ = entry_lines(home)
     other = path.parent / "other.desktop"
     other.write_text("[Desktop Entry]\n")
-    other_icon = home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "other.png"
+    other_icon = home / ".local" / "share" / "icons" / "hicolor" / "128x128" / "apps" / "other.png"
     other_icon.write_bytes(b"x")
     assert linux.remove_shortcut(env={}, home=home) is True
     assert not path.exists()
     assert other.exists() and other_icon.exists()
     assert not (other_icon.parent / "beachlife-remaster.png").exists()
     assert linux.remove_shortcut(env={}, home=home) is False
+
+
+def test_linux_remove_shortcut_also_removes_an_older_256_icon(tmp_path):
+    """M3: an older build put the 128x128 logomark under 256x256."""
+    home = tmp_path / "home"
+    old = (home / ".local" / "share" / "icons" / "hicolor" / "256x256"
+           / "apps")
+    old.mkdir(parents=True)
+    (old / "beachlife-remaster.png").write_bytes(b"png")
+    (old / "other.png").write_bytes(b"x")
+    assert linux.remove_shortcut(env={}, home=home) is True
+    assert not (old / "beachlife-remaster.png").exists()
+    assert (old / "other.png").exists()
 
 
 def test_linux_open_folder_is_detached():

@@ -216,10 +216,14 @@ def shortcut_failure():
     return _failure
 
 
+def _icon_path(base, size):
+    return base / "icons" / "hicolor" / size / "apps" / (ICON_NAME + ".png")
+
+
 def _entry_paths(env, home):
+    """(the menu entry, its icon: the 128x128 logomark)."""
     base = _xdg("XDG_DATA_HOME", (".local", "share"), env, home)
-    return (base / "applications" / ENTRY_NAME,
-            base / "icons" / "hicolor" / "256x256" / "apps" / (ICON_NAME + ".png"))
+    return base / "applications" / ENTRY_NAME, _icon_path(base, "128x128")
 
 
 def _exec_value(target) -> str:
@@ -269,7 +273,10 @@ def remove_shortcut(env=None, home=None) -> bool:
     """Remove the entry and the icon this launcher wrote and nothing else;
     True when it removed anything."""
     removed = False
-    for path in _entry_paths(env, home):
+    # an older build put the same 128x128 icon under 256x256
+    old_icon = _icon_path(_xdg("XDG_DATA_HOME", (".local", "share"), env,
+                               home), "256x256")
+    for path in (*_entry_paths(env, home), old_icon):
         try:
             path.unlink()
             removed = True
