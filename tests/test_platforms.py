@@ -217,3 +217,76 @@ def test_windows_find_game_and_data_dir(tmp_path, monkeypatch):
 def test_unwritable_advice_per_platform():
     assert "administrator" in windows.unwritable_advice()
     assert "administrator" not in linux.unwritable_advice().lower()
+
+
+# --- elevation, starting the game, the Start-menu shortcut ------------------
+
+GAME = r"C:\Games\Beach Life"
+
+
+def test_start_game_unelevated_starts_the_exe_in_its_folder(monkeypatch):
+    monkeypatch.setattr(windows, "is_elevated", lambda: False)
+    calls = []
+    windows.start_game(GAME, popen=lambda *a, **k: calls.append((a, k)) or "proc")
+    assert calls == [(([GAME + r"\BeachLife.exe"],), {"cwd": GAME})]
+
+
+def test_start_game_elevated_hands_off_to_the_player(monkeypatch):
+    monkeypatch.setattr(windows, "is_elevated", lambda: True)
+    calls = []
+    monkeypatch.setattr(windows, "launch_as_player",
+                        lambda exe, cwd: calls.append((str(exe), str(cwd))))
+    windows.start_game(GAME)
+    assert [(ntpath.normpath(e), ntpath.normpath(c)) for e, c in calls] == [
+        (GAME + r"\BeachLife.exe", GAME)]
+
+
+def test_restart_elevated_uses_runas(monkeypatch):
+    import types
+    seen = []
+
+    def make(ret):
+        def shell_execute(*a):
+            seen.append(a)
+            return ret
+        return types.SimpleNamespace(
+            shell32=types.SimpleNamespace(ShellExecuteW=shell_execute))
+    monkeypatch.setattr(windows.ctypes, "windll", make(42), raising=False)
+    assert windows.restart_elevated(["a b", "--x"]) is True
+    assert seen == [(None, "runas", sys.executable,
+                     windows.subprocess.list2cmdline(["a b", "--x"]), None, 1)]
+    monkeypatch.setattr(windows.ctypes, "windll", make(5), raising=False)
+    assert windows.restart_elevated([]) is False
+
+
+def test_ensure_shortcut_writes_the_start_menu_link(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    seen = []
+    exe = tmp_path / "launcher" / "BeachLifeRemaster.exe"
+    link = windows.ensure_shortcut(
+        exe, run=lambda argv, **k: seen.append((argv, k["env"])))
+    argv, env = seen[0]
+    assert argv[0].lower().endswith("powershell.exe")
+    assert env["BLR_LNK"].endswith(
+        ntpath.join("Microsoft", "Windows", "Start Menu", "Programs",
+                    "Beach Life Remaster.lnk"))
+    assert env["BLR_LNK"].startswith(str(tmp_path))
+    assert env["BLR_EXE"] == str(exe)
+    assert env["BLR_CWD"] == str(exe.parent)
+    assert str(link) == env["BLR_LNK"]
+
+
+def test_ensure_shortcut_failure_is_none(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+
+    def boom(*a, **k):
+        raise OSError("no powershell")
+    assert windows.ensure_shortcut(tmp_path / "x.exe", run=boom) is None
+
+
+def test_linux_elevation_and_shortcut(tmp_path):
+    assert linux.can_elevate() is False
+    assert linux.restart_elevated([]) is False
+    assert linux.ensure_shortcut(tmp_path / "x") is None
+    with pytest.raises(NotImplementedError):
+        linux.start_game(tmp_path)

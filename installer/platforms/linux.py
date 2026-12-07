@@ -9,7 +9,9 @@ DEFAULT_TARGET = "wine"
 
 INTERFACE = ("NAME", "DEFAULT_TARGET", "default_game_dir", "find_game",
              "tool_fonts_dir", "data_dir", "screen_size", "game_running",
-             "live_ini", "unwritable_advice")
+             "live_ini", "unwritable_advice", "is_elevated",
+             "can_elevate", "restart_elevated", "start_game",
+             "ensure_shortcut")
 
 _OUTPUT = re.compile(r"^(\S+) connected( primary)?\s*(\d+)x(\d+)\+-?\d+\+-?\d+",
                      re.MULTILINE)
@@ -130,3 +132,27 @@ def live_ini(game_dir, env=None, exists=None):
 
 def unwritable_advice() -> str:
     return "Check that the folder is yours and not on a read-only drive."
+
+
+def is_elevated() -> bool:
+    try:
+        return os.geteuid() == 0
+    except AttributeError:
+        return False
+
+
+def can_elevate() -> bool:
+    return False
+
+
+def restart_elevated(argv) -> bool:
+    return False
+
+
+def start_game(game_dir, popen=None):
+    raise NotImplementedError("the Linux start is launch.start")
+
+
+def ensure_shortcut(target, *, run=None):
+    """The menu entry is stage 4."""
+    return None

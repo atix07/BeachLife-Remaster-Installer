@@ -12,6 +12,7 @@ import pytest
 tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
 from installer import gui, preflight, steps
+from installer.platforms import windows
 from installer import gui_widgets as W
 
 
@@ -189,7 +190,7 @@ def test_launch_as_player_runs_in_the_game_folder(tmp_path):
     folder.mkdir()
     bat = folder / "where.bat"
     bat.write_text('@cd > "%~dp0cwd.txt"\r\n', encoding="ascii")
-    gui.launch_as_player(bat, folder)
+    windows.launch_as_player(bat, folder)
     out = folder / "cwd.txt"
     end = time.monotonic() + 15
     while time.monotonic() < end and not (out.is_file() and out.stat().st_size):
@@ -204,10 +205,10 @@ def test_launch_falls_back_to_a_direct_start(tmp_path, monkeypatch):
 
     def run(*a, **k):
         raise OSError("no powershell")
-    monkeypatch.setattr(gui.subprocess, "run", run)
-    monkeypatch.setattr(gui.subprocess, "Popen",
+    monkeypatch.setattr(windows.subprocess, "run", run)
+    monkeypatch.setattr(windows.subprocess, "Popen",
                         lambda args, **k: calls.append((args, k.get("cwd"))))
-    gui.launch_as_player(tmp_path / "BeachLife.exe", tmp_path)
+    windows.launch_as_player(tmp_path / "BeachLife.exe", tmp_path)
     assert calls == [([str(tmp_path / "BeachLife.exe")], str(tmp_path))]
 
 
@@ -344,14 +345,14 @@ def test_launcher_runs_system_programs_by_full_path(tmp_path, monkeypatch):
     def run(args, **k):
         seen.append(args[0])
         (tmp_path / "BeachLifeRemaster-play.lnk").write_bytes(b"x")
-    monkeypatch.setattr(gui.subprocess, "run", run)
-    monkeypatch.setattr(gui.subprocess, "Popen", lambda args, **k: seen.append(args[0]))
-    monkeypatch.setattr(gui.tempfile, "gettempdir", lambda: str(tmp_path))
-    gui.launch_as_player(tmp_path / "BeachLife.exe", tmp_path)
-    windows = gui.windows_dir().lower()
+    monkeypatch.setattr(windows.subprocess, "run", run)
+    monkeypatch.setattr(windows.subprocess, "Popen", lambda args, **k: seen.append(args[0]))
+    monkeypatch.setattr(windows.tempfile, "gettempdir", lambda: str(tmp_path))
+    windows.launch_as_player(tmp_path / "BeachLife.exe", tmp_path)
+    wdir = windows.windows_dir().lower()
     assert len(seen) == 2
     for exe, name in zip(seen, ("powershell.exe", "explorer.exe")):
-        assert os.path.isabs(exe) and exe.lower().startswith(windows)
+        assert os.path.isabs(exe) and exe.lower().startswith(wdir)
         assert exe.lower().endswith(name)
 
 

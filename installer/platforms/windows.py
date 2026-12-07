@@ -2,6 +2,9 @@
 import ctypes
 import ntpath
 import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 from installer import finder
@@ -11,7 +14,9 @@ DEFAULT_TARGET = "windows"
 
 INTERFACE = ("NAME", "DEFAULT_TARGET", "default_game_dir", "find_game",
              "tool_fonts_dir", "data_dir", "screen_size", "game_running",
-             "live_ini", "unwritable_advice")
+             "live_ini", "unwritable_advice", "is_elevated",
+             "can_elevate", "restart_elevated", "start_game",
+             "ensure_shortcut")
 
 # The folders Windows virtualises for a legacy (manifest-less) 32-bit program
 # run unelevated: its writes there go to, and its reads come first from,
@@ -116,3 +121,113 @@ def live_ini(game_dir, env=None, exists=None):
 def unwritable_advice() -> str:
     return ("Use Restart as administrator, or move the game out of "
             "Program Files.")
+
+
+_SHORTCUT_PS = (
+    "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:BLR_LNK);"
+    "$s.TargetPath = $env:BLR_EXE; $s.WorkingDirectory = $env:BLR_CWD;"
+    "$s.Save()")
+
+
+def windows_dir() -> str:
+    """The Windows folder, from the API rather than the environment."""
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.kernel32.GetWindowsDirectoryW(buf, 260):
+            return buf.value
+    except (AttributeError, OSError):
+        pass
+    return r"C:\Windows"
+
+
+def _system_program(*parts) -> str:
+    """A Windows program by full path. Elevated, a bare name would be looked
+    up in this installer's own folder first."""
+    return os.path.join(windows_dir(), *parts)
+
+
+def launch_as_player(exe, cwd) -> None:
+    """Start `exe` in folder `cwd` as the signed-in player, not elevated.
+
+    The installer runs as administrator (uac_admin=True), and so would a
+    game it started directly. Handing the start to explorer.exe drops the
+    elevation but also the working folder: explorer starts programs in
+    System32, and the game opens BeachLife.ini and Data\\ relative to its
+    working folder. A shortcut carries a working folder, so one is written
+    (through the shell's own COM object, paths passed in the environment so
+    no quoting can break) and explorer opens that. If the shortcut cannot be
+    made, the game is started directly, in its folder: elevated, but
+    working."""
+    exe, cwd = Path(exe), Path(cwd)
+    try:
+        lnk = Path(tempfile.gettempdir()) / "BeachLifeRemaster-play.lnk"
+        env = dict(os.environ, BLR_LNK=str(lnk), BLR_EXE=str(exe),
+                   BLR_CWD=str(cwd))
+        if lnk.exists():
+            lnk.unlink()
+        subprocess.run(
+            [_system_program("System32", "WindowsPowerShell", "v1.0",
+                             "powershell.exe"),
+             "-NoProfile", "-NonInteractive", "-Command", _SHORTCUT_PS],
+            env=env, check=True, timeout=30, capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if not lnk.is_file():
+            raise OSError("the shortcut was not written")
+        subprocess.Popen([_system_program("explorer.exe"), str(lnk)])
+    except Exception:                                  # noqa: BLE001
+        subprocess.Popen([str(exe)], cwd=str(cwd))
+
+
+def is_elevated() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:                                  # noqa: BLE001
+        return False
+
+
+def can_elevate() -> bool:
+    return True
+
+
+def restart_elevated(argv) -> bool:
+    """Start this program again through the UAC prompt; True when it began."""
+    try:
+        params = subprocess.list2cmdline(list(argv))
+        return ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", sys.executable, params, None, 1) > 32
+    except Exception:                                  # noqa: BLE001
+        return False
+
+
+def start_game(game_dir, popen=None):
+    """Start BeachLife.exe in its folder: as the player when elevated.
+    Returns the started process, or None when the hand-off has none."""
+    exe = Path(ntpath.join(str(game_dir), "BeachLife.exe"))
+    if is_elevated():
+        launch_as_player(exe, Path(game_dir))
+        return None
+    return (popen or subprocess.Popen)([str(exe)], cwd=str(game_dir))
+
+
+def ensure_shortcut(target, *, run=None):
+    """Write the Start-menu link to `target`; its path, None on any failure."""
+    try:
+        target = Path(target)
+        appdata = os.environ.get("APPDATA")
+        if not appdata:
+            return None
+        lnk = ntpath.join(appdata, "Microsoft", "Windows", "Start Menu",
+                          "Programs", "Beach Life Remaster.lnk")
+        os.makedirs(ntpath.dirname(lnk), exist_ok=True)
+        env = dict(os.environ, BLR_LNK=lnk, BLR_EXE=str(target),
+                   BLR_CWD=str(target.parent))
+        (run or subprocess.run)(
+            [_system_program("System32", "WindowsPowerShell", "v1.0",
+                             "powershell.exe"),
+             "-NoProfile", "-NonInteractive", "-Command", _SHORTCUT_PS],
+            env=env, check=True, timeout=30, capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return Path(lnk)
+    except Exception:                                  # noqa: BLE001
+        return None

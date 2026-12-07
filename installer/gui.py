@@ -17,10 +17,7 @@ talks back through a queue rather than touching widgets from that thread --
 tkinter is not thread-safe, and a progress bar updated from a worker is a
 classic way to hang a Windows app.
 """
-import os
 import queue
-import subprocess
-import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -31,6 +28,7 @@ from PIL import ImageTk
 
 from installer import backup, cli, finder, gui_art, preflight, runner, steps
 from installer import gui_widgets as W
+from installer.platforms.windows import launch_as_player
 
 TITLE = "Beach Life Remaster – Mod Installer"
 
@@ -113,62 +111,6 @@ def _fit(font, prefix: str, path: str, width: int) -> str:
         if font.measure(text) <= width:
             return text
     return prefix + "…" + path[-12:]
-
-
-_SHORTCUT_PS = (
-    "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:BLR_LNK);"
-    "$s.TargetPath = $env:BLR_EXE; $s.WorkingDirectory = $env:BLR_CWD;"
-    "$s.Save()")
-
-
-def windows_dir() -> str:
-    """The Windows folder, from the API rather than the environment."""
-    try:
-        import ctypes
-        buf = ctypes.create_unicode_buffer(260)
-        if ctypes.windll.kernel32.GetWindowsDirectoryW(buf, 260):
-            return buf.value
-    except (AttributeError, OSError):
-        pass
-    return r"C:\Windows"
-
-
-def _system_program(*parts) -> str:
-    """A Windows program by full path. Elevated, a bare name would be looked
-    up in this installer's own folder first."""
-    return os.path.join(windows_dir(), *parts)
-
-
-def launch_as_player(exe, cwd) -> None:
-    """Start `exe` in folder `cwd` as the signed-in player, not elevated.
-
-    The installer runs as administrator (uac_admin=True), and so would a
-    game it started directly. Handing the start to explorer.exe drops the
-    elevation but also the working folder: explorer starts programs in
-    System32, and the game opens BeachLife.ini and Data\\ relative to its
-    working folder. A shortcut carries a working folder, so one is written
-    (through the shell's own COM object, paths passed in the environment so
-    no quoting can break) and explorer opens that. If the shortcut cannot be
-    made, the game is started directly, in its folder: elevated, but
-    working."""
-    exe, cwd = Path(exe), Path(cwd)
-    try:
-        lnk = Path(tempfile.gettempdir()) / "BeachLifeRemaster-play.lnk"
-        env = dict(os.environ, BLR_LNK=str(lnk), BLR_EXE=str(exe),
-                   BLR_CWD=str(cwd))
-        if lnk.exists():
-            lnk.unlink()
-        subprocess.run(
-            [_system_program("System32", "WindowsPowerShell", "v1.0",
-                             "powershell.exe"),
-             "-NoProfile", "-NonInteractive", "-Command", _SHORTCUT_PS],
-            env=env, check=True, timeout=30, capture_output=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if not lnk.is_file():
-            raise OSError("the shortcut was not written")
-        subprocess.Popen([_system_program("explorer.exe"), str(lnk)])
-    except Exception:                                  # noqa: BLE001
-        subprocess.Popen([str(exe)], cwd=str(cwd))
 
 
 class InstallerWindow:
