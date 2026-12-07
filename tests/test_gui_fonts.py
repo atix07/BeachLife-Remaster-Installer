@@ -65,11 +65,56 @@ def test_register_falls_back_when_windows_refuses(tmp_path, monkeypatch):
     assert gui_fonts.register(dirs=[_fonts(tmp_path)]) == "Segoe UI"
 
 
-def test_register_off_windows_is_the_fallback_for_now(tmp_path, calls, monkeypatch):
-    """Linux registration is stage 4; until then it never touches ctypes."""
-    monkeypatch.setattr(gui_fonts.sys, "platform", "linux")
+def test_register_elsewhere_than_windows_or_linux_is_the_fallback(
+        tmp_path, calls, monkeypatch):
+    monkeypatch.setattr(gui_fonts.sys, "platform", "darwin")
     assert gui_fonts.register(dirs=[_fonts(tmp_path)]) == "DejaVu Sans"
     assert calls == []
+
+
+def test_linux_registers_nunito_through_fontconfig(tmp_path, calls, monkeypatch):
+    """Each TTF goes to fontconfig for this process only; the Windows hook
+    stays untouched."""
+    monkeypatch.setattr(gui_fonts.sys, "platform", "linux")
+    added = []
+    monkeypatch.setattr(gui_fonts, "_add_app_font",
+                        lambda path: added.append(path) or True)
+    assert gui_fonts.register(dirs=[_fonts(tmp_path)]) == "Nunito"
+    assert sorted(added) == sorted(str(tmp_path / n) for n in FILES)
+    assert calls == []
+
+
+def test_linux_without_fontconfig_falls_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(gui_fonts.sys, "platform", "linux")
+
+    def missing(path):
+        raise OSError("libfontconfig.so.1: cannot open shared object file")
+    monkeypatch.setattr(gui_fonts, "_add_app_font", missing)
+    assert gui_fonts.register(dirs=[_fonts(tmp_path)]) == "DejaVu Sans"
+
+
+def test_linux_falls_back_when_fontconfig_refuses_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(gui_fonts.sys, "platform", "linux")
+    monkeypatch.setattr(gui_fonts, "_add_app_font",
+                        lambda path: not path.endswith("Bold.ttf"))
+    assert gui_fonts.register(dirs=[_fonts(tmp_path)]) == "DejaVu Sans"
+
+
+def test_the_fontconfig_call_is_made_with_bytes_and_no_config(monkeypatch):
+    """`FcConfigAppFontAddFile(NULL, path)`: the default config, a bytes path;
+    non-zero is success. A library without the function is a fallback."""
+    import ctypes
+    seen = []
+
+    class Lib:
+        def FcConfigAppFontAddFile(self, config, path):
+            seen.append((config, path))
+            return 1
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: Lib())
+    assert gui_fonts._add_app_font("/x/Nunito-Regular.ttf") is True
+    assert seen == [(None, b"/x/Nunito-Regular.ttf")]
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: object())
+    assert gui_fonts._add_app_font("/x/y.ttf") is False
 
 
 def test_the_default_dirs_are_the_launcher_dirs():

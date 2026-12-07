@@ -101,11 +101,17 @@ NO_GAME_DETAIL = "Choose your game folder or a disc image."
 ELEVATION_REFUSED = ("Windows did not allow it. Run the launcher as "
                      "administrator yourself.")
 
+# Linux: no Wine yet (its button, and the link that looks again), and a
+# folder remastered for Windows.
+GET_WINE = "DOWNLOAD WINE"
+CHECK_AGAIN = "Check again"
+INSTALL_HERE = "INSTALL HERE"
 # The dock's main button for each View.action ("none" greys it).
 MAIN_LABELS = {"install-remaster": "INSTALL REMASTER", "install": "INSTALL",
                "play": "PLAY", "update": "UPDATE",
                "choose-folder": "CHOOSE ANOTHER FOLDER",
-               "restart-elevated": "RESTART AS ADMINISTRATOR"}
+               "restart-elevated": "RESTART AS ADMINISTRATOR",
+               "get-wine": GET_WINE, "install-here": INSTALL_HERE}
 # The status dot: green ready, grey nothing yet, amber anything to act on
 # (red is the failure screen's).
 DOTS = {Kind.READY: "green", Kind.NO_GAME: "grey"}
@@ -124,7 +130,7 @@ TITLE_BAR = 40          # base px kept free above the canvas for the title bar
 
 # --- the runs (mockup 3, spec "Installing" and "When a reinstall fails") ----------
 RUNS = ("install", "install-disc", "repair", "update", "uninstall",
-        "apply", "apply-reinstall")
+        "apply", "apply-reinstall", "get-wine")
 # The dock's first line until the runner reports a step.
 BUSY_LABELS = {"install": "Installing the remaster…",
                "install-disc": "Installing from the disc…",
@@ -132,7 +138,9 @@ BUSY_LABELS = {"install": "Installing the remaster…",
                "update": "Updating the remaster…",
                "uninstall": "Uninstalling the remaster…",
                "apply": "Applying your options…",
-               "apply-reinstall": "Applying your options…"}
+               "apply-reinstall": "Applying your options…",
+               "get-wine": "Downloading Wine…"}
+UNPACKING = "Unpacking Wine…"
 # What a failure leaves, per run. A reinstall (repair, update, a full Apply)
 # restores the original files first and again on a failure, so it ends on
 # the original game, never the previous remaster.
@@ -147,7 +155,9 @@ FAILED = {"install": "Install failed. Your game was put back as it was.",
           # failure part way leaves the remaster half changed.
           "apply": "Apply failed. Use Repair in Game files.",
           "apply-reinstall": f"Applying your options failed. "
-                             f"{_BACK_TO_ORIGINAL}"}
+                             f"{_BACK_TO_ORIGINAL}",
+          # nothing is taken for a Wine until it is whole (wine.download)
+          "get-wine": "The Wine download failed. Nothing was installed."}
 # A disc install whose unpack worked and whose remaster step failed: the
 # runner logs DISC_KEPT (runner.install_from_disc), and the text says so.
 DISC_KEPT = ("The game itself is installed and original; only the remaster "
@@ -165,6 +175,9 @@ DETAILS_LINK = "Details ▴"
 BUSY_STEP_Y, BUSY_COUNT_Y = 541, 544       # the lines' middles
 BUSY_BAR_Y, BUSY_BAR_H = 564, 15
 BUSY_LINK_GAP = 27
+# PLAY's long first start on Linux: an indeterminate bar on the home dock's
+# detail line, from the text's left to the dock's right padding.
+STARTING_BAR_Y, STARTING_BAR_H = 565, 10
 # The failed dock: the red headline with the dot, the rest of the text, the
 # bar red where the run stopped.
 FAILED_TITLE_Y, FAILED_DETAIL_Y = 531, 556

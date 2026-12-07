@@ -206,3 +206,82 @@ def test_a_refresh_while_starting_does_not_redraw_the_old_dock(make, views, fake
     assert dock(win)[0] == "Starting Beach Life…"
     fake.gate.set()
     assert wait_until(win, lambda: not win.root.winfo_exists())
+
+
+# --- Linux (stage 4, Task 5) --------------------------------------------------
+
+@pytest.fixture
+def on_linux(platform, views, monkeypatch):
+    """Linux: classify takes the window's probe too."""
+    platform.NAME = "linux"
+    platform.screen_size = lambda: (1920, 1080)
+    monkeypatch.setattr(gui.launcher_state, "classify",
+                        lambda game_dir, wine_probe=None:
+                        views.get(str(game_dir)))
+    return platform
+
+
+def test_linux_play_shows_starting_and_refuses_close(make, views, fake,
+                                                     on_linux):
+    win = window(make, views, fake)
+    fake.gate = threading.Event()
+    win.named["main"].invoke()
+    assert wait_until(win, lambda: fake.starts)
+    assert dock(win)[0] == "Starting Beach Life…"
+    # an indeterminate bar, moving, and the window will not close
+    assert win.bar is not None and win.bar.moving
+    win.on_close()
+    assert win.root.winfo_exists()
+    # a redraw while it starts keeps the bar
+    win._redraw()
+    assert win.bar is not None and win.bar.moving
+    old = win.bar
+    fake.gate.set()
+    assert wait_until(win, lambda: not win.root.winfo_exists())
+    assert not old.moving
+
+
+def test_the_bar_stops_when_the_play_ends_without_a_start(make, views, fake,
+                                                          on_linux, tmp_path):
+    fake.start_result = launch.Stopped(3, tmp_path / "wine.log", ["x"], False)
+    win = window(make, views, fake)
+    win.named["main"].invoke()
+    assert wait_until(win, lambda: win.details_open)
+    assert win.bar is None
+
+
+def test_windows_play_has_no_bar(make, views, fake):
+    win = window(make, views, fake)
+    fake.gate = threading.Event()
+    win.named["main"].invoke()
+    assert wait_until(win, lambda: fake.starts)
+    assert win.bar is None
+    fake.gate.set()
+    assert wait_until(win, lambda: not win.root.winfo_exists())
+
+
+def test_a_system_wine_that_stops_offers_the_download(make, views, fake,
+                                                      on_linux, monkeypatch,
+                                                      tmp_path):
+    from installer import cli
+    monkeypatch.setattr(cli, "_download_offer", lambda: "Get Wine 11.0 (70 MB).")
+    fake.start_result = launch.Stopped(3, tmp_path / "wine.log", ["boom"], True)
+    win = window(make, views, fake)
+    win.named["main"].invoke()
+    assert wait_until(win, lambda: win.details_open)
+    assert dock(win) == ("The game stopped right away (exit code 3).",
+                         "Get Wine 11.0 (70 MB).")
+    assert main(win) == ("DOWNLOAD WINE", True)
+    assert "Get Wine 11.0 (70 MB)." in win.log_lines
+
+
+def test_our_own_wine_that_stops_offers_nothing(make, views, fake, on_linux,
+                                                monkeypatch, tmp_path):
+    from installer import cli
+    monkeypatch.setattr(cli, "_download_offer", lambda: "Get Wine.")
+    fake.start_result = launch.Stopped(3, tmp_path / "wine.log", ["boom"], False)
+    win = window(make, views, fake)
+    win.named["main"].invoke()
+    assert wait_until(win, lambda: win.details_open)
+    assert main(win) == ("PLAY", True)
+    assert dock(win)[1] == ""

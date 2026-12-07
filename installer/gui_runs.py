@@ -23,9 +23,9 @@ from installer.gui_layout import (BACKDROP_EVERY, BUSY_BAR_H, BUSY_BAR_Y,
     BUSY_COUNT_Y, BUSY_LABELS, BUSY_LINK_GAP, BUSY_STEP_Y, DETAILS_LINK,
     DISC_KEPT, DOCK, DOCK_PAD_LEFT, DOCK_PAD_RIGHT, ELEVATION_REFUSED, FAILED,
     FAILED_BAR_H, FAILED_BAR_Y, FAILED_DETAIL_Y, FAILED_DISC_KEPT,
-    FAILED_TITLE_Y, FROST_BLUR, PANEL, PANEL_PAD_X, PANEL_PAD_Y, PANEL_RADIUS,
-    PANEL_TITLE_H, RUNS, SIZE, SMALL_BUTTON_H, STARTING, TITLE, UNINSTALL_ASK,
-    _eta, _headline, _overlaps)
+    FAILED_TITLE_Y, FROST_BLUR, GET_WINE, PANEL, PANEL_PAD_X, PANEL_PAD_Y,
+    PANEL_RADIUS, PANEL_TITLE_H, RUNS, SIZE, SMALL_BUTTON_H, STARTING, TITLE,
+    UNINSTALL_ASK, UNPACKING, _eta, _headline, _overlaps)
 
 
 class RunsMixin:
@@ -86,22 +86,25 @@ class RunsMixin:
         if details:
             self.toggle_details()
 
-    def _progress(self, i, n, label):
+    def _progress(self, i, n, label, count=None):
         """A step from the runner: the label, the count with the time left,
-        the bar, and every BACKDROP_EVERY steps another loading screen."""
+        the bar, and every BACKDROP_EVERY steps another loading screen.
+        `count` is the count's own text (the Wine download counts bytes:
+        no "step i of n", no ETA, and the art stays)."""
         if self.screen != "installing":
             return                       # not a run (or a late message)
         self._step = (i, n)
-        block = i // BACKDROP_EVERY
-        if block != self._art_block:
-            self._art_block = block
-            self._next_backdrop()
-            self._swap_backdrop()
+        if count is None:
+            block = i // BACKDROP_EVERY
+            if block != self._art_block:
+                self._art_block = block
+                self._next_backdrop()
+                self._swap_backdrop()
+            count = f"step {i} of {n}"
+            if i >= 3:
+                count += _eta(self.clock() - self._run_t0, i, n)
         self.bar.set(i, n)
         self.canvas.itemconfigure(self.step_id, text=label)
-        count = f"step {i} of {n}"
-        if i >= 3:
-            count += _eta(self.clock() - self._run_t0, i, n)
         self.canvas.itemconfigure(self.step_count_id, text=count)
 
     def _swap_backdrop(self):
@@ -257,11 +260,16 @@ class RunsMixin:
         self._render_log()
 
     def _wheel(self, e):
+        self._wheel_step(e, +3 if e.delta > 0 else -3)
+
+    def _wheel_step(self, e, lines):
+        """The wheel over the log's pane: `lines` (positive goes back in
+        time). Windows sends <MouseWheel>, X11 buttons 4 and 5."""
         if self._panel_box is None:
             return
         x0, y0, x1, y1 = self._panel_box
         if x0 <= e.x <= x1 and y0 <= e.y <= y1:
-            self.scroll_log(+3 if e.delta > 0 else -3)
+            self.scroll_log(lines)
 
     def copy_log(self):
         self.root.clipboard_clear()
@@ -322,6 +330,8 @@ class RunsMixin:
         is no failure: the home dock says why, as a refused pre-check
         does, and never "back to the original version"."""
         target, self._installed_to = self._installed_to, None
+        if kind == "get-wine":
+            self.wine_probe.forget()     # the next look finds the download
         if not ok and refused is not None:
             self._refused(kind, launcher_state.explain(refused), home=True)
             return
@@ -400,6 +410,23 @@ class RunsMixin:
                 return runner.install_from_disc(disc, target, payload, opts,
                                                 self.log, self._progress_post,
                                                 on_refused=refused)
+        elif kind == "get-wine":
+            if not self._linux():
+                return
+
+            def work(refused):
+                try:
+                    runner.get_wine(self.log, self._wine_progress_post)
+                except runner.RefusedRun as exc:
+                    refused(exc.refused)
+                    return False
+                except Exception as exc:               # noqa: BLE001
+                    # wine.WineError (one sentence), or anything else
+                    self.log(f"The Wine download failed: {exc}")
+                    return False
+                return True
+            self._start(work, kind)      # no folder, so no pre-check
+            return
         elif not game:
             return
         elif kind == "uninstall":
@@ -527,7 +554,7 @@ class RunsMixin:
             except Exception as exc:                       # noqa: BLE001
                 self.log(f"Unexpected error: {exc}")
                 ok = False
-            if ok and frozen and kind != "uninstall":
+            if ok and frozen and kind not in ("uninstall", "get-wine"):
                 self._shortcut()
             self.messages.put(("done", (ok, kind,
                                         refusals[0] if refusals else None)))
@@ -620,6 +647,19 @@ class RunsMixin:
     def _progress_post(self, i, n, label):
         self.messages.put(("progress", (i, n, label)))
 
+    def _wine_progress_post(self, phase, done, total):
+        """The Wine download's progress (`runner.get_wine`): bytes while
+        downloading, then members while unpacking."""
+        if phase == "download":
+            mb = 1 << 20
+            count = (f"{done // mb} of {-(-total // mb)} MB" if total
+                     else f"{done // mb} MB")
+            self.messages.put(("progress", (done, total, BUSY_LABELS[
+                "get-wine"], count)))
+        else:
+            self.messages.put(("progress", (done, total, UNPACKING,
+                                            f"{done} of {total} files")))
+
     def play(self):
         """PLAY, and UPDATE's "Play 1.x": `launch.check`, then `launch.start`,
         both on the worker. The dock says "Starting Beach Life…" meanwhile;
@@ -663,6 +703,11 @@ class RunsMixin:
             self._append_log(f"{title} Log: {result.logfile}")
             for line in result.tail:
                 self._append_log(line)
+            if result.system_wine:
+                self._play_note(title, "red", self._download_advice())
+                if not self.details_open:
+                    self.toggle_details()
+                return
         else:
             title = f"Could not start the game: {result}"
             self._append_log(title)
@@ -670,9 +715,24 @@ class RunsMixin:
         if not self.details_open:
             self.toggle_details()
 
-    def _play_note(self, title, dot):
+    def _download_advice(self):
+        """A system Wine stopped at once: the CLI's advice (the launcher's
+        own Wine may do better); it is also kept in the log. Linux only, at
+        the moment of failure, so `wine` is loaded only there."""
+        try:
+            advice = cli._download_offer()
+        except Exception:                              # noqa: BLE001
+            return None
+        self._append_log(advice)
+        return advice
+
+    def _play_note(self, title, dot, advice=None):
         """The dock says `title` (the home dock's button and link stay, so
-        PLAY can be tried again)."""
+        PLAY can be tried again); with `advice` it is the detail, and
+        DOWNLOAD WINE is the main button."""
         _, self.main_spec, self.link_spec = self._dock_for(self._active())
-        self.dock_state = (title, "", dot)
+        if advice:
+            self.main_spec = (GET_WINE, lambda: self.run("get-wine"), True)
+            self.link_spec = None
+        self.dock_state = (title, advice or "", dot)
         self._redraw()

@@ -11,7 +11,8 @@ from installer import launcher_state
 from installer import gui_widgets as W
 from installer.launcher_state import Kind, View
 from installer.gui_layout import (CHECKING, CHECKING_DISC, DOCK, DOCK_DETAIL_Y,
-    DOCK_PAD_LEFT, DOCK_PAD_RIGHT, DOCK_TITLE_Y, DOTS, MAIN_H, MAIN_LABELS,
+    CHECK_AGAIN, DOCK_PAD_LEFT, DOCK_PAD_RIGHT, DOCK_TITLE_Y, DOTS, MAIN_H,
+    MAIN_LABELS, STARTING_BAR_H, STARTING_BAR_Y,
     MAIN_MIN_W, MAIN_PAD_X, MAIN_RADIUS, NO_GAME_DETAIL, PILLS, PILL_PANEL,
     RECHECK_EVERY, REMASTERED, SIZE, _fit, _fit_clause, _fit_end)
 
@@ -46,6 +47,18 @@ class DockMixin:
                                          SIZE["dock_detail"], fill=W.MUTED)
         self._draw_main()
         self._paint_dock()
+        if self.playing and self._linux():
+            self._draw_starting_bar()
+
+    def _draw_starting_bar(self):
+        """PLAY's long first start (Wine makes its prefix, minutes the first
+        time): an indeterminate bar under the title."""
+        left = self.px(DOCK[0] + DOCK_PAD_LEFT)
+        right = self.px(DOCK[2] - DOCK_PAD_RIGHT)
+        self.bar = W.Bar(self.canvas, left, self.px(STARTING_BAR_Y),
+                         right - left, self.px(STARTING_BAR_H))
+        self._widgets.append(self.bar)
+        self.bar.start_moving()
 
     def set_dock(self, title=None, detail=None, dot=None):
         """The dock's status: a bold title, a detail line, the dot ("green",
@@ -166,8 +179,18 @@ class DockMixin:
 
     def _check_folder(self, log):
         game = self._game() or None
-        self._check("folder", lambda: launcher_state.classify(game),
-                    game=game, log=log)
+        if self._linux():
+            probe = self.wine_probe          # one lookup per window
+            work = lambda: launcher_state.classify(     # noqa: E731
+                game, wine_probe=probe)
+        else:
+            work = lambda: launcher_state.classify(game)    # noqa: E731
+        self._check("folder", work, game=game, log=log)
+
+    def check_again(self):
+        """"Check again" (no Wine found): look for Wine afresh."""
+        self.wine_probe.forget()
+        self.refresh()
 
     def _check(self, kind, work, game=None, log=False):
         """Run `work` (a View) on the worker; the answer is posted to the
@@ -274,6 +297,8 @@ class DockMixin:
         link = None
         if v.kind is Kind.OUTDATED and v.made is not None:
             link = (f"Play {v.made.version}", self.play)
+        elif v.action == "get-wine":
+            link = (CHECK_AGAIN, self.check_again)
         if v.action not in MAIN_LABELS:
             label = "PLAY" if v.made is not None else "INSTALL"
             return (v.title, detail, dot), (label, None, False), link
@@ -281,5 +306,7 @@ class DockMixin:
                "install": lambda: self.run("install-disc"),
                "play": self.play, "update": lambda: self.run("update"),
                "choose-folder": self.browse,
-               "restart-elevated": self.restart_elevated}[v.action]
+               "restart-elevated": self.restart_elevated,
+               "get-wine": lambda: self.run("get-wine"),
+               "install-here": lambda: self.run("repair")}[v.action]
         return (v.title, detail, dot), (MAIN_LABELS[v.action], run, True), link

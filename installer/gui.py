@@ -84,6 +84,14 @@ def _scale_for(root, area) -> float:
     return max(0.5, min(dpi, fit_w, fit_h))
 
 
+def _log_family(root, platform=None) -> str:
+    """The log's monospace family: Consolas on Windows, the system's fixed
+    font elsewhere (Consolas is not there)."""
+    if (platform or sys.platform) == "win32":
+        return "Consolas"
+    return tkfont.nametofont("TkFixedFont", root=root).actual("family")
+
+
 _registered = None
 
 
@@ -102,6 +110,9 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
         self.family = _family()
         W.set_family(self.family)
         self.messages = queue.Queue()
+        # One Wine lookup per window (Linux), held until a download or
+        # "Check again" forgets it.
+        self.wine_probe = launcher_state.WineProbe()
         self.busy = False
         self.playing = False         # PLAY is starting the game
         self.prechecking = False     # a run's check_run is out on the worker
@@ -191,7 +202,7 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
             root, value=steps.FILTER_LABELS["smooth"])
         self.wrapper_var.trace_add("write", lambda *_: self._sync_scaling())
 
-        self.log_font = tkfont.Font(root=root, family="Consolas",
+        self.log_font = tkfont.Font(root=root, family=_log_family(root),
                                     size=-self.px(SIZE["log"]))
         self.dock_font = tkfont.Font(root=root,
                                      font=W.font(self.px(SIZE["dock_detail"]),
@@ -207,6 +218,11 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
                                                  "bold"))
         self.log_scroll = 0          # lines back from the newest
         self.canvas.bind("<MouseWheel>", self._wheel, add="+")
+        # X11 sends the wheel as buttons 4 (up) and 5 (down)
+        self.canvas.bind("<Button-4>", lambda e: self._wheel_step(e, +3),
+                         add="+")
+        self.canvas.bind("<Button-5>", lambda e: self._wheel_step(e, -3),
+                         add="+")
 
         for key, call in (("<Up>", lambda: self.move_focus(-1)),
                           ("<Down>", lambda: self.move_focus(+1)),
@@ -508,6 +524,13 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
             return False
 
     @staticmethod
+    def _linux():
+        try:
+            return platforms.current().NAME == "linux"
+        except Exception:                              # noqa: BLE001
+            return False
+
+    @staticmethod
     def _can_elevate():
         try:
             return bool(platforms.current().can_elevate())
@@ -540,6 +563,8 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
                 self.root.after_cancel(self._after)
             except tk.TclError:
                 pass
+        if self.bar is not None:
+            self.bar.stop_moving()
         self.root.destroy()
 
 

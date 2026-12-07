@@ -860,3 +860,121 @@ def test_details_over_a_panel_hides_the_panel_completely(make, views):
     order = list(c.find_all())
     assert [i for i in order if i in panel] == before       # the same order
     assert all(order.index(i) > order.index(art) for i in panel)
+
+
+# --- the Wine download (stage 4, Task 5) --------------------------------------
+
+@pytest.fixture
+def get_wine(monkeypatch, views, platform):
+    """`runner.get_wine`, recorded: phases to report, a gate, an error."""
+    platform.NAME = "linux"
+    platform.screen_size = lambda: (1920, 1080)
+    probes = []
+
+    def classify(game_dir, wine_probe=None):
+        probes.append(wine_probe)
+        return views.table.get(str(game_dir)) or View(
+            Kind.NO_GAME, "Where is your Beach Life?", "", "none")
+    monkeypatch.setattr(gui.launcher_state, "classify", classify)
+    rec = types.SimpleNamespace(
+        calls=[], phases=[("download", 5 << 20, 70 << 20),
+                          ("unpack", 3, 12)],
+        gate=None, error=None, probes=probes)
+
+    def run(log, progress=None):
+        rec.calls.append(threading.current_thread())
+        for phase in rec.phases:
+            progress(*phase)
+        log("fetched")
+        if rec.gate is not None:
+            rec.gate.wait(10)
+        if rec.error is not None:
+            raise rec.error
+    monkeypatch.setattr(runner, "get_wine", run)
+    yield rec
+    if rec.gate is not None:
+        rec.gate.set()
+
+
+def _no_wine_view():
+    from installer import launch
+    b = launch.Blocked("no-wine", "Wine 10.0 or newer is needed.")
+    return View(Kind.BLOCKED, "Wine is needed to play", b.detail, "get-wine",
+                made=made(), blocked=b)
+
+
+def test_get_wine_runs_on_the_busy_screen_and_rechecks(make, views, get_wine):
+    views.table[FOUND] = _no_wine_view()
+    win = make(FOUND)
+    get_wine.gate = threading.Event()
+    win.named["main"].invoke()
+    assert wait(win, lambda: started(win) and win.bar.fraction > 0)
+    assert text(win, win.step_id) in ("Downloading Wine…", "Unpacking Wine…")
+    assert get_wine.calls and get_wine.calls[0] is not threading.current_thread()
+    # while it runs: no pills, the busy dock, and close is refused
+    assert "Options" not in win.named
+    win.on_close()
+    assert win.root.winfo_exists()
+    # a recheck after it: the probe is forgotten, then classify runs again
+    win.wine_probe = probe = types.SimpleNamespace(
+        forgotten=0, forget=lambda: setattr(probe, "forgotten",
+                                            probe.forgotten + 1))
+    before = len(get_wine.probes)
+    get_wine.gate.set()
+    assert wait(win, lambda: win.screen == "home" and not win.busy)
+    assert probe.forgotten == 1
+    assert settle(win)
+    assert len(get_wine.probes) > before and get_wine.probes[-1] is probe
+
+
+def test_get_wine_reports_megabytes_then_files(make, views, get_wine):
+    views.table[FOUND] = _no_wine_view()
+    win = make(FOUND)
+    get_wine.phases = [("download", 5 << 20, 70 << 20)]
+    get_wine.gate = threading.Event()
+    win.run("get-wine")
+    assert wait(win, lambda: started(win) and win.bar.fraction > 0)
+    assert text(win, win.step_id) == "Downloading Wine…"
+    assert text(win, win.step_count_id) == "5 of 70 MB"
+    assert abs(win.bar.fraction - 5 / 70) < 1e-9
+    # many megabytes never swap the loading screen
+    art = win.art_index
+    win._progress(30, 70, "Downloading Wine…", "30 of 70 MB")
+    assert win.art_index == art
+    win._progress(3, 12, "Unpacking Wine…", "3 of 12 files")
+    assert text(win, win.step_id) == "Unpacking Wine…"
+    assert text(win, win.step_count_id) == "3 of 12 files"
+    get_wine.gate.set()
+    assert wait(win, lambda: win.screen == "home")
+
+
+def test_a_failed_get_wine_says_nothing_was_installed(make, views, get_wine):
+    views.table[FOUND] = _no_wine_view()
+    win = make(FOUND)
+    get_wine.error = RuntimeError("the checksum did not match")
+    win.run("get-wine")
+    assert wait(win, lambda: win.screen == "failed")
+    assert failure(win) == "The Wine download failed. Nothing was installed."
+    assert win.details_open and win.bar.failed
+    assert win.named["main"].label == "BACK"
+    assert "the checksum did not match" in "\n".join(win.log_lines)
+
+
+def test_a_refused_get_wine_shows_the_reason(make, views, get_wine):
+    views.table[FOUND] = _no_wine_view()
+    win = make(FOUND)
+    get_wine.error = runner.RefusedRun(
+        runner.Refused("busy", "Another launcher is downloading Wine."))
+    win.run("get-wine")
+    assert wait(win, lambda: win.screen == "home" and not win.busy)
+    assert win.note is not None
+    assert "Another launcher" in (win.note.title + win.note.detail)
+    assert win.dock_dot is not None and win.dock_state[2] == "amber"
+
+
+def test_get_wine_is_a_run_with_its_own_texts():
+    assert "get-wine" in gui_layout.RUNS
+    assert gui_layout.BUSY_LABELS["get-wine"] == "Downloading Wine…"
+    assert gui_layout.UNPACKING == "Unpacking Wine…"
+    assert gui_layout.FAILED["get-wine"] == (
+        "The Wine download failed. Nothing was installed.")

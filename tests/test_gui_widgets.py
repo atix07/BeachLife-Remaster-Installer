@@ -252,3 +252,22 @@ def test_hit_map_click_invokes(canvas):
     W.Button(canvas, 20, 20, 100, 40, "go", lambda: hits.append(1))
     W._HitMap.of(canvas)._click(type("E", (), {"x": 50, "y": 40})())
     assert hits == [1]
+
+
+def test_the_bar_moves_to_and_fro_until_it_is_stopped(canvas):
+    """The indeterminate mode: a segment along the trough on Tk's `after`,
+    stopped by `set`, `stop_moving` or `destroy`."""
+    bar = W.Bar(canvas, 100, 300, 400, 14)
+    bar.start_moving()
+    assert bar.moving and canvas.itemcget(bar.fill_id, "state") == "normal"
+    xs = []
+    for _ in range(bar.MOVE_STEPS + 1):
+        xs.append(canvas.coords(bar.fill_id)[0])
+        bar._tick()
+    assert min(xs) == 100 and max(xs) <= 100 + 400 - bar._segment
+    assert max(xs) > 100 + 400 - bar._segment - 10      # reaches the far end
+    bar.set(1, 4)                                        # a real value ends it
+    assert not bar.moving and bar.fill_width == 100
+    bar.start_moving()
+    bar.destroy()
+    assert not bar.moving and bar._job is None

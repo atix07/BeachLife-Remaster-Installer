@@ -7,7 +7,7 @@ only, nothing installed, gone when it exits. Elsewhere it returns the
 fallback for now (the Linux registration is stage 4).
 
 A missing or refused font is cosmetic: the fallback is a system font, and
-the window opens either way. ctypes is imported only on the Windows path.
+the window opens either way. ctypes is imported only inside the two registration calls.
 
 The static ExtraBold carries its own GDI family name, "Nunito ExtraBold"
 (name ID 1; "Nunito" is only its typographic family), so `heavy()` gives the
@@ -38,17 +38,32 @@ def _add_private_font(path: str) -> bool:
     return ctypes.windll.gdi32.AddFontResourceExW(path, FR_PRIVATE, 0) > 0
 
 
+def _add_app_font(path: str) -> bool:
+    """Linux: fontconfig's application font set for this process. False when
+    libfontconfig or the function is not there, or fontconfig refuses."""
+    import ctypes
+    try:
+        add = ctypes.CDLL("libfontconfig.so.1").FcConfigAppFontAddFile
+    except (OSError, AttributeError):
+        return False
+    return bool(add(None, path.encode("utf-8")))
+
+
 def register(dirs=None) -> str:
     """Register the bundled Nunito from the first folder holding all three
     weights; "Nunito" when that worked, else the system fallback."""
-    if sys.platform != "win32":
+    if sys.platform == "win32":
+        add = _add_private_font
+    elif sys.platform.startswith("linux"):
+        add = _add_app_font
+    else:
         return fallback()
     for d in (font_dirs() if dirs is None else dirs):
         paths = [Path(d) / name for name in FILES]
         if not all(p.is_file() for p in paths):
             continue
         try:
-            added = [_add_private_font(str(p)) for p in paths]
+            added = [add(str(p)) for p in paths]
         except Exception:                              # noqa: BLE001
             return fallback()
         return FAMILY if all(added) else fallback()

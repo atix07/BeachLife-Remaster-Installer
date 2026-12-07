@@ -19,6 +19,7 @@ tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 from installer import gui, launch, launcher_state, preflight
 from installer import gui_layout
 from tkinter import filedialog
+from tkinter import font as tkfont
 from installer import gui_widgets as W
 from installer.launcher_state import Kind, Settings, View
 
@@ -772,3 +773,168 @@ def test_a_drive_is_named_by_its_letter(make, views):
     win.set_disc("D:\\")
     assert settle(win)
     assert "✓ D:\ · Beach Life, English disc" in tile_text(win, "disc")
+
+
+# --- the Linux states (stage 4, Task 5) ------------------------------------------
+
+class Probe:
+    """A stand-in `WineProbe`: counts `forget()`."""
+
+    def __init__(self):
+        self.forgotten = 0
+
+    def forget(self):
+        self.forgotten += 1
+
+
+@pytest.fixture
+def linux(monkeypatch, platform, views):
+    """The window on Linux: the platform says so, and classify takes (and
+    records) the window's one probe."""
+    platform.NAME = "linux"
+    platform.screen_size = lambda: (1920, 1080)
+    seen = []
+
+    def classify(game_dir, wine_probe=None):
+        seen.append(wine_probe)
+        views.calls.append((game_dir, threading.current_thread()))
+        return views.get(str(game_dir)) or no_game()
+    monkeypatch.setattr(gui.launcher_state, "classify", classify)
+    return seen
+
+
+def no_wine():
+    b = launch.Blocked("no-wine", "Wine 10.0 or newer is needed.")
+    return View(Kind.BLOCKED, "Wine is needed to play", b.detail, "get-wine",
+                made=made("1.2"), blocked=b)
+
+
+def windows_copy():
+    b = launch.Blocked("windows-copy", "Remastered for Windows.")
+    return View(Kind.BLOCKED, "Remastered for Windows",
+                "Install again here to play it on Linux.", "install-here",
+                made=made("1.2"), blocked=b)
+
+
+def small_screen():
+    b = launch.Blocked("small-screen", "This screen is 1366x768.")
+    return View(Kind.BLOCKED, "This screen needs gamescope",
+                "Install gamescope.", "none", made=made("1.2"), blocked=b,
+                facts={"screen": (1366, 768)})
+
+
+def test_the_window_asks_with_one_probe_on_linux(make, views, linux):
+    views[TARGET] = ready()
+    win = make(TARGET)
+    win.refresh()
+    assert settle(win)
+    assert len(linux) >= 2 and linux[0] is linux[1] is win.wine_probe
+    assert isinstance(win.wine_probe, launcher_state.WineProbe)
+
+
+def test_no_wine_shows_download_wine_and_check_again(make, views, linux):
+    views[TARGET] = no_wine()
+    win = make(TARGET)
+    assert dock(win)[0] == "Wine is needed to play"
+    assert main(win) == ("DOWNLOAD WINE", True)
+    assert win.named["play-old"].label == "Check again"
+    assert win.dock_dot.colour == W.AMBER
+
+
+def test_download_wine_starts_the_get_wine_run(make, views, linux, monkeypatch):
+    views[TARGET] = no_wine()
+    win = make(TARGET)
+    runs = []
+    monkeypatch.setattr(win, "run", lambda kind, options=None: runs.append(kind))
+    win.named["main"].invoke()
+    assert runs == ["get-wine"]
+
+
+def test_check_again_forgets_the_probe(make, views, linux):
+    views[TARGET] = no_wine()
+    win = make(TARGET)
+    win.wine_probe = probe = Probe()
+    before = len(views.calls)
+    win.named["play-old"].invoke()
+    assert probe.forgotten == 1
+    assert settle(win)
+    assert len(views.calls) == before + 1
+    assert linux[-1] is probe
+
+
+def test_a_windows_copy_shows_install_here_and_runs_repair(
+        make, views, linux, monkeypatch):
+    views[TARGET] = windows_copy()
+    win = make(TARGET)
+    assert main(win) == ("INSTALL HERE", True)
+    assert "play-old" not in win.named
+    runs = []
+    monkeypatch.setattr(win, "run", lambda kind, options=None: runs.append(kind))
+    win.named["main"].invoke()
+    assert runs == ["repair"]
+
+
+def test_small_screen_greys_play_and_names_gamescope(make, views, linux):
+    views[TARGET] = small_screen()
+    win = make(TARGET)
+    assert dock(win)[0] == "This screen needs gamescope"
+    assert main(win) == ("PLAY", False)
+
+
+def test_the_labels_are_the_fixed_copy():
+    assert gui_layout.GET_WINE == "DOWNLOAD WINE"
+    assert gui_layout.CHECK_AGAIN == "Check again"
+    assert gui_layout.INSTALL_HERE == "INSTALL HERE"
+    assert gui_layout.MAIN_LABELS["get-wine"] == "DOWNLOAD WINE"
+    assert gui_layout.MAIN_LABELS["install-here"] == "INSTALL HERE"
+
+
+def test_windows_asks_without_a_probe(make, views, monkeypatch):
+    """On Windows the stand-in classify takes the folder alone: nothing
+    else is passed."""
+    views[TARGET] = ready()
+    win = make(TARGET)
+    assert dock(win)[0] == "Ready to play"
+
+
+def _log_window(win, lines=60):
+    win.log_lines[:] = [f"line {i}" for i in range(lines)]
+    win.toggle_details()
+    return win
+
+
+def _event(win, delta=0):
+    x0, y0, x1, y1 = win._panel_box
+    return types.SimpleNamespace(x=(x0 + x1) // 2, y=(y0 + y1) // 2,
+                                 delta=delta)
+
+
+def test_the_wheel_scrolls_the_log_on_x11(make):
+    """X11 sends buttons 4 (up, toward older lines) and 5 (down), bound to
+    the same step as one MouseWheel notch. The test window is never mapped,
+    so a generated event would not arrive: the bindings are checked, and
+    the handler they call is run."""
+    win = _log_window(make(""))
+    bound = win.canvas.bind()
+    assert "<Button-4>" in bound and "<Button-5>" in bound
+    assert "<MouseWheel>" in bound
+    e = _event(win)
+    win._wheel_step(e, +3)                 # what <Button-4> does
+    assert win.log_scroll == 3
+    win._wheel_step(e, -3)                 # <Button-5>
+    assert win.log_scroll == 0
+    win._wheel(_event(win, delta=120))     # <MouseWheel>, up
+    assert win.log_scroll == 3
+
+
+def test_the_x11_wheel_outside_the_log_does_nothing(make):
+    win = _log_window(make(""))
+    win._wheel_step(types.SimpleNamespace(x=2, y=2, delta=0), +3)
+    assert win.log_scroll == 0
+
+
+def test_the_log_font_is_consolas_on_windows_and_fixed_elsewhere(make):
+    win = make("")
+    assert gui._log_family(win.root, "win32") == "Consolas"
+    fixed = gui._log_family(win.root, "linux")
+    assert fixed == tkfont.nametofont("TkFixedFont", root=win.root).actual("family")

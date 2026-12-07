@@ -643,6 +643,10 @@ class Bar:
         self.fill_width = 0
         self.colour = SUN
         self.failed = False
+        self.moving = False          # the indeterminate mode, see start_moving
+        self._job = None
+        self._phase = 0
+        self._segment = 0
         img, _ = surface((self.width, self.height), self.height / 2,
                          fill=_rgba(TRACK))
         self._track = ImageTk.PhotoImage(img, master=canvas)
@@ -653,8 +657,76 @@ class Bar:
                                            state="hidden", tags=(self.tag,))
 
     def set(self, i, n):
+        self.stop_moving()
         self.fraction = 0.0 if n <= 0 else max(0.0, min(1.0, i / n))
         self._paint()
+
+    # The indeterminate mode ("Starting Beach Life…": nobody knows how long):
+    # one fill-coloured segment sliding to and fro along the trough. It runs
+    # on Tk's `after` (never a thread) and ends with `stop_moving`, `set` or
+    # `destroy`.
+    MOVE_EVERY = 33              # ms between steps
+    MOVE_STEPS = 60              # steps from one end to the other
+
+    def start_moving(self):
+        if self.moving:
+            return
+        h = self.height
+        self._segment = max(h, round(self.width * 0.3))
+        self._fill = ImageTk.PhotoImage(self._fill_image(self._segment),
+                                        master=self.canvas)
+        self.moving, self._phase = True, 0
+        self.canvas.itemconfigure(self.fill_id, image=self._fill,
+                                  state="normal")
+        self._tick()
+
+    def stop_moving(self):
+        was, self.moving = self.moving, False
+        if self._job is not None:
+            try:
+                self.canvas.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+        if was:
+            try:
+                self.canvas.coords(self.fill_id, self.x, self.y)
+                self.canvas.itemconfigure(self.fill_id, state="hidden")
+            except tk.TclError:
+                pass
+
+    def _tick(self):
+        """One step: the segment's place along a triangle wave."""
+        self._job = None
+        if not self.moving:
+            return
+        n = self.MOVE_STEPS
+        k = self._phase % (2 * n)
+        t = (k if k <= n else 2 * n - k) / n
+        x = self.x + round((self.width - self._segment) * t)
+        self.canvas.coords(self.fill_id, x, self.y)
+        self._phase += 1
+        try:
+            self._job = self.canvas.after(self.MOVE_EVERY, self._tick)
+        except tk.TclError:
+            self.moving = False
+
+    def _fill_image(self, shown):
+        """The fill: `shown` wide, the sun-to-amber gradient (red when
+        failed), a rounded end."""
+        h = self.height
+        mask = _mask((shown, h), h / 2)
+        if self.failed:
+            img = Image.new("RGBA", (shown, h), _rgba(RED))
+        else:
+            a, b = ImageColor.getrgb(SUN), ImageColor.getrgb(AMBER)
+            # linear_gradient runs 0 (top) to 255; turned, 0 is the left
+            ramp = Image.linear_gradient("L").rotate(90).resize((shown, h))
+            img = Image.composite(Image.new("RGB", (shown, h), b),
+                                  Image.new("RGB", (shown, h), a),
+                                  ramp).convert("RGBA")
+        img.putalpha(mask)
+        return img
 
     def set_failed(self, on):
         self.failed = on
@@ -667,24 +739,14 @@ class Bar:
         if w <= 0:
             self.canvas.itemconfigure(self.fill_id, state="hidden")
             return
-        h = self.height
-        shown = max(w, h)              # a rounded end is never thinner than h
-        mask = _mask((shown, h), h / 2)
-        if self.failed:
-            img = Image.new("RGBA", (shown, h), _rgba(RED))
-        else:
-            a, b = ImageColor.getrgb(SUN), ImageColor.getrgb(AMBER)
-            # linear_gradient runs 0 (top) to 255; turned, 0 is the left
-            ramp = Image.linear_gradient("L").rotate(90).resize((shown, h))
-            img = Image.composite(Image.new("RGB", (shown, h), b),
-                                  Image.new("RGB", (shown, h), a),
-                                  ramp).convert("RGBA")
-        img.putalpha(mask)
+        shown = max(w, self.height)    # a rounded end is never thinner than h
+        img = self._fill_image(shown)
         self._fill = ImageTk.PhotoImage(img, master=self.canvas)
         self.canvas.itemconfigure(self.fill_id, image=self._fill,
                                   state="normal")
 
     def destroy(self):
+        self.stop_moving()
         self.canvas.delete(self.tag)
 
 
