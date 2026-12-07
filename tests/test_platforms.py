@@ -390,18 +390,187 @@ def test_ensure_shortcut_failure_is_none(tmp_path, monkeypatch):
     assert windows.ensure_shortcut(tmp_path / "x.exe", run=boom) is None
 
 
-def test_linux_elevation_and_shortcut(tmp_path):
+def test_linux_elevation_and_start(tmp_path):
     assert linux.can_elevate() is False
     assert linux.restart_elevated([]) is False
     assert linux.restart_elevated([], cwd=str(tmp_path)) is False
-    assert linux.ensure_shortcut(tmp_path / "x") is None
     with pytest.raises(NotImplementedError):
         linux.start_game(tmp_path)
 
 
+# --- the config folder, the menu entry --------------------------------------
+
+@pytest.mark.parametrize("env, expected", [
+    ({"XDG_CONFIG_HOME": "/xdg"}, Path("/xdg") / "beachlife-remaster"),
+    ({}, Path("/h") / ".config" / "beachlife-remaster"),
+    ({"XDG_CONFIG_HOME": ""}, Path("/h") / ".config" / "beachlife-remaster"),
+    ({"XDG_CONFIG_HOME": "cfg"}, Path("/h") / ".config" / "beachlife-remaster"),
+])
+def test_linux_config_dir_follows_xdg(env, expected):
+    assert linux.config_dir(env=env, home="/h") == expected
+
+
+def test_windows_config_dir_is_the_data_dir():
+    assert windows.config_dir() == windows.data_dir()
+
+
+def parse_exec(line):
+    """The inverse of what the entry writes, by the Desktop Entry
+    Specification: the value's string escapes (\\\\ -> \\), then the Exec
+    quoting (a backslash escapes " ` $ \\ inside double quotes), then %% -> %.
+    Returns the argument list."""
+    assert line.startswith("Exec=")
+    value = line[len("Exec="):]
+    out, i = [], 0
+    while i < len(value):                      # the string type's escapes
+        if value[i] == "\\":
+            out.append({"\\": "\\", "s": " ", "n": "\n", "t": "\t",
+                        "r": "\r"}[value[i + 1]])
+            i += 2
+        else:
+            out.append(value[i])
+            i += 1
+    value = "".join(out)
+    args, cur, quoted, started, i = [], [], False, False, 0
+    while i < len(value):
+        c = value[i]
+        if c == "%":
+            assert value[i + 1] == "%"         # no field code is ever written
+            cur.append("%")
+            i += 2
+            continue
+        if quoted:
+            if c == "\\":
+                assert value[i + 1] in '"`$\\'
+                cur.append(value[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                quoted = False
+            else:
+                assert c not in "`$"           # reserved, must have been escaped
+                cur.append(c)
+        elif c == '"':
+            quoted, started = True, True
+        elif c == " ":
+            if started or cur:
+                args.append("".join(cur))
+                cur, started = [], False
+        else:
+            cur.append(c)
+        i += 1
+    assert not quoted
+    if started or cur:
+        args.append("".join(cur))
+    return args
+
+
+def entry_lines(home):
+    path = home / ".local" / "share" / "applications" / "beachlife-remaster.desktop"
+    return path, path.read_text(encoding="utf-8").splitlines()
+
+
+def test_linux_desktop_entry_quotes_the_path(tmp_path):
+    target = '/home/a b/$x/ü "q"/Beach`Life\\Remaster/100%/BeachLifeRemaster'
+    icon = tmp_path / "logomark.png"
+    icon.write_bytes(b"\x89PNG")
+    home = tmp_path / "home"
+    made = linux.ensure_shortcut(target, icon=icon, env={}, home=home)
+    path, lines = entry_lines(home)
+    assert made == path
+    exec_line = next(l for l in lines if l.startswith("Exec="))
+    assert parse_exec(exec_line) == [target]
+    for want in ("[Desktop Entry]", "Type=Application", "Name=Beach Life",
+                 "Comment=Beach Life Remaster launcher", "Categories=Game;",
+                 "Icon=beachlife-remaster", "Terminal=false"):
+        assert want in lines
+    copied = (home / ".local" / "share" / "icons" / "hicolor" / "256x256"
+              / "apps" / "beachlife-remaster.png")
+    assert copied.read_bytes() == b"\x89PNG"
+
+
+def test_linux_desktop_entry_is_rewritten_for_a_new_target(tmp_path):
+    home = tmp_path / "home"
+    linux.ensure_shortcut("/old/place/Launcher", env={}, home=home)
+    linux.ensure_shortcut("/new place/Launcher", env={}, home=home)
+    path, lines = entry_lines(home)
+    execs = [l for l in lines if l.startswith("Exec=")]
+    assert len(execs) == 1 and parse_exec(execs[0]) == ["/new place/Launcher"]
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+
+def test_linux_shortcut_failure_has_a_reason(tmp_path):
+    blocker = tmp_path / "home"
+    blocker.write_text("a file where a folder is needed")
+    assert linux.ensure_shortcut("/x/L", env={}, home=blocker) is None
+    assert linux.shortcut_failure()
+    linux.ensure_shortcut("/x/L", env={}, home=tmp_path / "ok")
+    assert linux.shortcut_failure() is None
+
+
+def test_linux_remove_shortcut_removes_only_ours(tmp_path):
+    home = tmp_path / "home"
+    icon = tmp_path / "logomark.png"
+    icon.write_bytes(b"png")
+    assert linux.remove_shortcut(env={}, home=home) is False
+    linux.ensure_shortcut("/x/L", icon=icon, env={}, home=home)
+    path, _ = entry_lines(home)
+    other = path.parent / "other.desktop"
+    other.write_text("[Desktop Entry]\n")
+    other_icon = home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "other.png"
+    other_icon.write_bytes(b"x")
+    assert linux.remove_shortcut(env={}, home=home) is True
+    assert not path.exists()
+    assert other.exists() and other_icon.exists()
+    assert not (other_icon.parent / "beachlife-remaster.png").exists()
+    assert linux.remove_shortcut(env={}, home=home) is False
+
+
+def test_linux_open_folder_is_detached():
+    seen = []
+    linux.open_folder("/games/bl", popen=lambda args, **kw: seen.append((args, kw)))
+    args, kw = seen[0]
+    assert args == ["xdg-open", "/games/bl"]
+    assert kw["stdin"] is linux.subprocess.DEVNULL
+    assert kw["stdout"] is linux.subprocess.DEVNULL
+    assert kw["stderr"] is linux.subprocess.DEVNULL
+    assert kw["start_new_session"] is True
+
+
+def test_xrandr_output_without_a_mode_gives_none():
+    text = ("HDMI-1 connected primary (normal left inverted right x axis y axis)\n"
+            "   1920x1080     60.00 +\n")
+    assert linux.screen_size(run=lambda: text) is None
+
+
+def test_windows_shortcut_extras(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    windows.ensure_shortcut(tmp_path / "x.exe", icon=tmp_path / "i.png",
+                            run=lambda *a, **k: None)
+
+    def boom(*a, **k):
+        raise OSError("no powershell")
+    assert windows.ensure_shortcut(tmp_path / "x.exe", run=boom) is None
+    assert "no powershell" in windows.shortcut_failure()
+    windows.ensure_shortcut(tmp_path / "x.exe", run=lambda *a, **k: None)
+    assert windows.shortcut_failure() is None
+
+
+def test_windows_remove_shortcut(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    lnk = (tmp_path / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+           / "Beach Life Remaster.lnk")
+    assert windows.remove_shortcut() is False
+    lnk.parent.mkdir(parents=True)
+    lnk.write_bytes(b"x")
+    (lnk.parent / "Other.lnk").write_bytes(b"x")
+    assert windows.remove_shortcut() is True
+    assert not lnk.exists() and (lnk.parent / "Other.lnk").exists()
+
+
 def test_open_folder_per_platform(monkeypatch):
     seen = []
-    linux.open_folder("/games/bl", popen=lambda args: seen.append(args))
+    linux.open_folder("/games/bl", popen=lambda args, **kw: seen.append(args))
     assert seen == [["xdg-open", "/games/bl"]]
     if hasattr(windows.os, "startfile"):
         monkeypatch.setattr(windows.os, "startfile", seen.append)

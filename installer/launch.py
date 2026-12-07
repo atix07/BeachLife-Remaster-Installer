@@ -11,7 +11,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from installer import manifest, platforms, wine
+from installer import manifest, platforms
 
 MIN_SCREEN = (1920, 1080)
 PLAY_CHECK_SECONDS = 5           # how long to wait to see the game stay up
@@ -109,6 +109,7 @@ def check(game_dir):
         return Blocked("no-display",
                        "No display found. Start the game from your desktop "
                        "session.")
+    from installer import wine      # Linux only: it pulls in urllib, ssl, lzma
     found, code = wine.find_wine(plat.data_dir())
     if found is None:
         return Blocked("no-wine", wine.explain(code) or
@@ -119,7 +120,9 @@ def check(game_dir):
         if not shutil.which("gamescope"):
             return Blocked("small-screen",
                            f"This screen is {size[0]}x{size[1]}. Beach Life "
-                           "needs 1920x1080, or gamescope to scale it.")
+                           "needs 1920x1080, or gamescope to scale it. If your "
+                           "desktop is scaled, the size above is after "
+                           "scaling.")
         gamescope = tuple(size)
     return Ready(game_dir, found, gamescope)
 
@@ -141,6 +144,7 @@ def start(ready, log, *, popen=None, wait=PLAY_CHECK_SECONDS):
         plat.start_game(ready.game_dir, popen=popen)
         return Started(None)
 
+    from installer import wine      # Linux only, as in check
     data = plat.data_dir()
     wine.ensure_prefix(ready.wine, data, log)
     proc = wine.start(ready.wine, ready.game_dir, data,

@@ -13,10 +13,11 @@ NAME = "windows"
 DEFAULT_TARGET = "windows"
 
 INTERFACE = ("NAME", "DEFAULT_TARGET", "default_game_dir", "find_game",
-             "tool_fonts_dir", "data_dir", "screen_size", "game_running",
+             "tool_fonts_dir", "data_dir", "config_dir", "screen_size", "game_running",
              "live_ini", "unwritable_advice", "is_elevated",
              "can_elevate", "restart_elevated", "start_game",
-             "ensure_shortcut", "open_folder")
+             "ensure_shortcut", "remove_shortcut", "shortcut_failure",
+             "open_folder")
 
 # The folders Windows virtualises for a legacy (manifest-less) 32-bit program
 # run unelevated: its writes there go to, and its reads come first from,
@@ -43,6 +44,11 @@ def tool_fonts_dir(payload_dir):
 def data_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     return Path(base) / "BeachLifeRemaster"
+
+
+def config_dir() -> Path:
+    """The launcher's settings: the same folder as the data here."""
+    return data_dir()
 
 
 def screen_size():
@@ -270,15 +276,28 @@ def open_folder(path, popen=None):
     os.startfile(str(path))                            # noqa: S606
 
 
-def ensure_shortcut(target, *, run=None):
-    """Write the Start-menu link to `target`; its path, None on any failure."""
+_failure = None
+_LINK_PARTS = ("Microsoft", "Windows", "Start Menu", "Programs",
+               "Beach Life Remaster.lnk")
+
+
+def shortcut_failure():
+    """Why the last ensure_shortcut failed, for the log; None when it did not."""
+    return _failure
+
+
+def ensure_shortcut(target, *, icon=None, run=None):
+    """Write the Start-menu link to `target`; its path, None on any failure
+    (the reason in shortcut_failure()). `icon` is for the Linux signature:
+    the link takes the program's own icon."""
+    global _failure
     try:
         target = Path(target)
         appdata = os.environ.get("APPDATA")
         if not appdata:
+            _failure = "Could not make the Start-menu shortcut: no APPDATA folder."
             return None
-        lnk = ntpath.join(appdata, "Microsoft", "Windows", "Start Menu",
-                          "Programs", "Beach Life Remaster.lnk")
+        lnk = ntpath.join(appdata, *_LINK_PARTS)
         os.makedirs(ntpath.dirname(lnk), exist_ok=True)
         env = dict(os.environ, BLR_LNK=lnk, BLR_EXE=str(target),
                    BLR_CWD=str(target.parent))
@@ -288,6 +307,20 @@ def ensure_shortcut(target, *, run=None):
              "-NoProfile", "-NonInteractive", "-Command", _SHORTCUT_PS],
             env=env, check=True, timeout=30, capture_output=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        _failure = None
         return Path(lnk)
-    except Exception:                                  # noqa: BLE001
+    except Exception as exc:                           # noqa: BLE001
+        _failure = f"Could not make the Start-menu shortcut: {exc}"
         return None
+
+
+def remove_shortcut() -> bool:
+    """Remove the Start-menu link this launcher wrote; True when it did."""
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return False
+    try:
+        os.remove(ntpath.join(appdata, *_LINK_PARTS))
+        return True
+    except OSError:
+        return False

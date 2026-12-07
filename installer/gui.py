@@ -219,7 +219,7 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
         root.bind("<FocusIn>", self._focus_in, add="+")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.data_dir = self._data_dir()
+        self.config_dir = self._config_dir()
         game = initial_dir or self._start_folder()
         self.dir_var.set(game)
         self.dock_state = (CHECKING, game, "grey")
@@ -232,9 +232,9 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
     # --- the game folder: the settings file, the search ------------------------
 
     @staticmethod
-    def _data_dir():
+    def _config_dir():
         try:
-            return platforms.current().data_dir()
+            return platforms.current().config_dir()
         except Exception:                              # noqa: BLE001
             return None
 
@@ -243,8 +243,8 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
         search's (a moved game or an unplugged drive is searched for, never
         an error)."""
         saved = None
-        if self.data_dir is not None:
-            saved = launcher_state.load_settings(self.data_dir).game_dir
+        if self.config_dir is not None:
+            saved = launcher_state.load_settings(self.config_dir).game_dir
         if saved and _is_dir(saved):
             return saved
         try:
@@ -254,14 +254,14 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
         return str(found) if found else ""
 
     def _save_folder(self, folder):
-        """Remember the chosen folder for the next start. A read-only data
+        """Remember the chosen folder for the next start. A read-only settings
         folder costs only that, and a line in the log."""
-        if self.data_dir is None:
+        if self.config_dir is None:
             return
         try:
-            s = launcher_state.load_settings(self.data_dir)
+            s = launcher_state.load_settings(self.config_dir)
             s.game_dir = folder
-            launcher_state.save_settings(self.data_dir, s)
+            launcher_state.save_settings(self.config_dir, s)
         except Exception as exc:                       # noqa: BLE001
             self.log(f"Could not save the launcher settings: {exc}")
 

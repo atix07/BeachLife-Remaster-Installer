@@ -35,6 +35,7 @@ def platform(monkeypatch, tmp_path):
     fake.found = None
     fake.find_game = lambda: fake.found
     fake.data_dir = lambda: tmp_path / "launcher-data"
+    fake.config_dir = lambda: tmp_path / "launcher-data"
     monkeypatch.setattr(gui.platforms, "current", lambda: fake)
     return fake
 

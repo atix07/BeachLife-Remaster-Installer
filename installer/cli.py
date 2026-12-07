@@ -15,8 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from installer import (disc, launch, platforms, preflight, runner, steps,
-                       wine)
+from installer import disc, launch, platforms, preflight, runner, steps
 
 # What --from-disc accepts; README.md and docs/reference/installer.md use the
 # same words.
@@ -194,6 +193,7 @@ def _get_wine(log) -> int:
     if not _is_linux():
         log("Wine is only used on Linux.")
         return 1
+    from installer import wine      # Linux only: it pulls in urllib, ssl, lzma
     try:
         last = [-1]
 
@@ -225,6 +225,7 @@ def _dotted(version) -> str:
 
 
 def _download_offer() -> str:
+    from installer import wine
     try:
         pinned = wine.load_pinned()
     except wine.WineError as exc:
@@ -233,6 +234,15 @@ def _download_offer() -> str:
     return (f"Run again with --get-wine to download Wine {pinned.version} "
             f"({mb} MB), or install Wine 10.0 or newer from your "
             "distribution.")
+
+
+def _wine_error():
+    """wine.WineError on Linux; on Windows an exception nothing raises, so
+    wine (urllib, ssl, lzma) stays unimported."""
+    if not _is_linux():
+        return ()
+    from installer import wine
+    return wine.WineError
 
 
 def _stopped_at_once(stopped, log) -> int:
@@ -267,11 +277,12 @@ def _play(args, log) -> int:
         return 1
     if _is_linux() and platforms.current().screen_size() is None:
         log("Screen size unknown; starting normally.")
+    wine_error = _wine_error()
     try:
         # The seams tests use: this module's _popen and PLAY_CHECK_SECONDS.
         result = launch.start(state, log, popen=_popen,
                               wait=PLAY_CHECK_SECONDS)
-    except wine.WineError as exc:
+    except wine_error as exc:
         log(str(exc))
         return 1
     except OSError as exc:

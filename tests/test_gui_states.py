@@ -95,6 +95,7 @@ def platform(monkeypatch, tmp_path):
     fake.default_game_dir = lambda: Path(TARGET)
     fake.data = tmp_path / "data"
     fake.data_dir = lambda: fake.data
+    fake.config_dir = lambda: fake.data
     fake.can_elevate = lambda: True
     fake.restarts, fake.cwds, fake.allow = [], [], True
 

@@ -36,7 +36,7 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setenv("DISPLAY", ":0")
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     monkeypatch.setattr(launch.shutil, "which", lambda n: r.which)
-    monkeypatch.setattr(launch.wine, "find_wine",
+    monkeypatch.setattr(wine, "find_wine",
                         lambda data, **kw: (r.found, r.reason))
     r.remaster = lambda target="wine": manifest.write(
         r.game, manifest.Manifest(version="1", installed_at="now",
@@ -87,7 +87,8 @@ def test_small_screen_without_gamescope(rig):
     b = launch.check(rig.game)
     assert b.code == "small-screen"
     assert b.detail == ("This screen is 1280x800. Beach Life needs 1920x1080, "
-                        "or gamescope to scale it.")
+                        "or gamescope to scale it. If your desktop is scaled, "
+                        "the size above is after scaling.")
     assert "--" not in b.detail
 
 
@@ -115,16 +116,16 @@ def test_ready_on_linux_big_or_unknown_screen(rig):
 
 def test_check_never_sets_up_the_prefix(rig, monkeypatch):
     rig.remaster()
-    monkeypatch.setattr(launch.wine, "ensure_prefix",
+    monkeypatch.setattr(wine, "ensure_prefix",
                         lambda *a, **k: pytest.fail("slow"))
     assert isinstance(launch.check(rig.game), launch.Ready)
 
 
 def _linux_start(rig, monkeypatch, proc, source="system"):
     calls = []
-    monkeypatch.setattr(launch.wine, "ensure_prefix",
+    monkeypatch.setattr(wine, "ensure_prefix",
                         lambda w, d, log: calls.append("prefix"))
-    monkeypatch.setattr(launch.wine, "start",
+    monkeypatch.setattr(wine, "start",
                         lambda w, g, d, gamescope=None, popen=None:
                         calls.append(("start", gamescope)) or proc)
     ready = launch.Ready(rig.game, Wine(("wine",), (11, 0), source), None)

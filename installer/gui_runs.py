@@ -542,12 +542,22 @@ class RunsMixin:
         if self._shortcut_checked or not getattr(sys, "frozen", False):
             return
         self._shortcut_checked = True
-        if self.data_dir is None:
+        if self.config_dir is None:
             return
-        saved = launcher_state.load_settings(self.data_dir).shortcut_target
+        saved = launcher_state.load_settings(self.config_dir).shortcut_target
         if saved == str(sys.executable):
             return
         threading.Thread(target=self._shortcut, daemon=True).start()
+
+    @staticmethod
+    def _logomark_file():
+        """The launcher's logomark PNG for the menu entry's icon: the first
+        copy over the art folders; None when there is none."""
+        for d in gui_art.launcher_dirs():
+            path = Path(d) / "logomark.png"
+            if path.is_file():
+                return path
+        return None
 
     def _shortcut(self):
         """Worker thread, after a successful install of the frozen build (or
@@ -556,18 +566,23 @@ class RunsMixin:
         failure costs a line in the log."""
         target = Path(sys.executable)
         try:
-            link = platforms.current().ensure_shortcut(target)
+            link = platforms.current().ensure_shortcut(
+                target, icon=self._logomark_file())
         except Exception:                              # noqa: BLE001
             link = None
         if link is None:
-            self.log("Could not make the Start-menu shortcut.")
+            try:
+                reason = platforms.current().shortcut_failure()
+            except Exception:                          # noqa: BLE001
+                reason = None
+            self.log(reason or "Could not make the Start-menu shortcut.")
             return
-        if self.data_dir is None:
+        if self.config_dir is None:
             return
         try:
-            s = launcher_state.load_settings(self.data_dir)
+            s = launcher_state.load_settings(self.config_dir)
             s.shortcut_target = str(target)
-            launcher_state.save_settings(self.data_dir, s)
+            launcher_state.save_settings(self.config_dir, s)
         except Exception as exc:                       # noqa: BLE001
             self.log(f"Could not save the launcher settings: {exc}")
 

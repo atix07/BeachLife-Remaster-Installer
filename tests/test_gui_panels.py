@@ -70,6 +70,7 @@ def platform(monkeypatch, tmp_path):
     fake.DEFAULT_TARGET = "windows"
     fake.find_game = lambda: None
     fake.data_dir = lambda: tmp_path / "data"
+    fake.config_dir = lambda: tmp_path / "data"
     fake.can_elevate = lambda: True
     fake.restarts = []
 

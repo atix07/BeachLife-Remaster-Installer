@@ -82,10 +82,13 @@ def platform(monkeypatch, tmp_path):
     fake.default_game_dir = lambda: Path(TARGET)
     fake.data = tmp_path / "data"
     fake.data_dir = lambda: fake.data
+    fake.config_dir = lambda: fake.data
     fake.shortcuts = []
+    fake.icons = []
     fake.link = tmp_path / "Beach Life Remaster.lnk"
 
-    def ensure_shortcut(target):
+    def ensure_shortcut(target, *, icon=None):
+        fake.icons.append(icon)
         fake.shortcuts.append((target, threading.current_thread()))
         return fake.link
     fake.ensure_shortcut = ensure_shortcut
@@ -698,9 +701,26 @@ def test_frozen_success_makes_the_start_menu_shortcut(make, views, rec,
     assert len(platform.shortcuts) == 1
     target, thread = platform.shortcuts[0]
     assert target == exe and thread is not threading.main_thread()
+    # the menu entry's icon is the launcher's logomark file
+    assert platform.icons[0] is not None and platform.icons[0].name == "logomark.png"
     # the setting is what the link points at, so a moved launcher is seen
     s = launcher_state.load_settings(platform.data)
     assert s.shortcut_target == str(exe)
+
+
+def test_a_failed_shortcut_logs_the_platforms_reason(make, views, platform,
+                                                     monkeypatch, tmp_path):
+    frozen(monkeypatch, tmp_path)
+    platform.ensure_shortcut = lambda target, *, icon=None: None
+    platform.shortcut_failure = lambda: "no writable applications folder"
+    win = make(FOUND)
+    lines = []
+    monkeypatch.setattr(win, "log", lines.append)
+    win._shortcut()
+    assert lines == ["no writable applications folder"]
+    platform.shortcut_failure = lambda: None
+    win._shortcut()
+    assert lines[-1] == "Could not make the Start-menu shortcut."
 
 
 def test_gui_shortcut_on_start(make, views, platform, monkeypatch, tmp_path):

@@ -64,9 +64,9 @@ class Rig:
         monkeypatch.setattr(cli.shutil, "which", lambda n: None)
         self.log = tmp_path / "calls.jsonl"
         monkeypatch.setenv("FAKEWINE_LOG", str(self.log))
-        monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (
+        monkeypatch.setattr(wine, "find_wine", lambda data, **kw: (
             Wine((sys.executable, FAKE), (11, 0), "system"), ""))
-        monkeypatch.setattr(cli.wine, "load_pinned", lambda path=None: Pinned(
+        monkeypatch.setattr(wine, "load_pinned", lambda path=None: Pinned(
             "11.0", ("https://example.invalid/w.tar.xz",), 73144724, "0" * 64, FOLDER))
 
     def _popen(self, argv, **kw):
@@ -112,7 +112,7 @@ def test_play_without_a_display_says_so(rig, capsys, monkeypatch):
 
 def test_play_without_wine_offers_the_download(rig, capsys, monkeypatch):
     rig.remaster()
-    monkeypatch.setattr(cli.wine, "find_wine",
+    monkeypatch.setattr(wine, "find_wine",
                         lambda data, **kw: (None, "no Wine found"))
     code, out = play(rig, capsys)
     assert code == 1
@@ -209,7 +209,7 @@ def test_play_advises_the_own_wine_only_for_a_system_wine(rig, capsys, monkeypat
     rig.exit_code = 1
     code, out = play(rig, capsys)
     assert code == 1 and "--play --get-wine" in out
-    monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (
+    monkeypatch.setattr(wine, "find_wine", lambda data, **kw: (
         Wine((sys.executable, FAKE), (11, 0), "downloaded"), ""))
     code, out = play(rig, capsys)
     assert code == 1 and "stopped right away" in out
@@ -263,8 +263,8 @@ def test_get_wine_reports_wine_ok(tmp_path, monkeypatch, capsys):
     raw = arc.read_bytes()
     pin = Pinned("11.0", (arc.as_uri(),), len(raw), hashlib.sha256(raw).hexdigest(),
                  FOLDER)
-    monkeypatch.setattr(cli.wine, "load_pinned", lambda path=None: pin)
-    monkeypatch.setattr(cli.wine, "find_wine",
+    monkeypatch.setattr(wine, "load_pinned", lambda path=None: pin)
+    monkeypatch.setattr(wine, "find_wine",
                         lambda data, **kw: real(data, pinned=pin,
                                                 which=lambda n: None))
     code = cli.main(["--get-wine"])
@@ -280,11 +280,11 @@ def test_get_wine_reports_wine_ok(tmp_path, monkeypatch, capsys):
 
 def test_get_wine_failure_says_so(tmp_path, monkeypatch, capsys):
     r = Rig(tmp_path, monkeypatch)
-    monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (None, ""))
+    monkeypatch.setattr(wine, "find_wine", lambda data, **kw: (None, ""))
 
     def boom(*a, **k):
         raise wine.WineError("the Wine download failed: no network")
-    monkeypatch.setattr(cli.wine, "download", boom)
+    monkeypatch.setattr(wine, "download", boom)
     code = cli.main(["--get-wine"])
     out = capsys.readouterr().out
     assert code == 1
@@ -293,7 +293,7 @@ def test_get_wine_failure_says_so(tmp_path, monkeypatch, capsys):
 
 def test_get_wine_while_another_launcher_downloads_says_so(rig, monkeypatch, capsys):
     from installer import lock
-    monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (None, ""))
+    monkeypatch.setattr(wine, "find_wine", lambda data, **kw: (None, ""))
     with lock.hold(cli.platforms.current().data_dir() / "wine" / "lock", "x"):
         code = cli._get_wine(print)
     out = capsys.readouterr().out
@@ -302,11 +302,11 @@ def test_get_wine_while_another_launcher_downloads_says_so(rig, monkeypatch, cap
 
 
 def test_get_wine_cancelled_says_so(rig, monkeypatch, capsys):
-    monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (None, ""))
+    monkeypatch.setattr(wine, "find_wine", lambda data, **kw: (None, ""))
 
     def interrupt(*a, **k):
         raise KeyboardInterrupt
-    monkeypatch.setattr(cli.wine, "download", interrupt)
+    monkeypatch.setattr(wine, "download", interrupt)
     code = cli._get_wine(print)
     assert code == 1 and "Cancelled." in capsys.readouterr().out
 
@@ -444,8 +444,8 @@ def test_play_on_windows_reports_a_failed_start(tmp_path, monkeypatch, capsys):
 def test_get_wine_with_an_unusable_data_dir_fails_cleanly(tmp_path, monkeypatch, capsys):
     real = wine.find_wine
     r = Rig(tmp_path, monkeypatch)
-    monkeypatch.setattr(cli.wine, "find_wine",
-                        lambda data, **kw: real(data, pinned=cli.wine.load_pinned(),
+    monkeypatch.setattr(wine, "find_wine",
+                        lambda data, **kw: real(data, pinned=wine.load_pinned(),
                                                 which=lambda n: None))
     r.data.write_bytes(b"i am a file")
     code = cli.main(["--get-wine"])
