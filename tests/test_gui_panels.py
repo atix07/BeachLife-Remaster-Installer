@@ -21,7 +21,7 @@ from installer import gui, launcher_state, preflight, steps
 from installer.launcher_state import Kind, View
 
 LICENCES = ["DDrawCompat: ISC", "Nunito: OFL", "Liberation Sans: OFL",
-            "Wine (Linux): LGPL", "unshield (disc reader): MIT"]
+            "Wine (Linux): LGPL"]
 SITE = "https://beachlife-remaster.netlify.app"
 NOTE = ("The menus are always 1920x1080. Some changes rebuild the game files "
         "(about a minute).")
@@ -599,6 +599,8 @@ def test_about_shows_versions_link_and_licences(make, game, monkeypatch):
     assert "Game v1.1 English" in shown
     for line in LICENCES:
         assert line in shown
+    # unshield is not shipped (iscab.py only follows its format notes).
+    assert not any("unshield" in t for t in shown)
     assert opened == []                          # no network until a click
     win.named["website"].invoke()
     assert opened == [SITE]

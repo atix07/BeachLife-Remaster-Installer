@@ -238,7 +238,7 @@ SITE_URL = "https://beachlife-remaster.netlify.app"
 SITE_LABEL = "beachlife-remaster.netlify.app"
 LICENCES_TITLE = "Licences"
 LICENCES = ("DDrawCompat: ISC", "Nunito: OFL", "Liberation Sans: OFL",
-            "Wine (Linux): LGPL", "unshield (disc reader): MIT")
+            "Wine (Linux): LGPL")
 ABOUT_LINE = 20                # the licence lines' spacing, base px
 
 
