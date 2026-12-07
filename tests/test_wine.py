@@ -127,7 +127,7 @@ def test_download_installs_from_a_file_url(tmp_path):
     seen = []
     got = wine.download(data, pin, lambda m: None,
                         progress=lambda d, t: seen.append((d, t)),
-                        opener=lambda url: open(url[len("file:///"):] if
+                        opener=lambda url, timeout=None: open(url[len("file:///"):] if
                                sys.platform == "win32" else url[len("file://"):], "rb"))
     assert got.source == "downloaded" and got.version == (11, 0)
     assert seen and seen[-1][0] == pin.size
@@ -137,7 +137,7 @@ def test_download_installs_from_a_file_url(tmp_path):
 
 
 def _opener_for(path):
-    return lambda url: open(path, "rb")
+    return lambda url, timeout=None: open(path, "rb")
 
 
 def test_download_refuses_a_wrong_checksum(tmp_path):
@@ -263,3 +263,53 @@ def test_start_in_a_folder_with_spaces_and_non_ascii(tmp_path):
     assert argv == ["/opt/my wine/bin/wine", "BeachLife.exe"]
     assert kw["cwd"] == str(game)
     assert not kw.get("shell")
+
+
+def test_find_frozen_reads_the_payload_copy(monkeypatch, tmp_path):
+    (tmp_path / "payload").mkdir()
+    (tmp_path / "payload" / "wine.json").write_bytes(
+        (Path(wine.__file__).with_name("data") / "wine.json").read_bytes())
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    assert wine.load_pinned().version == "11.0"
+
+
+def test_find_with_no_pinned_file_returns_a_reason(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    found, why = wine.find_wine(tmp_path, which=lambda n: None)
+    assert found is None and "wine.json" in why
+
+
+def test_download_wraps_a_truncated_response(tmp_path):
+    import http.client
+
+    class Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n): raise http.client.IncompleteRead(b"ab", 5)
+
+    data = tmp_path / "data"
+    pin = _pin(size=10, sha256="0" * 64)
+    seen = {}
+
+    def opener(url, timeout=None):
+        seen["timeout"] = timeout
+        return Resp()
+    with pytest.raises(WineError):
+        wine.download(data, pin, lambda m: None, opener=opener)
+    assert seen["timeout"] == 60
+    assert wine.find_wine(data, pinned=pin, which=lambda n: None)[0] is None
+    assert _leftovers(data) == []
+
+
+def test_ensure_prefix_reports_a_timeout(tmp_path):
+    w = Wine(command=("wine",), version=(11, 0), source="system")
+    seen = {}
+
+    def run(argv, **kw):
+        seen.update(kw)
+        raise subprocess.TimeoutExpired(argv, 300)
+    with pytest.raises(WineError, match="5 minutes"):
+        wine.ensure_prefix(w, tmp_path, lambda m: None, run=run)
+    assert seen["timeout"] == 300 and seen["errors"] == "replace"

@@ -4,11 +4,13 @@ Standard library only. Nothing here runs as root or through a shell, and the
 player's own ~/.wine is never touched: the prefix is always <data>/prefix.
 """
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import urllib.request
 from dataclasses import dataclass
@@ -42,6 +44,8 @@ class Wine:
 
 
 def default_pinned_path():
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS) / "payload" / "wine.json"   # noqa: SLF001
     return Path(__file__).with_name("data") / "wine.json"
 
 
@@ -72,7 +76,10 @@ def _dotted(version):
 
 def find_wine(data_dir, which=shutil.which, run=None, pinned=None):
     """(Wine, "") or (None, reason). The own downloaded build wins."""
-    pinned = pinned or load_pinned()
+    try:
+        pinned = pinned or load_pinned()
+    except WineError as exc:
+        return None, str(exc)
     exe = Path(data_dir) / "wine" / pinned.folder / "bin" / "wine"
     if exe.is_file():
         return Wine((str(exe),), parse_version("wine-" + pinned.version)
@@ -120,7 +127,7 @@ def download(data_dir, pinned, log, progress=None, opener=urllib.request.urlopen
         digest = hashlib.sha256()
         done = 0
         try:
-            with opener(pinned.url) as resp, open(partial_file, "wb") as out:
+            with opener(pinned.url, timeout=60) as resp, open(partial_file, "wb") as out:
                 while True:
                     chunk = resp.read(CHUNK)
                     if not chunk:
@@ -130,7 +137,7 @@ def download(data_dir, pinned, log, progress=None, opener=urllib.request.urlopen
                     done += len(chunk)
                     if progress:
                         progress(done, pinned.size)
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise WineError(f"the Wine download failed: {exc}")
         if done != pinned.size:
             raise WineError(f"the Wine download is incomplete: got {done} of "
@@ -187,7 +194,12 @@ def ensure_prefix(wine, data_dir, log, run=subprocess.run):
     for what, argv in steps:
         log(f"Wine: {what}")
         try:
-            out = run(argv, env=env, capture_output=True, text=True)
+            out = run(argv, env=env, capture_output=True, text=True,
+                      errors="replace", timeout=300)
+        except subprocess.TimeoutExpired:
+            raise WineError(f"Wine did not finish trying to {what} in 5 minutes; "
+                            "it may be stuck. Try again, or remove the prefix "
+                            "folder and start over.")
         except OSError as exc:
             raise WineError(f"could not {what}: {exc}")
         if out.returncode != 0:
