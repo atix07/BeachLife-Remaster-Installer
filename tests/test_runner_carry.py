@@ -222,12 +222,16 @@ def test_build_raising_after_the_carry_back_rolls_back(world, monkeypatch):
     assert (world.game / runner.CARRY_DIR / "BeachLife.ini").read_bytes() == PLAYERS
 
 
-def test_multicore_off_keeps_a_carried_render_ini(world):
-    """The renderer step is not built (fake plan here), and the player's
-    BeachLifeRender.ini is put back regardless; with no DLL it is inert."""
+def test_multicore_off_reinstall_deletes_a_carried_render_ini(world, monkeypatch):
+    """Off means no renderer files beside the exe: the real remover step is
+    in the plan and deletes the carried BeachLifeRender.ini."""
     first_install(world)
     (world.game / "BeachLifeRender.ini").write_bytes(b"[Render]\r\nThreads=2\r\n")
+    monkeypatch.setattr(steps, "build", lambda *a, **k: [
+        steps.Step("remove", steps._renderer_remover(world.game))])
+
     assert go(world, multicore=False)
-    assert (world.game / "BeachLifeRender.ini").read_bytes() == \
-        b"[Render]\r\nThreads=2\r\n"
+
+    assert not (world.game / "BeachLifeRender.ini").exists()
+    assert not (world.game / runner.CARRY_DIR).exists()
     assert manifest.read(world.game).options["multicore"] is False

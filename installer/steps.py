@@ -361,7 +361,8 @@ def _renderer_installer(game_dir, payload_dir):
     never overwrites an INI already in the folder. A full (re)install
     restores the backup first, which removes the INI, and then puts back the
     one the player had (runner._carry_back); the shipped default is written
-    only when there was none."""
+    only when there was none. With multicore off this step is not built and
+    _renderer_remover deletes a carried BeachLifeRender.ini."""
     def run():
         src = Path(payload_dir) / "render"
         dst = Path(game_dir)
@@ -376,7 +377,9 @@ def _renderer_installer(game_dir, payload_dir):
 
 
 def _renderer_remover(game_dir):
-    """Delete a renderer DLL and INI left in the folder (missing is fine)."""
+    """Delete a renderer DLL and INI left in the folder (missing is fine).
+    With multicore off a carried BeachLifeRender.ini is not kept: off means
+    no renderer files beside the exe."""
     def run():
         for name in RENDERER_FILES:
             (Path(game_dir) / name).unlink(missing_ok=True)
