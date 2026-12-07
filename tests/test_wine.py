@@ -764,3 +764,44 @@ def test_a_wine_whose_version_call_fails_is_not_taken_for_its_output(tmp_path):
     found, why = _find(tmp_path, which=lambda n: "/usr/bin/wine", run=run)
     assert found is None and why == "no-version:/usr/bin/wine"
     assert wine.explain(why) == "/usr/bin/wine did not report a Wine version"
+
+
+# --- the final fix wave (C1, I1) ----------------------------------------------
+
+def test_ensure_prefix_makes_the_data_folder_first(tmp_path):
+    """C1: on a fresh setup with a system Wine nothing made <data> before
+    wineboot ("wine: chdir to <data>/prefix: No such file or directory")."""
+    data = tmp_path / "share" / "beachlife-remaster"
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv)
+        if not Path(kw["env"]["WINEPREFIX"]).parent.is_dir():
+            return subprocess.CompletedProcess(
+                argv, 1, "", f"wine: chdir to {kw['env']['WINEPREFIX']} : "
+                             "No such file or directory\n")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    wine.ensure_prefix(_w(), data, lambda m: None, run=run)
+    assert data.is_dir() and len(calls) == 2
+
+
+def test_ensure_prefix_says_why_it_cannot_make_the_data_folder(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+
+    def run(argv, **kw):
+        raise AssertionError("nothing runs without the folder")
+    with pytest.raises(WineError, match="could not make the folder"):
+        wine.ensure_prefix(_w(), blocker / "data", lambda m: None, run=run)
+
+
+def test_ensure_prefix_words_its_error_apart_from_its_progress(tmp_path):
+    """I1: the progress line says the first time takes a while; the error
+    names the step alone, then Wine's tail."""
+    lines = []
+    run = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "x\ny", "")
+    with pytest.raises(WineError) as exc:
+        wine.ensure_prefix(_w(), tmp_path, lines.append, run=run)
+    assert str(exc.value) == "could not create the Wine prefix (exit 1):\nx\ny"
+    assert lines == ["Wine: create the Wine prefix (the first time can take "
+                     "a few minutes)"]

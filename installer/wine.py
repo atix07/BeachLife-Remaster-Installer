@@ -352,16 +352,23 @@ def _wineserver(wine):
 
 
 def ensure_prefix(wine, data_dir, log, run=subprocess.run):
+    try:
+        # wineboot cannot make the prefix's parent itself (it chdirs to it)
+        Path(data_dir).mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise WineError(f"could not make the folder {data_dir}: {exc}")
     env = wine_env(wine, data_dir)
     prefix = Path(data_dir) / "prefix"
-    steps = []
+    steps = []    # (the progress line, the step in an error, argv)
     if not (prefix / "system.reg").is_file():
         steps.append(("create the Wine prefix (the first time can take a few "
-                      "minutes)", [*wine.command, "wineboot", "--init"]))
+                      "minutes)", "create the Wine prefix",
+                      [*wine.command, "wineboot", "--init"]))
     if not _has_modeset(prefix):
-        steps.append(("set the display mode", [*wine.command, *_REG_ADD]))
-    for what, argv in steps:
-        log(f"Wine: {what}")
+        steps.append(("set the display mode", "set the display mode",
+                      [*wine.command, *_REG_ADD]))
+    for doing, what, argv in steps:
+        log(f"Wine: {doing}")
         try:
             out = run(argv, env=env, capture_output=True, text=True,
                       errors="replace", timeout=PREFIX_TIMEOUT)
