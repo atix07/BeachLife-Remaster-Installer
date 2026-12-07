@@ -27,22 +27,31 @@ def test_dll_exports_and_imports():
     assert exports == {"blr_init", "blr_bg_copy", "blr_convert", "blr_bg_flush",
                        "blr_bg1_copy", "blr_convert0", "blr_haze", "blr_haze0",
                        "blr_light_stamp2", "blr_light_stamp01",
-                       "blr_light_end_frame", "blr_light_sync", "blr_light_stats"}
+                       "blr_light_end_frame", "blr_light_sync", "blr_light_stats",
+                       "blr_bg_dirty", "blr_bg_unmap", "blr_bg_cache_stats",
+                       "blr_bg_cache_ctl", "blr_sprite2", "blr_convertu",
+                       "blr_convert0u", "blr_sprite01", "blr_sprite01k"}
     imports = {d.dll.decode().lower() for d in pe.DIRECTORY_ENTRY_IMPORT}
     assert imports == {"kernel32.dll", "api-ms-win-core-synch-l1-2-0.dll"}
     dc = pe.OPTIONAL_HEADER.DllCharacteristics
     assert dc & 0x40 and dc & 0x100                         # ASLR, NX
 
 
+# The DATA exports and their sizes in bytes: blr_light_stats, the night
+# counters probe_light_stats.py reads (four dwords: queued, sync flushes,
+# final applied, late applied); blr_bg_cache_stats, the background cache's
+# counters (bgcache.h BlrBgcStats: twelve dwords and thirteen site counts);
+# blr_bg_cache_ctl, the cache's switch a tool writes (one dword).
+DATA_EXPORTS = {"blr_light_stats": 16, "blr_bg_cache_stats": 4 * (12 + 13),
+                "blr_bg_cache_ctl": 4}
+
+
 def test_light_stats_is_a_data_export():
-    """blr_light_stats, the night counters probe_light_stats.py reads, is
-    exported as DATA: its address is in a writable, non-executable section
-    with room for its four dwords (queued, sync flushes, final applied,
-    late applied);
-    every other export is code."""
+    """The DATA exports are in a writable, non-executable section with room
+    for their whole size; every other export is code."""
     pe = pefile.PE(str(DLL))
     by_name = {e.name.decode(): e.address for e in pe.DIRECTORY_ENTRY_EXPORT.symbols}
-    assert "blr_light_stats" in by_name
+    assert set(DATA_EXPORTS) <= set(by_name)
 
     def section(rva):
         for s in pe.sections:
@@ -53,9 +62,9 @@ def test_light_stats_is_a_data_export():
         s = section(rva)
         assert s is not None, name
         execute = bool(s.Characteristics & 0x20000000)
-        if name == "blr_light_stats":
-            assert not execute and s.Characteristics & 0x80000000      # RW data
-            assert rva + 16 <= s.VirtualAddress + s.Misc_VirtualSize
+        if name in DATA_EXPORTS:
+            assert not execute and s.Characteristics & 0x80000000, name  # RW data
+            assert rva + DATA_EXPORTS[name] <= s.VirtualAddress + s.Misc_VirtualSize
         else:
             assert execute, name
 

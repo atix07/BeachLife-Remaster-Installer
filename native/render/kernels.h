@@ -77,6 +77,57 @@ uint32_t blr_bg1_stale_before(const BlrBgArgs* a, const BlrColours* c, uint32_t 
 void blr_bg1_rows(const BlrBgArgs* a, const BlrColours* c, uint32_t row0,
                   uint32_t row1, uint32_t stale);
 
+/* ------------------------------------------ the background cache's kernels
+ * docs/superpowers/specs/2026-12-06-background-cache-design.md.
+ *
+ * A ground tile is BLR_BGC_TILE x BLR_BGC_TILE dwords. Its BLOCK is the
+ * BLR_BGC_SIDE x BLR_BGC_SIDE result of 0x00401350 on the whole tile from
+ * (0, 0): blk[r*64 + x] = tile[2r*128 + 2x], and for a TINTED block (built
+ * for calls with a tint table) that dword when it has bit 0x10000, else its
+ * low 16 bits (the mode-0 result). The sea's mode bytes are 0 and 1 only;
+ * both row kernels below compute those two modes with SSE2 and hand any row
+ * holding a mode above 1 to the exact port, so they write exactly what the
+ * port writes, and the return value counts the rows handed back.
+ *
+ * tint1(lo) = tint_1c + ((lo >> 1) & (mask_half >> 1))
+ *                     + ((lo >> 2) & (mask_quart >> 2))    (bg_tint mode 1) */
+#define BLR_BGC_TILE 128
+#define BLR_BGC_SIDE 64
+
+/* Build the block of `tile` into blk (BLR_BGC_SIDE * BLR_BGC_SIDE dwords);
+ * tinted != 0 builds a tinted block. */
+void blr_bgc_build(uint32_t* blk, const uint32_t* tile, uint32_t tinted);
+
+/* 1 when blk differs from a fresh build of `tile` (blk is then rewritten to
+ * it), else 0. */
+uint32_t blr_bgc_check(uint32_t* blk, const uint32_t* tile, uint32_t tinted);
+
+/* 1 when a 0x00401350 call may be copied from its tile's block: sstride is
+ * a tile's, sx and sy even, w > 0, sx + w <= 128 and sy + h <= 128 (no
+ * overflow). */
+int blr_bgc_usable(const BlrBgArgs* a);
+
+/* Output rows [row0, row1) of 0x00401350 (clamped to blr_bg_rows_total),
+ * exactly what blr_bg_rows writes, from blk: the block of a->src, tinted when
+ * a->table != NULL. Requires blr_bgc_usable(a). Output row r is block row
+ * sy/2 + r, (w + 1) / 2 pixels from column sx/2. Plain: a copy. Tinted, per
+ * pixel b with mode m: b when b & 0x10000 or m == 0, tint1(b) & 0xFFFF when
+ * m == 1; a row with any mode above 1 is run by blr_bg_rows from
+ * blr_bg_stale_before. Returns the rows so run. No carried state: a band may
+ * start on any row. */
+uint32_t blr_bgc_rows(const BlrBgArgs* a, const BlrColours* c, const uint32_t* blk,
+                      uint32_t row0, uint32_t row1);
+
+/* Output rows [row0, row1) of 0x00401350's 1:1 sibling 0x00401550, exactly
+ * what blr_bg1_rows writes, from the tile itself (no block). Tinted
+ * (a->table != NULL), per pixel v with mode m: v when v & 0x10000 or
+ * m == 0, (v & 0xFFFF0000) | (tint1(v & 0xFFFF) & 0xFFFF) when m == 1; a row
+ * with any mode above 1 is run by blr_bg1_rows from blr_bg1_stale_before.
+ * Returns the rows so run. A plain call (table == NULL) goes whole to
+ * blr_bg1_rows and returns 0. */
+uint32_t blr_bg1_sea_rows(const BlrBgArgs* a, const BlrColours* c, uint32_t row0,
+                          uint32_t row1);
+
 /* The pixel loops of 0x0040FB60 (0x0040FBD1..0x0040FDA0). src is the work
  * buffer (dwords; the low 16 bits are the colour), light one byte per pixel,
  * both with stride `width`; lut is 256 x 128 words; the destination advances
@@ -131,6 +182,35 @@ typedef struct {
 
 /* Work rows [row0, row1) of the zoom-0 conversion. */
 void blr_conv0_rows(const BlrConv0Args* a, uint32_t row0, uint32_t row1);
+
+/* ---------------------------------- the unlit conversions (LightEffects off)
+ * The final conversion with `[Video] LightEffects` off, chosen by 0x0040F820
+ * when the weather is not hot: the lit loops with the light byte fixed at 0,
+ * read from the pristine exe (docs/superpowers/plans/
+ * 2026-12-07-unlit-conversion.md, "As read"). They share the lit kernels'
+ * bodies (a compile-time `lit` flag) and their argument structs; `light` is
+ * never read and may be NULL.
+ *
+ * blr_convu_rows, 0x004104D0 (zoom 1/2; site 0x00410538, loops 555
+ * 0x00410542, 565 0x004105E3): blr_conv_rows with b = 0. Per pair of pixels
+ * x, x + 1, one dword store: low word x, high word x + 1, each
+ * lut[c >> s] + lut[((c >> 5) & g) + 32] + lut[(c & 0x1F) + o] summed in 16
+ * bits (565: s 11, g 0x3F, o 96; 555: s 10, g 0x1F, o 64; c >> 10 keeps bit
+ * 15, index up to 63). The original steps ecx by 2 from -width to 0, so an
+ * odd (or zero) width never ends: it runs past the row until it faults. The
+ * port writes width & ~1 pixels per row; the hook declines such widths
+ * (config.h blr_convu_ok) and the exe runs its own code.
+ *
+ * blr_conv0u_rows, the zoom-0 loops inline in 0x0040F820 (site 0x0040F8F7,
+ * loops 555 0x0040F901, 565 0x0040FA05): blr_conv0_rows with light 0 for P
+ * and Q, and WITHOUT the lit 565 last-word quirk: after each work row both
+ * unlit loops store bx after `shr ebx,16` at [edi-2] (0x0040F9DF,
+ * 0x0040FAEB), the high word the row's last dword already holds, so the port
+ * omits the store. Row 0 reads src[-1], as the lit loop.
+ *
+ * BANDING: as their lit forms. */
+void blr_convu_rows(const BlrConvArgs* a, uint32_t row0, uint32_t row1);
+void blr_conv0u_rows(const BlrConv0Args* a, uint32_t row0, uint32_t row1);
 
 /* ------------------------------------------------------------ the heat haze
  * The two conversions of the hot weather ([[0x5BABA0]+0x2C38] == 0), chosen
@@ -223,6 +303,11 @@ void blr_conv_band(const void* args, uint32_t row0, uint32_t row1);
 /* The zoom-0 conversion's band: ctx is a BlrConv0Args. Rows: a->rows. */
 void blr_conv0_band(const void* args, uint32_t row0, uint32_t row1);
 
+/* The unlit conversions' bands: ctx is a BlrConvArgs / BlrConv0Args. Rows:
+ * a->rows (work rows at zoom 0). */
+void blr_convu_band(const void* args, uint32_t row0, uint32_t row1);
+void blr_conv0u_band(const void* args, uint32_t row0, uint32_t row1);
+
 /* The haze bands: ctx is a BlrHazeArgs / BlrHaze0Args. Rows: a->rows. */
 void blr_haze_band(const void* args, uint32_t row0, uint32_t row1);
 void blr_haze0_band(const void* args, uint32_t row0, uint32_t row1);
@@ -280,5 +365,102 @@ int blr_stamp_rows_span(const BlrStampArgs* a, uint32_t kind, int64_t* first,
  * the replay is exact. stride must be > 0. */
 uint32_t blr_stamp2_rows(const BlrStampArgs* a, int32_t y0, int32_t y1);
 uint32_t blr_stamp01_rows(const BlrStampArgs* a, int32_t y0, int32_t y1);
+
+/* ------------------------------------------- the zoom-2 sprite blitter
+ * 0x00405B20 (0x00405B20..0x004067CF): a type-3 sprite frame, RLE, onto the
+ * work buffer at half scale, with the depth test. Every wb dword the
+ * original writes, the port writes identically, for every input the
+ * original handles without faulting, the 2002 quirks included.
+ * docs/superpowers/specs/2026-12-06-sprite-bands-research.md, section 1.
+ *
+ * The struct is the 14 cdecl arguments in order: on the 32-bit DLL it is
+ * exactly the 56 bytes of the original's argument block.
+ *  - wb + 4 * (trunc(y/2) * stride + trunc(x/2)) is the first row's start;
+ *    each drawn shape row r (counted after the top clip) goes to row
+ *    trunc(y/2) + trunc(r/2). Offsets are 32-bit, as the original's.
+ *  - Paths (signed): P1, col0 <= 0 && row0 <= 0 && col1 >= w && row1 >= h,
+ *    draws the EVEN shape rows r < h, a pixel at each odd column. P2,
+ *    col0 > 0, and P3, otherwise, skip row0 rows and draw the ODD rows
+ *    r < row1 - row0; P2 consumes col0 leading pixels without toggling the
+ *    column parity and ignores col1; P3 draws nothing at col >= col1.
+ *  - Tokens: c > 0, c pixel bytes (mode = b & 0xC0, palette index b & 0x3F);
+ *    c < 0 skips -c; 0 nothing. -128 is 128 forward except after P2's left
+ *    clip, where its remainder is a signed byte: back.
+ *  - depth = (((depth + 8*(y & 1)) & 0xFFFF) + k0 * 0xFFF8) << 16, then
+ *    before each shape row k = k0, k0 + 1, ..: depth += k < 0 ? -0x80000 :
+ *    +0x100000 (mod 2^32). A pixel draws when its old dword's high word,
+ *    unsigned, is <= depth's; opaque pixels (mode 0) write depth's high word
+ *    while k (after the step) <= 0, every other write keeps the old one.
+ *  - m1 / m2 are the words at 0x005881CC / 0x005881CE.
+ *
+ * Returns the original's eax in P1: h when h > 0, else k0. P2 and P3 return
+ * 0 (the original's eax there depends on the path's last token, and no
+ * caller reads it: INFERRED, render.md). Reads only its arguments, the shape
+ * bytes, the 64 palette words and m1 / m2; writes only wb dwords. */
+typedef struct {
+    uint32_t* wb;               /* arg 0: the work buffer, [display+0x1C] */
+    const int8_t* rle;          /* arg 1: the frame's RLE data */
+    const uint16_t* pal;        /* arg 2: the palette, words 0..63 */
+    int32_t stride;             /* arg 3: [display+4], W, in dwords */
+    int32_t x, y;               /* arg 4, 5: the first drawn pixel, full scale */
+    int32_t w, h;               /* arg 6, 7: the frame's size */
+    int32_t col0, row0;         /* arg 8, 9: leading columns / rows clipped */
+    int32_t col1, row1;         /* arg 10, 11: end column / row (exclusive) */
+    uint32_t depth;             /* arg 12: the depth base, low 16 bits used */
+    int32_t k0;                 /* arg 13: the row counter's start */
+} BlrSpriteArgs;
+
+#if defined(_M_IX86) || defined(__i386__)
+/* On the 32-bit DLL the struct is the original's argument block (a hook may
+ * pass a pointer to its stack arguments): 14 dwords, no padding. */
+typedef char blr_sprite_args_is_56[(sizeof(BlrSpriteArgs) == 56) ? 1 : -1];
+#endif
+
+uint32_t blr_sprite2_draw(const BlrSpriteArgs* a, uint16_t m1, uint16_t m2);
+
+/* ------------------------------------------ the zoom 0/1 sprite blitters
+ * 0x00403F60 (0x00403F60..0x00404742: every type-3 sprite at zoom 0/1) and
+ * 0x00402880 (0x00402880..0x00403141: the same with keylines, for sprites
+ * whose object byte +0x29 is set). Every wb dword the original writes, the
+ * port writes identically, for every input the original handles without
+ * faulting, the quirks included, and it returns the original's eax.
+ * docs/superpowers/specs/2026-12-06-sprite-bands-research.md, section 9.
+ *
+ * The arguments are BlrSpriteArgs (0x00405B20's 14), but 1:1:
+ *  - shape row r (counted after the top clip) is drawn at wb + 4 * ((y + r)
+ *    * stride + x), every column; offsets are 32-bit, as the original's.
+ *  - Paths, as at zoom 2: P1, col0 <= 0 && row0 <= 0 && col1 >= w &&
+ *    row1 >= h, every row r < h; P2, col0 > 0, and P3, otherwise, skip row0
+ *    rows, then rows r < row1 - row0.
+ *  - Tokens: c > 0, c pixel bytes; c < 0 skips -c; 0 nothing, except in
+ *    0x00402880's P1 (below). -128 is 128 forward in P1, P3 and the top-clip
+ *    skip; in P2 the part of a skip past the left clip is a signed byte, so
+ *    with no clip left -128 moves the column and the pointer back 128.
+ *  - P2 consumes col0 leading pixels (and skip columns) without moving the
+ *    pointer. 0x00403F60's P2 draws nothing at col >= col1; 0x00402880's P2
+ *    ignores col1. P3 draws nothing at col >= col1, and a skip moves the
+ *    pointer only when it starts left of col1.
+ *  - depth = ((depth & 0xFFFF) + k0 * 0xFFF8) << 16 (no +8 for an odd y),
+ *    then before each shape row, skipped or drawn: depth += k < 0 ?
+ *    -0x80000 : +0x100000, k = k0, k0 + 1, .. (mod 2^32). A pixel draws when
+ *    its old dword's high word, unsigned, is <= depth's (a tie draws).
+ *  - 0x00403F60: an opaque pixel (mode 0) writes the sprite depth; the three
+ *    blends keep the old one. 0x00402880: every drawn pixel writes the
+ *    sprite depth (its colour cut to 16 bits).
+ *  - 0x00402880's P1 splits each run into a first pixel, the middle and a
+ *    last pixel (a one-pixel run is its first pixel only, written once); a
+ *    first or last pixel that FAILS the depth test is written as keyline &
+ *    0xFFFF (depth 0), a failing middle pixel is left alone. Its token test
+ *    is `jl`, so a 0 token draws the next byte as a one-pixel run. P2 and P3
+ *    draw no keylines.
+ *  - m1 / m2 are the words at 0x005881CC / 0x005881CE; keyline is the dword
+ *    at 0x005881D4 (its high word is not used).
+ *
+ * Returns the original's eax: h when P1 has h <= 0, row1 - row0 when P2 /
+ * P3 have row1 - row0 <= 0, else 0. Reads only its arguments, the shape
+ * bytes and the 64 palette words; writes only wb dwords. */
+uint32_t blr_sprite01_draw(const BlrSpriteArgs* a, uint16_t m1, uint16_t m2);
+uint32_t blr_sprite01k_draw(const BlrSpriteArgs* a, uint16_t m1, uint16_t m2,
+                            uint32_t keyline);
 
 #endif

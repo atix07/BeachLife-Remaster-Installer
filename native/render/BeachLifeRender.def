@@ -13,3 +13,12 @@ EXPORTS
     blr_light_end_frame
     blr_light_sync
     blr_light_stats DATA
+    blr_bg_dirty
+    blr_bg_unmap
+    blr_bg_cache_stats DATA
+    blr_bg_cache_ctl DATA
+    blr_sprite2
+    blr_convertu
+    blr_convert0u
+    blr_sprite01
+    blr_sprite01k

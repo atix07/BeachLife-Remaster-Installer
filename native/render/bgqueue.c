@@ -1,5 +1,6 @@
 /* The background-copy queue. See bgqueue.h for the contract. */
 #include "bgqueue.h"
+#include "bgcache.h"
 #include "config.h"
 #include "pool.h"
 
@@ -24,8 +25,32 @@ int blr_bgq_push(BlrBgQueue* q, const BlrBgArgs* a, const BlrColours* c,
     q->e[q->n].a = *a;
     q->e[q->n].c = *c;
     q->e[q->n].kind = kind;
+    q->e[q->n].blk = NULL;
     q->n++;
     return 1;
+}
+
+/* Output rows [r0, r1) of one queued call, by the path its kind, its block
+ * and the cache's mode give it (bgqueue.h). The mode only changes between
+ * runs of the queue, on the main thread. */
+static void run_entry(const BlrBgEntry* e, uint32_t r0, uint32_t r1)
+{
+    const BlrBgArgs* a = &e->a;
+    uint32_t handed;
+    if (e->kind) {
+        if (!a->table || blr_bgc_mode() == BLR_BGC_OFF) {
+            blr_bg1_rows(a, &e->c, r0, r1, blr_bg1_stale_before(a, &e->c, r0));
+            return;
+        }
+        handed = blr_bg1_sea_rows(a, &e->c, r0, r1);
+    } else if (e->blk) {
+        handed = blr_bgc_rows(a, &e->c, e->blk, r0, r1);
+    } else {
+        blr_bg_rows(a, &e->c, r0, r1, blr_bg_stale_before(a, &e->c, r0));
+        return;
+    }
+    if (handed)
+        blr_bgc_add_handed_back(handed);
 }
 
 int blr_bgq_rows_span(const BlrBgQueue* q, uint32_t* first, uint32_t* end)
@@ -93,20 +118,12 @@ void blr_bgq_flush_rows(const BlrBgQueue* q, uint32_t y0, uint32_t y1)
     uint32_t i;
     for (i = 0; i < q->n; ++i) {
         const BlrBgEntry* e = &q->e[i];
-        const BlrBgArgs* a = &e->a;
         uint64_t base = entry_base(e), total = entry_rows(e);
         uint64_t lo = y0 > base ? y0 : base;            /* destination rows */
         uint64_t hi = y1 < base + total ? y1 : base + total;
-        uint32_t r0;
         if (lo >= hi)
             continue;
-        r0 = (uint32_t)(lo - base);
-        if (e->kind)
-            blr_bg1_rows(a, &e->c, r0, (uint32_t)(hi - base),
-                         blr_bg1_stale_before(a, &e->c, r0));
-        else
-            blr_bg_rows(a, &e->c, r0, (uint32_t)(hi - base),
-                        blr_bg_stale_before(a, &e->c, r0));
+        run_entry(e, (uint32_t)(lo - base), (uint32_t)(hi - base));
     }
 }
 
@@ -125,19 +142,16 @@ static void bgq_band(const void* ctx, uint32_t row0, uint32_t row1)
 static void flush_sequential(const BlrBgQueue* q)
 {
     uint32_t i;
-    for (i = 0; i < q->n; ++i) {
-        const BlrBgEntry* e = &q->e[i];
-        uint32_t rows = entry_rows(e);
-        if (e->kind)
-            blr_bg1_rows(&e->a, &e->c, 0, rows, blr_bg1_stale_before(&e->a, &e->c, 0));
-        else
-            blr_bg_rows(&e->a, &e->c, 0, rows, blr_bg_stale_before(&e->a, &e->c, 0));
-    }
+    for (i = 0; i < q->n; ++i)
+        run_entry(&q->e[i], 0, entry_rows(&q->e[i]));
 }
 
 void blr_bgq_flush(BlrBgQueue* q, uint32_t nthreads)
 {
     uint32_t first, end;
+    /* first, the blocks the queued calls were given (bgcache.h): nothing
+     * may read a block before it is built */
+    blr_bgc_prepare(nthreads);
     if (!q->n)
         return;
     if (!blr_bgq_banding_safe(q)) {
@@ -152,11 +166,33 @@ void blr_bgq_flush(BlrBgQueue* q, uint32_t nthreads)
     q->n = 0;
 }
 
-void blr_bgq_submit(BlrBgQueue* q, const BlrBgArgs* a, const BlrColours* c,
-                    uint32_t kind, uint32_t nthreads)
+BlrBgEntry* blr_bgq_submit(BlrBgQueue* q, const BlrBgArgs* a, const BlrColours* c,
+                           uint32_t kind, uint32_t nthreads)
 {
     if (!blr_bgq_push(q, a, c, kind)) {
         blr_bgq_flush(q, nthreads);
-        blr_bgq_push(q, a, c, kind);
+        if (!blr_bgq_push(q, a, c, kind))
+            return NULL;
     }
+    return &q->e[q->n - 1];
+}
+
+void blr_bgq_submit_cached(BlrBgQueue* q, const BlrBgArgs* a, const BlrColours* c,
+                           uint32_t nthreads)
+{
+    BlrBgEntry* e = blr_bgq_submit(q, a, c, BLR_BG_HALVING, nthreads);
+    if (e)
+        e->blk = blr_bgc_assign(&e->a);
+}
+
+void blr_bgq_dirty(BlrBgQueue* q, uint32_t site, uint32_t nthreads)
+{
+    blr_bgq_flush(q, nthreads);
+    blr_bgc_dirty(site);
+}
+
+void blr_bgq_unmap(BlrBgQueue* q, const void* tile, uint32_t nthreads)
+{
+    blr_bgq_flush(q, nthreads);
+    blr_bgc_unmap(tile);
 }

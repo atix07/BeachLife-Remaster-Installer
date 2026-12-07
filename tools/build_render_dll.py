@@ -8,9 +8,10 @@ Run from the installer root:
 
 `--test-lib` builds `render_test.dll`, the x64 TEST library: the pass
 kernels (`native/render/kernels.c`), the queues (`bgqueue.c`,
-`lightqueue.c`), the worker pool (`pool.c`) and `test_api.c`'s exports,
-which the emulator equivalence and pool tests (`tests/test_render_kernels.py`,
-`tests/test_render_pool.py`) call through ctypes. It is never shipped; the
+`lightqueue.c`), the background cache (`bgcache.c`), the worker pool
+(`pool.c`) and `test_api.c`'s exports, which the emulator equivalence, pool
+and cache tests (`tests/test_render_kernels.py`, `tests/test_render_pool.py`,
+`tests/test_bg_cache.py`) call through ctypes. It is never shipped; the
 tests build it into pytest's temporary directory themselves
 (`tests/render_lib.py`).
 
@@ -40,12 +41,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "native" / "render"
-TEST_SOURCES = ("kernels.c", "bgqueue.c", "lightqueue.c", "pool.c", "config.c",
-                "test_api.c")
+TEST_SOURCES = ("kernels.c", "bgqueue.c", "bgcache.c", "lightqueue.c", "pool.c",
+                "config.c", "test_api.c")
 TEST_LIB = "render_test.dll"
-BENCH_SOURCES = ("bench/bench.c", "kernels.c", "pool.c")
-DLL_SOURCES = ("kernels.c", "bgqueue.c", "lightqueue.c", "pool.c", "config.c",
-               "dll.c")
+BENCH_SOURCES = ("bench/bench.c", "kernels.c", "pool.c", "config.c")
+DLL_SOURCES = ("kernels.c", "bgqueue.c", "bgcache.c", "lightqueue.c", "pool.c",
+               "config.c", "dll.c")
 DLL_NAME = "BeachLifeRender.dll"
 ASSETS = ROOT / "assets" / "render"
 BUILD_JSON = ASSETS / "BUILD.json"
@@ -138,9 +139,11 @@ def build_test_lib(out_dir: Path) -> Path:
     out_dir = Path(out_dir).resolve()
     dll = out_dir / TEST_LIB
     sources = [f'"{NATIVE / s}"' for s in TEST_SOURCES]
+    # BLR_TEST_LIB: the test-only seams (bgcache.h blr_bgc_test_fail_alloc),
+    # never in the shipped DLL
     _msvc("x64", out_dir,
-          ["/nologo", "/O2", "/LD", "/MT", "/W4", f'/I"{NATIVE}"', *sources,
-           f'/Fe"{dll}"', *LIBS])
+          ["/nologo", "/O2", "/LD", "/MT", "/W4", "/DBLR_TEST_LIB", f'/I"{NATIVE}"',
+           *sources, f'/Fe"{dll}"', *LIBS])
     if not dll.is_file():
         raise RuntimeError(f"cl reported success but {dll} is missing")
     return dll

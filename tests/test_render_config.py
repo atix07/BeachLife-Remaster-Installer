@@ -29,18 +29,21 @@ def test_thread_count_rules(render_lib, logical, workers):
 
 
 def test_init_declines_other_abi(render_lib):
-    assert render_lib.abi_ok(4) == 1
-    assert render_lib.abi_ok(3) == 0
-    assert render_lib.abi_ok(2) == 0
-    assert render_lib.abi_ok(1) == 0
-    assert render_lib.abi_ok(0) == 0
-    assert render_lib.abi_ok(5) == 0
+    assert render_lib.abi_ok(8) == 1
+    for abi in (0, 1, 2, 3, 4, 5, 6, 7, 9, 0x108):
+        assert render_lib.abi_ok(abi) == 0, abi
 
 
-def test_abi_4(render_lib):
-    """Interface version 4: blr_init(abi, hooks_out, flush_out, more_out,
-    night_out)."""
-    assert render_lib.abi_ok(4) and not render_lib.abi_ok(3)
+def test_abi_8(render_lib):
+    """Interface version 8: blr_init(abi, hooks_out, flush_out, more_out,
+    night_out, ground_out, sprite_out, unlit_out, sprite01_out). A version-7
+    exe (eight arguments) is declined; config.h agrees with
+    render_lib.BLR_ABI."""
+    from render_lib import BLR_ABI
+    assert BLR_ABI == 8
+    assert "#define BLR_ABI 8\n" in (ROOT / "native" / "render" / "config.h").read_text()
+    assert render_lib.abi_ok(8) == 1
+    assert render_lib.abi_ok(7) == 0 and render_lib.abi_ok(9) == 0
 
 
 def test_shipped_ini_is_auto():
@@ -51,6 +54,41 @@ def test_shipped_ini_is_auto():
                          if l.lstrip().startswith(";")).lower()
     for word in ("auto", "number", "off"):
         assert word in comments
+
+
+# config.c's blr_parse_bgcache: `[Render] BackgroundCache` as bgcache.h's
+# mode (0 off, 1 on, 2 verify). Cut at ';' and trimmed like Threads; anything
+# else, a missing key included, is the default: on.
+@pytest.mark.parametrize("value,mode", [
+    (None, 1), ("", 1), ("on", 1), (" On ; x", 1), ("junk", 1), ("ON", 1),
+    ("off", 0), ("OFF\r\n", 0), ("\toff ; the cache", 0), ("off;", 0),
+    ("verify", 2), (" Verify\t", 2), ("verify ; slow", 2),
+    ("offx", 1), ("verif", 1), ("; only a comment", 1), ("2", 1),
+])
+def test_parse_bgcache_values(render_lib, value, mode):
+    assert render_lib.parse_bgcache(value) == mode
+
+
+def test_shipped_ini_has_background_cache_on():
+    cp = configparser.ConfigParser()
+    cp.read(INI, encoding="ascii")
+    assert cp["Render"]["BackgroundCache"] == "on"
+    lines = INI.read_text("ascii").splitlines()
+    at = next(i for i, l in enumerate(lines) if l.startswith("BackgroundCache="))
+    # its own comment block, in the file's style, right above it
+    above = []
+    for l in reversed(lines[:at]):
+        if not l.lstrip().startswith(";"):
+            break
+        above.append(l.lower())
+    comments = "\n".join(above)
+    for word in ("backgroundcache=on", "backgroundcache=off",
+                 "backgroundcache=verify"):
+        assert word in comments, word
+    # only off and verify change it: a user trying 0 / no / false is told
+    # that those mean on (Threads= takes numbers, this does not)
+    for word in ("anything else", "0", "no", "false"):
+        assert word in comments, word
 
 
 # ------------------------------------------------- the settings file's path

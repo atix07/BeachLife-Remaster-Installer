@@ -11,6 +11,7 @@
 #include <windows.h>
 
 #include "config.h"
+#include "bgcache.h"
 #include "bgqueue.h"
 #include "kernels.h"
 #include "lightqueue.h"
@@ -33,6 +34,11 @@ BLR_TEST_API uint32_t __cdecl blr_test_threads_for(uint32_t pixels,
 BLR_TEST_API int __cdecl blr_test_abi_ok(uint32_t abi)
 {
     return blr_abi_ok(abi);
+}
+
+BLR_TEST_API int __cdecl blr_test_parse_bgcache(const char* value)
+{
+    return blr_parse_bgcache(value);
 }
 
 BLR_TEST_API int __cdecl blr_test_haze_ok(uint32_t width, uint32_t rows,
@@ -125,6 +131,124 @@ BLR_TEST_API void __cdecl blr_test_bg1(const BlrBgArgs* a, const BlrColours* c,
     blr_pool_run(blr_bg1_band, &job, blr_bg1_rows_total(a), nthreads);
 }
 
+/* ------------------------------------------- the background cache's kernels */
+
+/* Row k * total / nbands: the first row of band k of nbands. */
+static uint32_t band_edge(uint32_t total, uint32_t nbands, uint32_t k)
+{
+    return (uint32_t)((uint64_t)total * k / nbands);
+}
+
+/* blr_bgc_rows on a block built from a->src itself (tinted when a->table
+ * != NULL), in `nbands` consecutive bands of rows, each started at its row,
+ * on the calling thread. Returns the rows handed back, summed. */
+BLR_TEST_API uint32_t __cdecl blr_test_bgc_rows(const BlrBgArgs* a, const BlrColours* c,
+                                                uint32_t nbands)
+{
+    uint32_t blk[BLR_BGC_SIDE * BLR_BGC_SIDE];
+    uint32_t total = blr_bg_rows_total(a), handed = 0, k;
+    blr_bgc_build(blk, a->src, a->table != NULL);
+    if (nbands == 0)
+        nbands = 1;
+    for (k = 0; k < nbands; ++k)
+        handed += blr_bgc_rows(a, c, blk, band_edge(total, nbands, k),
+                               band_edge(total, nbands, k + 1));
+    return handed;
+}
+
+/* The same for blr_bg1_sea_rows (no block). */
+BLR_TEST_API uint32_t __cdecl blr_test_bg1_sea(const BlrBgArgs* a, const BlrColours* c,
+                                               uint32_t nbands)
+{
+    uint32_t total = blr_bg1_rows_total(a), handed = 0, k;
+    if (nbands == 0)
+        nbands = 1;
+    for (k = 0; k < nbands; ++k)
+        handed += blr_bg1_sea_rows(a, c, band_edge(total, nbands, k),
+                                   band_edge(total, nbands, k + 1));
+    return handed;
+}
+
+BLR_TEST_API uint32_t __cdecl blr_test_bgc_check(uint32_t* blk, const uint32_t* tile,
+                                                 uint32_t tinted)
+{
+    return blr_bgc_check(blk, tile, tinted);
+}
+
+BLR_TEST_API int __cdecl blr_test_bgc_usable(const BlrBgArgs* a)
+{
+    return blr_bgc_usable(a);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgc_build(uint32_t* blk, const uint32_t* tile,
+                                             uint32_t tinted)
+{
+    blr_bgc_build(blk, tile, tinted);
+}
+
+/* ------------------------------------------- the background cache's state
+ * bgcache.c's module-static cache, the one this library holds. */
+
+BLR_TEST_API void __cdecl blr_test_bgc_reset(uint32_t mode)
+{
+    blr_bgc_reset(mode);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgc_fail_alloc(int fail)
+{
+    blr_bgc_test_fail_alloc(fail);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgc_set_mode(uint32_t mode)
+{
+    blr_bgc_set_mode(mode);
+}
+
+BLR_TEST_API uint32_t __cdecl blr_test_bgc_mode(void)
+{
+    return blr_bgc_mode();
+}
+
+BLR_TEST_API const uint32_t* __cdecl blr_test_bgc_assign(const BlrBgArgs* a)
+{
+    return blr_bgc_assign(a);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgc_prepare(uint32_t nthreads)
+{
+    blr_bgc_prepare(nthreads);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgc_end_frame(void)
+{
+    blr_bgc_end_frame();
+}
+
+BLR_TEST_API void __cdecl blr_test_bgc_dirty(uint32_t site)
+{
+    blr_bgc_dirty(site);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgc_unmap(const void* tile)
+{
+    blr_bgc_unmap(tile);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgc_add_handed_back(uint32_t rows)
+{
+    blr_bgc_add_handed_back(rows);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgc_stats(BlrBgcStats* out)
+{
+    blr_bgc_stats(out);
+}
+
+BLR_TEST_API const uint32_t* __cdecl blr_test_bgc_block(const void* tile)
+{
+    return blr_bgc_lookup(tile);
+}
+
 /* The queue path: `n` calls queued in order (flushing when the queue fills
  * or dst / dstride change), then one flush. All calls use `colours`. */
 static BlrBgEntry g_test_entries[BLR_BGQ_CAP];
@@ -178,6 +302,38 @@ BLR_TEST_API uint32_t __cdecl blr_test_bgq_count(void)
     return g_test_queue.n;
 }
 
+/* The DLL's background path with the cache, one step at a time on the same
+ * static queue (render_lib.bg_frames): a zoom-2 call as blr_bg_copy queues
+ * it, a call of `kind` as blr_bg1_copy queues it (kind 1), a run of the
+ * queue, and the dirty / unmap hooks' work. */
+BLR_TEST_API void __cdecl blr_test_bgq_submit_cached(const BlrBgArgs* a,
+                                                     const BlrColours* c,
+                                                     uint32_t nthreads)
+{
+    blr_bgq_submit_cached(&g_test_queue, a, c, nthreads);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgq_submit(const BlrBgArgs* a, const BlrColours* c,
+                                              uint32_t kind, uint32_t nthreads)
+{
+    blr_bgq_submit(&g_test_queue, a, c, kind, nthreads);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgq_flush(uint32_t nthreads)
+{
+    blr_bgq_flush(&g_test_queue, nthreads);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgq_dirty(uint32_t site, uint32_t nthreads)
+{
+    blr_bgq_dirty(&g_test_queue, site, nthreads);
+}
+
+BLR_TEST_API void __cdecl blr_test_bgq_unmap(const void* tile, uint32_t nthreads)
+{
+    blr_bgq_unmap(&g_test_queue, tile, nthreads);
+}
+
 BLR_TEST_API void __cdecl blr_test_conv(const BlrConvArgs* a, uint32_t nthreads)
 {
     blr_pool_run(blr_conv_band, a, a->rows, nthreads);
@@ -203,6 +359,57 @@ BLR_TEST_API void __cdecl blr_test_conv0_rows(const BlrConv0Args* a, uint32_t ro
                                               uint32_t row1)
 {
     blr_conv0_rows(a, row0, row1);
+}
+
+/* The unlit conversions (interface version 7): through the pool at
+ * `nthreads`, one band called directly, and as dll.c's hooks run them (the
+ * gate, then the hook's thread rule; 1 when run, 0 declined, nothing
+ * written). a->light is never read. */
+BLR_TEST_API int __cdecl blr_test_convu_ok(uint32_t width, uint32_t rows)
+{
+    return blr_convu_ok(width, rows);
+}
+
+BLR_TEST_API void __cdecl blr_test_convu(const BlrConvArgs* a, uint32_t nthreads)
+{
+    blr_pool_run(blr_convu_band, a, a->rows, nthreads);
+}
+
+BLR_TEST_API void __cdecl blr_test_convu_rows(const BlrConvArgs* a, uint32_t row0,
+                                              uint32_t row1)
+{
+    blr_convu_rows(a, row0, row1);
+}
+
+/* dll.c's blr_convertu */
+BLR_TEST_API int __cdecl blr_test_convu_hook(const BlrConvArgs* a, uint32_t nthreads)
+{
+    if (!blr_convu_ok(a->width, a->rows))
+        return 0;
+    blr_pool_run(blr_convu_band, a, a->rows,
+                 blr_conv_threads(a->width, a->rows, a->pitch, nthreads));
+    return 1;
+}
+
+BLR_TEST_API void __cdecl blr_test_conv0u(const BlrConv0Args* a, uint32_t nthreads)
+{
+    blr_pool_run(blr_conv0u_band, a, a->rows, nthreads);
+}
+
+BLR_TEST_API void __cdecl blr_test_conv0u_rows(const BlrConv0Args* a, uint32_t row0,
+                                               uint32_t row1)
+{
+    blr_conv0u_rows(a, row0, row1);
+}
+
+/* dll.c's blr_convert0u */
+BLR_TEST_API int __cdecl blr_test_conv0u_hook(const BlrConv0Args* a, uint32_t nthreads)
+{
+    if (!blr_zoom0_ok(a->halfw, a->rows, a->pitch))
+        return 0;
+    blr_pool_run(blr_conv0u_band, a, a->rows,
+                 blr_threads_for(blr_out_pixels(4 * a->halfw, a->rows), nthreads));
+    return 1;
 }
 
 /* The heat haze, 0x004106C0 (zoom 1/2) and 0x00410170 (zoom 0), through the
@@ -354,6 +561,64 @@ BLR_TEST_API uint32_t __cdecl blr_test_lightq_flush(const BlrStampArgs* a,
         }
     }
     return blr_lq_flush(&g_test_lq, nthreads);
+}
+
+/* blr_lq_split of the n stamps a[i] of kinds[i] over their rows into nb
+ * bands: b[0..nb] gets the cuts. 0 (b untouched) when the stamps draw no
+ * row, do not fit the queue, or nb is 0; else 1. The queue is left empty. */
+BLR_TEST_API int __cdecl blr_test_lightq_split(const BlrStampArgs* a,
+                                               const uint32_t* kinds, uint32_t n,
+                                               uint32_t nb, int32_t* b)
+{
+    uint32_t i;
+    int64_t first, end;
+    int ok = 0;
+    g_test_lq.n = 0;
+    for (i = 0; i < n; ++i)
+        if (!blr_lq_push(&g_test_lq, &a[i], kinds[i]))
+            goto out;
+    if (nb && blr_lq_rows_span(&g_test_lq, &first, &end)) {
+        blr_lq_split(&g_test_lq, first, end, nb, b);
+        ok = 1;
+    }
+out:
+    g_test_lq.n = 0;
+    return ok;
+}
+
+/* ------------------------------------------------ the zoom-2 sprite blitter */
+
+/* The n calls a[i] in order (blr_sprite2_draw), with the colour masks m1 /
+ * m2 (the words at 0x005881CC / 0x005881CE); rets[i] gets call i's value. */
+BLR_TEST_API void __cdecl blr_test_sprite2(const BlrSpriteArgs* a, uint32_t n,
+                                           uint16_t m1, uint16_t m2, uint32_t* rets)
+{
+    uint32_t i;
+    for (i = 0; i < n; ++i)
+        rets[i] = blr_sprite2_draw(&a[i], m1, m2);
+}
+
+/* ------------------------------------------ the zoom 0/1 sprite blitters */
+
+/* The n calls a[i] in order (blr_sprite01_draw, 0x00403F60's port), with
+ * the colour masks m1 / m2; rets[i] gets call i's value. */
+BLR_TEST_API void __cdecl blr_test_sprite01(const BlrSpriteArgs* a, uint32_t n,
+                                            uint16_t m1, uint16_t m2, uint32_t* rets)
+{
+    uint32_t i;
+    for (i = 0; i < n; ++i)
+        rets[i] = blr_sprite01_draw(&a[i], m1, m2);
+}
+
+/* The same through blr_sprite01k_draw (0x00402880's port), `keyline` the
+ * dword at 0x005881D4. */
+BLR_TEST_API void __cdecl blr_test_sprite01k(const BlrSpriteArgs* a, uint32_t n,
+                                             uint16_t m1, uint16_t m2, uint32_t keyline,
+                                             uint32_t* rets)
+{
+    uint32_t i;
+    for (i = 0; i < n; ++i)
+        rets[i] = blr_sprite01k_draw(&a[i], m1, m2, keyline);
 }
 
 /* ------------------------------------------------------- pool probes */

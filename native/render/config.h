@@ -7,7 +7,7 @@
 
 #include <stdint.h>
 
-#define BLR_ABI 4
+#define BLR_ABI 8
 #define BLR_BGQ_CAP 4096                /* queued background-copy calls */
 #define BLR_LIGHTQ_CAP 2048             /* queued night-light stamps */
 #define BLR_MAX_THREADS 8
@@ -24,6 +24,12 @@
  * `logical` is the CPU count of the process's affinity mask (blr_cpu_count,
  * pool.c's blr_pool_cpus), so a process restricted to 1 CPU gets 0. */
 int blr_parse_threads(const char* value, uint32_t logical);
+
+/* `[Render] BackgroundCache` as the background cache's mode (bgcache.h): cut
+ * at its first ';' and trimmed as Threads, then, in any case, "off" ->
+ * BLR_BGC_OFF (0), "verify" -> BLR_BGC_VERIFY (2), anything else (NULL,
+ * empty, "on", junk) -> BLR_BGC_ON (1), the default. */
+int blr_parse_bgcache(const char* value);
 
 /* The CPUs in an affinity mask (its set bits), and the lowest of them (its
  * lowest set bit; 0 for an empty mask). The main thread goes on the lowest
@@ -62,7 +68,11 @@ uint32_t blr_conv_threads(uint32_t width, uint32_t rows, uint32_t pitch,
 
 /* 1 only for BLR_ABI (2: blr_init takes the flush slot too; 3: and more_out,
  * the zoom 0/1 copy, the zoom-0 conversion and the two hazes; 4: and
- * night_out, the two light-map stamps and the light flushes). */
+ * night_out, the two light-map stamps and the light flushes; 5: and
+ * ground_out, the background cache's dirty and unmap hooks; 6: and
+ * sprite_out, the zoom-2 sprite blitter; 7: and unlit_out, the two
+ * LightEffects-off conversions; 8: and sprite01_out, the two zoom 0/1 sprite
+ * blitters). */
 int blr_abi_ok(uint32_t abi);
 
 /* The most rows (work rows at zoom 0) a conversion hook accepts. The game
@@ -82,6 +92,15 @@ int blr_abi_ok(uint32_t abi);
  * Products are computed in 64 bits: no overflow. */
 int blr_haze_ok(uint32_t width, uint32_t rows, uint32_t pitch);
 int blr_zoom0_ok(uint32_t halfw, uint32_t rows, uint32_t pitch);
+
+/* The zoom 1/2 unlit conversion's gate (blr_convertu, interface version 7):
+ * width even and nonzero, rows 1 .. BLR_MAX_ROWS. The original never ends on
+ * an odd or zero width (its pair loop steps ecx by 2 from -width to 0) or on
+ * zero rows, so there is nothing to match: the hook returns 0 and the exe
+ * runs its own code. No pitch condition: overlapping rows run on one thread
+ * (blr_conv_threads), as blr_convert's. The zoom-0 unlit hook uses
+ * blr_zoom0_ok, as blr_convert0. */
+int blr_convu_ok(uint32_t width, uint32_t rows);
 
 /* per_row * rows, saturated at 2^32 - 1: the pixel count a hook hands
  * blr_threads_for. */

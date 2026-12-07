@@ -23,6 +23,10 @@ destination buffer, untouched bytes (pre-filled 0xAB) included.
   whole, 12 cdecl arguments, on a light map with slack before and after it;
   and the light queue (lightqueue.c), against the original applying stamps
   and sync writes (plain 2 / 4 / 0 stores) in call order.
+- 0x00405B20, the zoom-2 sprite blitter, and 0x00403F60 / 0x00402880, the
+  zoom 0/1 ones (the second with keylines): called whole, 14 cdecl
+  arguments, on a work buffer with slack before and after it; every dword
+  and the return value compared.
 
 docs/superpowers/specs/2026-12-06-fast-render-design.md, "Hooks".
 """
@@ -87,11 +91,10 @@ def _src_pixels(rng, n, special=0.1):
     return struct.pack(f"<{n}I", *out)
 
 
-def _bg_both(emu, lib, colours, src, sstride, dst_dwords, dstride,
-             sx, sy, dx, dy, w, h, table, nthreads=1, kind=0):
-    """Run 0x00401350 (kind 0) or 0x00401550 (kind 1) in the emulator and the
-    C kernel; return both outputs."""
-    dst0 = bytes([FILL]) * (4 * dst_dwords)
+def _bg_original(emu, src, sstride, dst0, dstride, sx, sy, dx, dy, w, h, table,
+                 kind=0):
+    """Run 0x00401350 (kind 0) or 0x00401550 (kind 1) in the emulator on a
+    destination holding `dst0`; return (its output, the table's address)."""
     src_va = 0
     if src is not None:
         src_va = emu.alloc(len(src))
@@ -106,7 +109,16 @@ def _bg_both(emu, lib, colours, src, sstride, dst_dwords, dstride,
              args=(src_va, sstride, dst_va, dstride, sx, sy, dx, dy, w, h,
                    table_va))
     assert _eip(emu) == 0x30000000, "the original did not return"
-    want = emu.read(dst_va, len(dst0))
+    return emu.read(dst_va, len(dst0)), table_va
+
+
+def _bg_both(emu, lib, colours, src, sstride, dst_dwords, dstride,
+             sx, sy, dx, dy, w, h, table, nthreads=1, kind=0):
+    """Run 0x00401350 (kind 0) or 0x00401550 (kind 1) in the emulator and the
+    C kernel; return both outputs."""
+    dst0 = bytes([FILL]) * (4 * dst_dwords)
+    want, table_va = _bg_original(emu, src, sstride, dst0, dstride, sx, sy, dx,
+                                  dy, w, h, table, kind)
     if kind:
         got = lib.bg1(src, sstride, dst0, dstride, sx, sy, dx, dy, w, h, table,
                       colours, nthreads, table_low16=table_va & 0xFFFF)
@@ -193,6 +205,13 @@ B1_DSTRIDE = 64                 # destination dwords per row
 B1_DROWS = 44
 
 
+def _fixed_hi(src, hi):
+    """`src` with every dword's high 16 bits set to `hi` (bit 0x10000 kept)."""
+    return b"".join(struct.pack("<I", (struct.unpack_from("<I", src, i)[0]
+                                       & 0x1FFFF) | (hi << 16))
+                    for i in range(0, len(src), 4))
+
+
 def _bg1_case(pristine, render_lib, seed, modes, *, table=True, sx=0, sy=0,
               dx=0, dy=0, w=SW, h=SH, sstride=SW, nthreads=1, special=0.1,
               fixed_hi=None, expect_write=True):
@@ -204,9 +223,7 @@ def _bg1_case(pristine, render_lib, seed, modes, *, table=True, sx=0, sy=0,
     colours = _colours(emu, rng)
     src = _src_pixels(rng, SW * SH, special)
     if fixed_hi is not None:
-        src = b"".join(struct.pack("<I", (struct.unpack_from("<I", src, i)[0]
-                                          & 0x1FFFF) | (fixed_hi << 16))
-                       for i in range(0, len(src), 4))
+        src = _fixed_hi(src, fixed_hi)
     tbl = bytes(rng.choice(modes) for _ in range(SW * SH)) if table else None
     want, got, dst0 = _bg_both(emu, render_lib, colours, src, sstride,
                                B1_DSTRIDE * B1_DROWS, B1_DSTRIDE, sx, sy, dx,
@@ -315,6 +332,304 @@ def test_bg1_plain_overlapping_rows_are_bottom_up(pristine, render_lib, dstride,
         call = (0, src, SW, 2, 1, 3, 2, w, 8, None, colours)
         out = render_lib.bg_batch_kinds([dst0], dstride, [call], [1], nthreads)[0]
         assert out == want, f"queue, {nthreads} threads: " + _diff(want, out)
+
+
+# ------------------------------------------ the background cache's kernels
+# blr_bgc_rows copies a zoom-2 call (0x00401350) from a tile's 64 x 64 block;
+# blr_bg1_sea_rows runs a tinted 1:1 call (0x00401550) whose modes are 0 / 1
+# with SSE2. Both hand a row with any mode above 1 to the exact port.
+# docs/superpowers/specs/2026-12-06-background-cache-design.md.
+TILE = 128                      # a ground tile's side, dwords
+BGC_SIDE = 64                   # its block's side
+BGC_DSTRIDE = 72                # destination dwords per row
+BGC_DROWS = 70
+BGC_CLIPS = [(0, 0, 128, 128), (2, 0, 126, 128), (0, 4, 128, 60),
+             (34, 18, 41, 33), (0, 0, 1, 1), (126, 126, 2, 2)]
+
+
+def _sea_table(rng, n, high=0.0):
+    """Mode bytes as the sea's: 0 and 1, and about `high` of them 2..255."""
+    return bytes(rng.randrange(2, 256) if rng.random() < high else rng.randrange(2)
+                 for _ in range(n))
+
+
+CARRY_LEAD = 3                  # leading pixels of a carry row that output the carry
+
+
+def _force_carry(rng, src, tbl, starts, step):
+    """Make the first CARRY_LEAD pixels read from each source index in
+    `starts` (`step` dwords apart) non-flagged with a mode in 5..255: each
+    then writes the carried pixel, so the row is handed back and its output
+    is the carry it starts with (blr_bg*_stale_before's value)."""
+    src, tbl = bytearray(src), bytearray(tbl)
+    for s in starts:
+        for i in range(CARRY_LEAD):
+            j = s + step * i
+            tbl[j] = rng.randrange(5, 256)
+            struct.pack_into("<I", src, 4 * j,
+                             struct.unpack_from("<I", src, 4 * j)[0] & ~0x10000)
+    return bytes(src), bytes(tbl)
+
+
+def _band_edges(total, nbands):
+    """The first rows of bands 1.. of test_api.c's band split."""
+    return [total * k // nbands for k in range(1, nbands)]
+
+
+def _bgc_case(pristine, render_lib, seed, *, table=True, high=0.0, sx=0, sy=0,
+              w=TILE, h=TILE, dx=4, dy=6, nbands=1, carry_rows=()):
+    """One 0x00401350 call on a 128 x 128 tile (sstride 128), the original
+    against blr_bgc_rows on the tile's block. `carry_rows` are output rows
+    that begin with pixels writing the carry (_force_carry). Returns the rows
+    handed back."""
+    rng = random.Random(seed)
+    emu = Emu(pristine, heap_size=HEAP)
+    colours = _colours(emu, rng)
+    src = _src_pixels(rng, TILE * TILE)
+    tbl = _sea_table(rng, TILE * TILE, high) if table else None
+    if carry_rows:
+        src, tbl = _force_carry(rng, src, tbl,
+                                [TILE * (sy + 2 * r) + sx for r in carry_rows], 2)
+    dst0 = bytes([FILL]) * (4 * BGC_DSTRIDE * BGC_DROWS)
+    want, _ = _bg_original(emu, src, TILE, dst0, BGC_DSTRIDE, sx, sy, dx, dy, w,
+                           h, tbl)
+    got, handed = render_lib.bgc(src, dst0, BGC_DSTRIDE, sx, sy, dx, dy, w, h,
+                                 tbl, colours, nbands)
+    if h >= 2:
+        assert want != dst0, "the original wrote nothing: a vacuous test"
+    assert got == want, _diff(want, got)
+    return handed
+
+
+def test_bgc_plain_matches_original(pristine, render_lib):
+    assert _bgc_case(pristine, render_lib, 80, table=False) == 0
+
+
+def test_bgc_sea_matches_original(pristine, render_lib):
+    assert _bgc_case(pristine, render_lib, 81) == 0
+
+
+def test_bgc_high_modes_match_original(pristine, render_lib):
+    """About 1% of the modes above 1 (the carried pixel included): those rows
+    go to blr_bg_rows, started from blr_bg_stale_before; the rest do not."""
+    handed = _bgc_case(pristine, render_lib, 82, high=0.01)
+    assert 0 < handed < TILE // 2
+
+
+@pytest.mark.parametrize("table", [False, True], ids=["plain", "sea"])
+@pytest.mark.parametrize("sx,sy,w,h", BGC_CLIPS)
+def test_bgc_clipped_matches_original(pristine, render_lib, table, sx, sy, w, h):
+    assert _bgc_case(pristine, render_lib, 83 + sx + sy, table=table, sx=sx,
+                     sy=sy, w=w, h=h) == 0
+
+
+@pytest.mark.parametrize("nbands", [2, 3, 7])
+def test_bgc_bands_match_original(pristine, render_lib, nbands):
+    handed = _bgc_case(pristine, render_lib, 84, high=0.01, sx=2, sy=4, w=121,
+                       h=117, nbands=nbands)
+    assert handed > 0
+
+
+@pytest.mark.parametrize("nbands", [1, 3, 7])
+def test_bgc_carry_matches_original(pristine, render_lib, nbands):
+    """Handed-back rows whose first pixels write the carried pixel: at row 0
+    (the carry is argument 3, dstride), mid-call (the last carry-setting pixel
+    of an earlier row) and at every band edge (a band's first row). Only
+    those rows are handed back, and their output is blr_bg_stale_before's."""
+    rows = sorted({0, 11, 40} | set(_band_edges(117 >> 1, nbands)))
+    handed = _bgc_case(pristine, render_lib, 90 + nbands, sx=2, sy=4, w=121,
+                       h=117, nbands=nbands, carry_rows=rows)
+    assert handed == len(rows)
+
+
+PAGE = 0x1000
+
+
+class _Guarded:
+    """`size` bytes that end exactly where a PAGE_NOACCESS page begins: a
+    read one byte past them raises (ctypes turns the access violation into
+    OSError)."""
+
+    def __init__(self, data):
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
+                                     wintypes.DWORD, wintypes.DWORD]
+        k32.VirtualAlloc.restype = ctypes.c_void_p
+        k32.VirtualProtect.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
+                                       wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        k32.VirtualProtect.restype = wintypes.BOOL
+        k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+        k32.VirtualFree.restype = wintypes.BOOL
+        self._k32 = k32
+        pages = (len(data) + PAGE - 1) // PAGE
+        self.base = k32.VirtualAlloc(None, (pages + 1) * PAGE, 0x3000, 0x04)
+        assert self.base
+        old = wintypes.DWORD()
+        assert k32.VirtualProtect(self.base + pages * PAGE, PAGE, 0x01,  # NOACCESS
+                                  ctypes.byref(old))
+        self.at = self.base + pages * PAGE - len(data)
+        ctypes.memmove(self.at, bytes(data), len(data))
+
+    def free(self):
+        self._k32.VirtualFree(self.base, 0, 0x8000)
+
+
+def _bgc_rows_at(render_lib, src_at, tbl_at, dst0, sx, sy, dx, dy, w, h, colours):
+    """blr_bgc_rows (through blr_test_bgc_rows, one band) with the tile and
+    the table at the given addresses. Returns (destination, rows handed
+    back)."""
+    import ctypes
+    from render_lib import BlrBgArgs, BlrColours
+    d = (ctypes.c_uint8 * len(dst0)).from_buffer_copy(dst0)
+    args = BlrBgArgs(src_at, TILE, ctypes.addressof(d), BGC_DSTRIDE, sx, sy, dx, dy,
+                     w, h, tbl_at)
+    c = BlrColours(*colours)
+    fn = render_lib.dll.blr_test_bgc_rows
+    fn.argtypes = [ctypes.POINTER(BlrBgArgs), ctypes.POINTER(BlrColours),
+                   ctypes.c_uint32]
+    fn.restype = ctypes.c_uint32
+    handed = fn(ctypes.byref(args), ctypes.byref(c), 1)
+    return bytes(d), handed
+
+
+@pytest.mark.parametrize("w", [7, 127])
+def test_bgc_last_sse_group_reads_inside_the_tile(pristine, render_lib, w):
+    """blr_bgc_rows reads pixel i's mode as tp[2i] with 8-byte loads, so a
+    row's last SSE group (n = (w + 1) / 2 a multiple of 4) reaches tp[w] when
+    w is odd, one byte past the bytes the original reads. w = 7 (n = 4, one
+    group) and w = 127 (n = 64, the last group at i = 60), with sx = 127 - w:
+    tp[w] is then byte 127 of its tile row, the row's last. The table is cut
+    right after that byte of the last row read (row 126) and a no-access page
+    follows; the pixel tile ends at another. The call faults on nothing and
+    writes what the original writes; the same table one byte earlier (tp[w]
+    on the guard page) faults, which shows the guard is live."""
+    rng = random.Random(110 + w)
+    emu = Emu(pristine, heap_size=HEAP)
+    colours = _colours(emu, rng)
+    src = _src_pixels(rng, TILE * TILE)
+    tbl = _sea_table(rng, TILE * TILE)
+    sx, sy, h, dx, dy = 127 - w, 0, TILE, 4, 6
+    assert (w + 1) // 2 % 4 == 0 and sx + w == 127
+    last = TILE * (sy + 2 * ((h >> 1) - 1)) + sx + w    # tp[w] of the last row
+    assert last == 126 * TILE + 127
+    dst0 = bytes([FILL]) * (4 * BGC_DSTRIDE * BGC_DROWS)
+    want, _ = _bg_original(emu, src, TILE, dst0, BGC_DSTRIDE, sx, sy, dx, dy, w, h,
+                           tbl)
+    assert want != dst0
+    gsrc = _Guarded(src)
+    gtbl = _Guarded(tbl[:last + 1])
+    short = _Guarded(tbl[:last])
+    try:
+        got, handed = _bgc_rows_at(render_lib, gsrc.at, gtbl.at, dst0, sx, sy, dx,
+                                   dy, w, h, colours)
+        assert handed == 0                          # the SSE path ran every row
+        assert got == want, _diff(want, got)
+        with pytest.raises(OSError, match="access violation"):
+            _bgc_rows_at(render_lib, gsrc.at, short.at, dst0, sx, sy, dx, dy, w, h,
+                         colours)
+    finally:
+        for g in (gsrc, gtbl, short):
+            g.free()
+
+
+def test_bgc_usable_rules(render_lib):
+    for sx, sy, w, h in BGC_CLIPS:
+        assert render_lib.bgc_usable(TILE, sx, sy, w, h), (sx, sy, w, h)
+    for sstride, sx, sy, w, h in [
+            (TILE, 1, 0, 10, 10),               # sx odd
+            (TILE, 0, 1, 10, 10),               # sy odd
+            (127, 0, 0, 10, 10),                # not a tile's stride
+            (TILE, 0, 0, 0, 10),                # w 0
+            (TILE, 2, 0, 127, 10),              # sx + w == 129
+            (TILE, 0, 2, 10, 127),              # sy + h == 129
+            (TILE, 2, 0, 0xFFFFFFFE, 10),       # sx + w wraps to 0
+            (TILE, 0, 2, 10, 0xFFFFFFFE)]:      # sy + h wraps to 0
+        assert not render_lib.bgc_usable(sstride, sx, sy, w, h), (sstride, sx, sy, w, h)
+
+
+def _bgc_build(tile, tinted):
+    """The block of `tile`, from its definition: the dwords at even x of even
+    rows; tinted, a dword without 0x10000 keeps its low 16 bits only."""
+    px = struct.unpack(f"<{TILE * TILE}I", tile)
+    out = []
+    for r in range(BGC_SIDE):
+        for x in range(BGC_SIDE):
+            v = px[2 * r * TILE + 2 * x]
+            out.append(v if not tinted or v & 0x10000 else v & 0xFFFF)
+    return struct.pack(f"<{len(out)}I", *out)
+
+
+@pytest.mark.parametrize("tinted", [0, 1], ids=["plain", "tinted"])
+def test_bgc_check_detects_and_repairs(render_lib, tinted):
+    rng = random.Random(85 + tinted)
+    tile = bytearray(_src_pixels(rng, TILE * TILE))
+    blk = _bgc_build(tile, tinted)
+    assert render_lib.bgc_check(blk, tile, tinted) == (0, blk)
+    at = 4 * (2 * 17 * TILE + 2 * 23)           # row 34, x 46: block (17, 23)
+    struct.pack_into("<I", tile, at, struct.unpack_from("<I", tile, at)[0] ^ 0xFFFFFFFF)
+    fresh = _bgc_build(tile, tinted)
+    assert fresh != blk
+    changed, repaired = render_lib.bgc_check(blk, tile, tinted)
+    assert changed == 1
+    assert repaired == fresh
+    assert render_lib.bgc_check(repaired, tile, tinted) == (0, fresh)
+
+
+def _bg1_sea_case(pristine, render_lib, seed, *, table=True, high=0.0, nbands=1,
+                  sx=1, sy=1, dx=2, dy=1, w=45, h=19, carry_rows=()):
+    """One 0x00401550 call, the original against blr_bg1_sea_rows, the
+    source's high 16 bits fixed (a tinted pixel keeps them). `carry_rows` as
+    _bgc_case's. Returns the rows handed back."""
+    rng = random.Random(seed)
+    emu = Emu(pristine, heap_size=HEAP)
+    colours = _colours(emu, rng)
+    src = _fixed_hi(_src_pixels(rng, SW * SH), 0xA5A4)
+    tbl = _sea_table(rng, SW * SH, high) if table else None
+    if carry_rows:
+        src, tbl = _force_carry(rng, src, tbl,
+                                [SW * (sy + r) + sx for r in carry_rows], 1)
+    dst0 = bytes([FILL]) * (4 * B1_DSTRIDE * B1_DROWS)
+    want, table_va = _bg_original(emu, src, SW, dst0, B1_DSTRIDE, sx, sy, dx, dy,
+                                  w, h, tbl, kind=1)
+    got, handed = render_lib.bg1_sea(src, SW, dst0, B1_DSTRIDE, sx, sy, dx, dy, w,
+                                     h, tbl, colours, nbands,
+                                     table_low16=table_va & 0xFFFF)
+    assert want != dst0, "the original wrote nothing: a vacuous test"
+    assert got == want, _diff(want, got)
+    return handed
+
+
+def test_bg1_sea_matches_original(pristine, render_lib):
+    assert _bg1_sea_case(pristine, render_lib, 86) == 0
+
+
+def test_bg1_sea_high_modes_match_original(pristine, render_lib):
+    handed = _bg1_sea_case(pristine, render_lib, 87, high=0.01)
+    assert 0 < handed < 19
+
+
+@pytest.mark.parametrize("nbands", [2, 3, 7])
+def test_bg1_sea_bands_match_original(pristine, render_lib, nbands):
+    handed = _bg1_sea_case(pristine, render_lib, 88, high=0.01, nbands=nbands)
+    assert handed > 0
+
+
+@pytest.mark.parametrize("nbands", [1, 3, 7])
+def test_bg1_sea_carry_matches_original(pristine, render_lib, nbands):
+    """As test_bgc_carry_matches_original, for the 1:1 copy: at row 0 the
+    carry is (table + s0) & 0xFFFF, later the last carry-setting pixel of an
+    earlier row (blr_bg1_stale_before)."""
+    rows = sorted({0, 4, 15} | set(_band_edges(19, nbands)))
+    handed = _bg1_sea_case(pristine, render_lib, 95 + nbands, nbands=nbands,
+                           carry_rows=rows)
+    assert handed == len(rows)
+
+
+def test_bg1_sea_plain_is_bg1(pristine, render_lib):
+    """No table: the call goes whole to blr_bg1_rows, nothing handed back."""
+    assert _bg1_sea_case(pristine, render_lib, 89, table=False) == 0
 
 
 # ---------------------------------------------------------------- conversion
@@ -519,6 +834,370 @@ def test_conv0_large_multithreaded_matches_original(pristine, render_lib, is555)
     got = render_lib.conv0(dst0, pitch, src, prev, light, lut, halfw, rows,
                            int(is555), 8)
     assert got == want, _diff(want, got, 2)
+
+
+# ------------------------------------ the unlit conversions (LightEffects off)
+# 0x004104D0 (zoom 1/2) and the inline loops of 0x0040F820 (zoom 0): the lit
+# loops with the light byte fixed at 0 (docs/superpowers/plans/
+# 2026-12-07-unlit-conversion.md, "As read"). The tests run the pristine loops
+# from the hook site (`cmp dword [esi+0x44],1`) to the closing rdtsc on a fake
+# frame, as _conv_case / _conv0_want do for the lit loops.
+CONVU_SITE = 0x00410538        # 0x004104D0: `cmp [esi+0x44], 1` / jne 0x004105E3
+CONVU_END = 0x0041067F         # its closing `rdtsc`
+CONV0U_SITE = 0x0040F8F7       # 0x0040F820's zoom-0 loops: `cmp [esi+0x44], 1`
+CONV0U_END = 0x0040FB0C        # their closing `rdtsc`
+MAX_ROWS = 0x8000              # config.h BLR_MAX_ROWS
+
+
+def _convu_inputs(rng, n):
+    """n work pixels (channel extremes first, then random: about half with
+    bit 15 set, which reaches the 555 red index, 32..63) and a random LUT."""
+    work = [rng.getrandbits(32) for _ in range(n)]
+    work[:6] = [0, 0xFFFF, 0xFFFF0000, 0xFFFFFFFF, 0x8000, 0x7FFF][:n]
+    lut = struct.pack("<32768H", *(rng.getrandbits(16) for _ in range(32768)))
+    return struct.pack(f"<{n}I", *work), lut
+
+
+def _convu_want(pristine, pitch, src, lut, width, rows, is555, dst0):
+    """0x004104D0's loops in the emulator. Frame: [ebp-0x18] src, [ebp-0x14]
+    rows, [ebp-0x10] dst, [ebp-0xc] width, [ebp-8] LUT, [ebp-4] pitch."""
+    emu = Emu(pristine, heap_size=HEAP)
+    src_va, lut_va, dst_va = (emu.alloc(len(b) + 16) for b in (src, lut, dst0))
+    for va, b in ((src_va, src), (lut_va, lut), (dst_va, dst0)):
+        emu.write(va, b)
+    frame = emu.alloc(0x100)
+    ebp = frame + 0x80
+    for off, v in ((-0x18, src_va), (-0x14, rows), (-0x10, dst_va), (-0xC, width),
+                   (-0x8, lut_va), (-0x4, pitch)):
+        emu.w32(ebp + off, v)
+    this = emu.alloc(0x100)
+    emu.w32(this + 0x44, 1 if is555 else 0)
+    emu.run_range(CONVU_SITE, CONVU_END,
+                  {"ebp": ebp, "esi": this, "esp": STACK_TOP - 0x100})
+    want = emu.read(dst_va, len(dst0))
+    assert want != dst0, "the original wrote nothing: a vacuous test"
+    return want
+
+
+def _convu_case(pristine, seed, is555, width=CW, rows=CROWS, pitch=PITCH):
+    rng = random.Random(seed)
+    src, lut = _convu_inputs(rng, width * rows)
+    # the last row ends at pitch * (rows - 1) + 2 * width: past pitch * rows
+    # when the rows overlap
+    dst0 = bytes([FILL]) * (max(pitch * rows, pitch * (rows - 1) + 2 * width) + 16)
+    want = _convu_want(pristine, pitch, src, lut, width, rows, is555, dst0)
+    return src, lut, dst0, want
+
+
+U_FORMATS = [pytest.param(False, id="565"), pytest.param(True, id="555")]
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+@pytest.mark.parametrize("width", [2, 22, 48, 66])
+def test_convu_matches_original(pristine, render_lib, is555, width):
+    src, lut, dst0, want = _convu_case(pristine, 60 + width, is555, width=width,
+                                       rows=7, pitch=2 * width + 20)
+    got = render_lib.convu(dst0, 2 * width + 20, src, lut, width, 7, int(is555))
+    assert got == want, _diff(want, got, 2)
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+def test_convu_typical_width_matches_original(pristine, render_lib, is555):
+    """W 2560 at a zero pitch gap, through the hook (three rows: 7680
+    pixels, under the pool's threshold, so one thread)."""
+    src, lut, dst0, want = _convu_case(pristine, 61, is555, width=2560, rows=3,
+                                       pitch=2 * 2560)
+    ret, got = render_lib.convu_hook(dst0, 2 * 2560, src, lut, 2560, 3, int(is555), 8)
+    assert ret == 1
+    assert got == want, _diff(want, got, 2)
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+def test_convu_bit15_reaches_the_red_index(pristine, render_lib, is555):
+    """Review focus 2: 555 takes red as c >> 10 with bit 15 kept (index
+    32..63, as the lit loop); 565's c >> 11 has it anyway. Every pixel here
+    has bit 15 set, and the result differs from the same pixels with it
+    clear, so a port masking the index would fail."""
+    rng = random.Random(62)
+    width, rows, pitch = 24, 5, 2 * 24 + 8
+    words = [rng.getrandbits(32) | 0x8000 for _ in range(width * rows)]
+    src = struct.pack(f"<{len(words)}I", *words)
+    clear = struct.pack(f"<{len(words)}I", *(w & ~0x8000 for w in words))
+    lut = struct.pack("<32768H", *(rng.getrandbits(16) for _ in range(32768)))
+    dst0 = bytes([FILL]) * (pitch * rows + 16)
+    want = _convu_want(pristine, pitch, src, lut, width, rows, is555, dst0)
+    got = render_lib.convu(dst0, pitch, src, lut, width, rows, int(is555))
+    assert got == want, _diff(want, got, 2)
+    assert render_lib.convu(dst0, pitch, clear, lut, width, rows, int(is555)) != got
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+@pytest.mark.parametrize("nthreads", [2, 3, 7])
+def test_convu_bands_match_original(pristine, render_lib, is555, nthreads):
+    src, lut, dst0, want = _convu_case(pristine, 63, is555, width=22, rows=13,
+                                       pitch=2 * 22 + 6)
+    got = render_lib.convu(dst0, 2 * 22 + 6, src, lut, 22, 13, int(is555), nthreads)
+    assert got == want, f"{nthreads} threads: " + _diff(want, got, 2)
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+def test_convu_bands_in_any_order_match_original(pristine, render_lib, is555):
+    """Bands run in reverse order, one call each on the SAME destination."""
+    width, rows, pitch = 18, 9, 2 * 18 + 10
+    src, lut, dst0, want = _convu_case(pristine, 64, is555, width=width, rows=rows,
+                                       pitch=pitch)
+    got = dst0
+    for row0, row1 in [(7, 9), (3, 4), (0, 1), (4, 7), (1, 3)]:
+        got = render_lib.convu_band(got, pitch, src, lut, width, rows, int(is555),
+                                    row0, row1)
+    assert got == want, _diff(want, got, 2)
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+def test_convu_large_through_the_hook_matches_original(pristine, render_lib, is555):
+    """Over BLR_MIN_PARALLEL_PIXELS, at 8 threads through the hook's thread
+    rule: the pool runs it in bands."""
+    width, rows = 512, 130                  # 66560 pixels
+    assert width * rows > 65536
+    src, lut, dst0, want = _convu_case(pristine, 65, is555, width=width, rows=rows,
+                                       pitch=2 * width + 4)
+    assert render_lib.conv_threads(width, rows, 2 * width + 4, 8) == 8
+    ret, got = render_lib.convu_hook(dst0, 2 * width + 4, src, lut, width, rows,
+                                     int(is555), 8)
+    assert ret == 1
+    assert got == want, _diff(want, got, 2)
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+@pytest.mark.parametrize("overlap", ["one-pixel", "half-row", "zero-pitch"])
+def test_convu_overlapping_rows_match_original(pristine, render_lib, is555, overlap):
+    """pitch < 2 * width: each output row overwrites the end of the one above
+    (or, at pitch 0, all of it), top-down in the original. The hook runs it
+    on one thread (blr_conv_threads), as blr_convert: the original's bytes at
+    8 threads and over BLR_MIN_PARALLEL_PIXELS."""
+    width, rows = 256, 260                  # 66560 pixels
+    pitch = {"one-pixel": 2 * width - 2, "half-row": width, "zero-pitch": 0}[overlap]
+    src, lut, dst0, want = _convu_case(pristine, 66, is555, width=width, rows=rows,
+                                       pitch=pitch)
+    ret, got = render_lib.convu_hook(dst0, pitch, src, lut, width, rows, int(is555), 8)
+    assert ret == 1
+    assert got == want, _diff(want, got, 2)
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+@pytest.mark.parametrize("width", [0, 1, 5])
+def test_convu_original_runs_away_on_odd_or_zero_width(pristine, is555, width):
+    """Review focus 3, as read and run: the loops step two pixels until ecx
+    reaches 0 from -width (`add ecx,2 / jne`), so with an odd width (or 0) ecx
+    never hits 0: the original writes on past the row and reads past the
+    source until it faults. No defined result to match: the hook declines
+    these widths (test_convu_hook_declines), so the game keeps its own
+    code."""
+    from unicorn import UcError, UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED
+    rows, pitch = 3, 64
+    emu = Emu(pristine, heap_size=HEAP)
+    src_va = emu.alloc(4 * max(width, 1) * rows + 64)
+    lut_va, dst_va = emu.alloc(0x10000), emu.alloc(0x1000)
+    frame = emu.alloc(0x100)
+    ebp = frame + 0x80
+    for off, v in ((-0x18, src_va), (-0x14, rows), (-0x10, dst_va), (-0xC, width),
+                   (-0x8, lut_va), (-0x4, pitch)):
+        emu.w32(ebp + off, v)
+    this = emu.alloc(0x100)
+    emu.w32(this + 0x44, 1 if is555 else 0)
+    # A real pass of 3 short rows takes a few hundred instructions: the
+    # original either faults on unmapped memory or is still in its loops
+    # after 5 million (never at the resume point).
+    try:
+        emu.run_range(CONVU_SITE, CONVU_END,
+                      {"ebp": ebp, "esi": this, "esp": STACK_TOP - 0x100},
+                      max_insns=5_000_000)
+    except UcError as fault:
+        assert fault.errno in (UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED), fault
+    except RuntimeError:
+        eip = _eip(emu)
+        assert 0x00410542 <= eip < CONVU_END, f"stopped outside the loops: {eip:#010x}"
+    else:
+        pytest.fail("the original reached its resume point with this width")
+
+
+def test_convu_gate(render_lib):
+    """config.c's blr_convu_ok: width even and nonzero, rows 1 ..
+    BLR_MAX_ROWS (no pitch condition: overlapping rows run on one thread)."""
+    assert render_lib.convu_ok(2, 1) == 1
+    assert render_lib.convu_ok(2560, 1352) == 1
+    assert render_lib.convu_ok(2, MAX_ROWS) == 1
+    for width, rows in ((0, 5), (1, 5), (2559, 5), (0xFFFFFFFF, 5), (4, 0),
+                        (4, MAX_ROWS + 1), (4, (0 - 88) & 0xFFFFFFFF)):
+        assert render_lib.convu_ok(width, rows) == 0, (width, rows)
+
+
+@pytest.mark.parametrize("width,rows", [(0, 4), (1, 4), (23, 4), (24, 0),
+                                        (24, MAX_ROWS + 1)])
+def test_convu_hook_declines(render_lib, width, rows):
+    """The hook returns 0 and writes nothing when its gate fails: the exe's
+    thunk then replays the original."""
+    dst0 = bytes([FILL]) * 512
+    ret, got = render_lib.convu_hook(dst0, 64, bytes(4 * 24 * 4), bytes(65536), width,
+                                     rows, 0, 8)
+    assert ret == 0 and got == dst0
+
+
+def _conv0u_want(pristine, pitch, src, prev, lut, halfw, rows, is555, dst0):
+    """0x0040F820's zoom-0 loops in the emulator. Frame: [ebp-0x20] pitch,
+    [ebp-0x14] src, [ebp-0x10] work rows, [ebp-0xc] dst, [ebp-8] halfW,
+    [ebp-4] LUT. The work buffer is preceded by the dword `prev`."""
+    emu = Emu(pristine, heap_size=HEAP)
+    src_va = emu.alloc(len(src) + 16) + 8
+    emu.w32(src_va - 4, prev)                               # row 0 reads this
+    emu.write(src_va, src)
+    lut_va, dst_va = (emu.alloc(len(b) + 16) for b in (lut, dst0))
+    for va, b in ((lut_va, lut), (dst_va, dst0)):
+        emu.write(va, b)
+    frame = emu.alloc(0x100)
+    ebp = frame + 0x80
+    for off, v in ((-0x20, pitch), (-0x14, src_va), (-0x10, rows), (-0xC, dst_va),
+                   (-0x8, halfw), (-0x4, lut_va)):
+        emu.w32(ebp + off, v)
+    this = emu.alloc(0x100)
+    emu.w32(this + 0x44, 1 if is555 else 0)
+    emu.run_range(CONV0U_SITE, CONV0U_END,
+                  {"ebp": ebp, "esi": this, "esp": STACK_TOP - 0x100})
+    want = emu.read(dst_va, len(dst0))
+    assert want != dst0, "the original wrote nothing: a vacuous test"
+    return want
+
+
+def _conv0u_case(pristine, seed, halfw, rows, is555, pad=20):
+    rng = random.Random(seed)
+    pitch = 4 * halfw + pad                 # bytes; wider than a row: the gap shows
+    src, lut = _convu_inputs(rng, 2 * halfw * rows)
+    prev = rng.getrandbits(32)
+    dst0 = bytes([FILL]) * (pitch * 2 * rows + 16)
+    want = _conv0u_want(pristine, pitch, src, prev, lut, halfw, rows, is555, dst0)
+    return pitch, src, prev, lut, dst0, want
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+@pytest.mark.parametrize("halfw", [1, 2, 3, 5, 22, 23, 27])
+def test_conv0u_matches_original(pristine, render_lib, is555, halfw):
+    """Odd widths, widths not a multiple of 4, an odd row count; the whole
+    buffer is compared (gaps, both output rows, each row's last dword)."""
+    pitch, src, prev, lut, dst0, want = _conv0u_case(pristine, 70 + halfw, halfw, 5,
+                                                     is555)
+    got = render_lib.conv0u(dst0, pitch, src, prev, lut, halfw, 5, int(is555))
+    assert got == want, _diff(want, got, 2)
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+@pytest.mark.parametrize("halfw", [22, 23])
+def test_conv0u_end_of_row_store_is_the_high_word(pristine, render_lib, is555, halfw):
+    """Review focus 1: after each work row both formats store bx after
+    `shr ebx,16` at [edi-2], the HIGH word the row's last dword already
+    holds (the lit zoom-0 565 loop stores the low word there instead). So
+    in the original, the last dword of output row 2r equals that of row
+    2r+1 (which no such store touches), and the port, which omits the
+    store, writes the same bytes; the lit quirk would differ."""
+    rows = 4
+    pitch, src, prev, lut, dst0, want = _conv0u_case(pristine, 80 + halfw, halfw, rows,
+                                                     is555)
+    for r in range(rows):
+        at = 2 * r * pitch + 4 * halfw - 4
+        assert want[at:at + 4] == want[at + pitch:at + pitch + 4], r
+    got = render_lib.conv0u(dst0, pitch, src, prev, lut, halfw, rows, int(is555))
+    assert got == want, _diff(want, got, 2)
+    # the lit 565 quirk (the low word at [edi-2]) would change these bytes
+    lows = {want[2 * r * pitch + 4 * halfw - 4:2 * r * pitch + 4 * halfw - 2]
+            != want[2 * r * pitch + 4 * halfw - 2:2 * r * pitch + 4 * halfw]
+            for r in range(rows)}
+    assert True in lows, "every last pixel's halves equal: a vacuous test"
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+def test_conv0u_typical_width_matches_original(pristine, render_lib, is555):
+    """halfW 1280, the zoom-0 work width at 2560 output (a zero pitch gap)."""
+    pitch, src, prev, lut, dst0, want = _conv0u_case(pristine, 90, 1280, 6, is555,
+                                                     pad=0)
+    ret, got = render_lib.conv0u_hook(dst0, pitch, src, prev, lut, 1280, 6,
+                                      int(is555), 8)
+    assert ret == 1
+    assert got == want, _diff(want, got, 2)
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+def test_conv0u_row0_reads_the_dword_before_the_buffer(pristine, render_lib, is555):
+    """The dword before the work buffer changes the first output pixel of
+    work row 0's two output rows (bytes 0-1 and pitch .. pitch + 1, the low
+    word: the average), and nothing else -- in the original and the port."""
+    pitch, src, prev, lut, dst0, want = _conv0u_case(pristine, 91, 9, 3, is555)
+    a = render_lib.conv0u(dst0, pitch, src, prev, lut, 9, 3, int(is555))
+    b = render_lib.conv0u(dst0, pitch, src, prev ^ 0xFFFF, lut, 9, 3, int(is555))
+    assert a == want
+    assert b == _conv0u_want(pristine, pitch, src, prev ^ 0xFFFF, lut, 9, 3, is555,
+                             dst0)
+    changed = {i for i in range(len(a)) if a[i] != b[i]}
+    assert changed, "the dword before the buffer changed nothing"
+    assert changed <= {0, 1, pitch, pitch + 1}, sorted(changed)
+
+
+@pytest.mark.parametrize("nthreads", [1, 2, 4, 8])
+@pytest.mark.parametrize("is555", U_FORMATS)
+def test_conv0u_bands_match_original(pristine, render_lib, is555, nthreads):
+    """13 work rows in bands starting on odd and even rows; each reads its
+    predecessor's input pixel for column 0, never an output."""
+    rows, halfw = 13, 23
+    pitch, src, prev, lut, dst0, want = _conv0u_case(pristine, 92, halfw, rows, is555)
+    got = render_lib.conv0u(dst0, pitch, src, prev, lut, halfw, rows, int(is555),
+                            nthreads)
+    assert got == want, f"{nthreads} threads: " + _diff(want, got, 2)
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+def test_conv0u_bands_in_any_order_match_original(pristine, render_lib, is555):
+    rows, halfw = 9, 17
+    pitch, src, prev, lut, dst0, want = _conv0u_case(pristine, 93, halfw, rows, is555)
+    got = dst0
+    for row0, row1 in [(7, 9), (3, 4), (0, 1), (4, 7), (1, 3)]:
+        got = render_lib.conv0u_band(got, pitch, src, prev, lut, halfw, rows,
+                                     int(is555), row0, row1)
+    assert got == want, _diff(want, got, 2)
+
+
+@pytest.mark.parametrize("is555", U_FORMATS)
+def test_conv0u_large_through_the_hook_matches_original(pristine, render_lib, is555):
+    """Over BLR_MIN_PARALLEL_PIXELS output pixels, at 8 threads through the
+    hook (blr_convert0's thread rule): the pool runs it in bands."""
+    halfw, rows = 1281, 26
+    assert 4 * halfw * rows > 65536
+    pitch, src, prev, lut, dst0, want = _conv0u_case(pristine, 94, halfw, rows, is555)
+    ret, got = render_lib.conv0u_hook(dst0, pitch, src, prev, lut, halfw, rows,
+                                      int(is555), 8)
+    assert ret == 1
+    assert got == want, _diff(want, got, 2)
+
+
+@pytest.mark.parametrize("halfw,rows,pitch", [(0, 4, 64), (9, 0, 64), (9, 4, 35),
+                                              (9, MAX_ROWS + 1, 64)])
+def test_conv0u_hook_declines(render_lib, halfw, rows, pitch):
+    """blr_convert0's gate (blr_zoom0_ok): halfW and rows nonzero, rows at
+    most BLR_MAX_ROWS, pitch >= 4 * halfW. Otherwise 0, nothing written."""
+    dst0 = bytes([FILL]) * 1024
+    ret, got = render_lib.conv0u_hook(dst0, pitch, bytes(4 * 18 * 4), 0, bytes(65536),
+                                      halfw, rows, 0, 8)
+    assert ret == 0 and got == dst0
+
+
+def test_lit_and_unlit_differ_only_where_the_light_enters(pristine, render_lib):
+    """A cross-check of the shared bodies: the zoom 1/2 unlit port equals the
+    lit port with a light map of zeros."""
+    rng = random.Random(95)
+    width, rows, pitch = 30, 6, 2 * 30 + 4
+    src, lut = _convu_inputs(rng, width * rows)
+    dst0 = bytes([FILL]) * (pitch * rows + 16)
+    for is555 in (0, 1):
+        assert (render_lib.convu(dst0, pitch, src, lut, width, rows, is555)
+                == render_lib.conv(dst0, pitch, src, bytes(width * rows), lut, width,
+                                   rows, is555))
 
 
 # ------------------------------------------------- the heat haze (0x004106C0, 0x00410170)
@@ -1631,6 +2310,200 @@ def test_light_flush_reports_the_threads_it_ran_on(render_lib):
     assert render_lib.light_flush(lm0, LM_MARGIN, [], 8) == (lm0, 0)
 
 
+def _long_run_shape(rng, w, h):
+    """A light shape of mostly long literal runs (33..127 pixels, 16 or more
+    written at zoom 2, so the SSE2 path's 16- and 8-wide steps and its tail
+    all run), with short skips between them."""
+    out = bytearray()
+    for _ in range(h):
+        col = 0
+        while col < w:
+            left = w - col
+            if rng.random() < 0.8 or left < 6:
+                n = rng.randint(min(33, left), min(127, left))
+                out.append(n)
+                out += _light_values(rng, n)
+            else:
+                n = rng.randint(1, 5)
+                out.append((-n) & 0xFF)
+            col += n
+    return bytes(out) + TAIL
+
+
+@pytest.mark.parametrize("clip", ["unclipped", "left", "wide-left", "top", "right",
+                                  "all-four"])
+@pytest.mark.parametrize("xy", [(40, 30), (41, 31), (40, 31), (41, 30)],
+                         ids=["x-even-y-even", "x-odd-y-odd", "x-even-y-odd", "x-odd-y-even"])
+def test_stamp2_long_runs_match_original(pristine, render_lib, clip, xy):
+    """Zoom 2's runs written 16 / 8 at a time (kernels.c z2_run_even): long
+    runs at both x parities, in all three paths (P2's left clip starts a run
+    part-way), whole and in bands of one row and of random cuts."""
+    rng = random.Random(f"s2long-{clip}-{xy}")
+    for w, h in ((300, 40), (257, 33)):
+        shape = _long_run_shape(rng, w, h)
+        args = _clip_args(w, h, xy[0], xy[1], STAMP_CLIPS[clip])
+        want, lm0 = _stamp_check(pristine, render_lib, Z2, shape, args, rng)
+        assert want != lm0, "the original wrote nothing: a vacuous test"
+
+
+@pytest.mark.parametrize("clip", ["unclipped", "loose", "left", "wide-left", "top", "right",
+                                  "left-right", "all-four"])
+@pytest.mark.parametrize("xy", [(40, 30), (41, 31)], ids=["x-even", "x-odd"])
+def test_stamp01_long_runs_match_original(pristine, render_lib, clip, xy):
+    """Zoom 0/1's runs written 16 / 8 at a time (kernels.c z01_run_put): long
+    runs in all three paths (P2's left clip starts a run part-way, P3 / P2
+    stop at col1), whole and in bands of one row and of random cuts, against
+    the pristine routine."""
+    rng = random.Random(f"s01long-{clip}-{xy}")
+    for w, h in ((250, 40), (237, 33)):       # x + w inside the 320-byte rows
+        shape = _long_run_shape(rng, w, h)
+        args = _clip_args(w, h, xy[0], xy[1], STAMP_CLIPS[clip])
+        want, lm0 = _stamp_check(pristine, render_lib, Z01, shape, args, rng)
+        assert want != lm0, "the original wrote nothing: a vacuous test"
+
+
+def test_light_queue_zoom01_long_runs_past_the_row_end(pristine, render_lib):
+    """Long-run zoom 0/1 stamps hanging off the light map's right edge (their
+    runs cross into the next row: refused in a band, so the run goes pixel by
+    pixel and the queue replays) among ordinary ones: the original's bytes on
+    1 and 8 threads."""
+    rng = random.Random(89)
+    ops = []
+    for i in range(8):
+        w, h = 200, 60
+        x = LM_STRIDE - 120 + 5 * i if i % 3 == 0 else 13 + 11 * i
+        ops.append(("stamp", Z01, _long_run_shape(rng, w, h),
+                    (LM_STRIDE, x, 7 + 21 * i, w, h, 0, 0, w, h)))
+    lm0 = _lm_initial(rng, _lm_size())
+    want = _emu_light(pristine, lm0, ops)
+    assert want != lm0
+    assert sum(_stamp_pixels(op[3]) for op in ops) >= 65536
+    for nthreads in (1, 8):
+        got, _, _ = render_lib.light_run(lm0, LM_MARGIN, ops, nthreads)
+        assert got == want, f"{nthreads} threads: " + _diff(want, got, 1)
+
+
+def test_light_queue_long_runs_past_the_row_end(pristine, render_lib):
+    """Long-run zoom-2 stamps hanging off the light map's right edge: their
+    runs cross into the next row, which a band refuses (the run goes pixel
+    by pixel there, not 16 at a time), so the queue replays; the bytes are
+    the original's on 1 and 8 threads."""
+    rng = random.Random(87)
+    ops = []
+    for i in range(8):
+        w, h = 260, 120
+        x = 2 * LM_STRIDE - 200 + 9 * i if i % 3 == 0 else 31 + 13 * i
+        ops.append(("stamp", Z2, _long_run_shape(rng, w, h),
+                    (LM_STRIDE, x, 23 + 41 * i, w, h, 0, 0, w, h)))
+    lm0 = _lm_initial(rng, _lm_size())
+    want = _emu_light(pristine, lm0, ops)
+    assert want != lm0
+    for nthreads in (1, 8):
+        got, stats, _ = render_lib.light_run(lm0, LM_MARGIN, ops, nthreads)
+        assert got == want, f"{nthreads} threads: " + _diff(want, got, 1)
+
+
+def _split_weights(render_lib, stamps):
+    """lightqueue.c blr_lq_split's model: {row: weight}, a stamp weighing
+    min(w, col1) on each of its nominal rows."""
+    rows = {}
+    for kind, args in stamps:
+        span = render_lib.stamp_span(kind, args)
+        wd = min(args[3], args[7])
+        if span is None or wd <= 0:
+            continue
+        for y in range(*span):
+            rows[y] = rows.get(y, 0) + wd
+    return rows
+
+
+def _random_split_stamps(rng, n, *, cluster=None):
+    out = []
+    for _ in range(n):
+        kind = rng.choice((Z2, Z01))
+        w, h = rng.randint(1, 200), rng.randint(1, 160)
+        y = rng.randrange(-40, 460) if cluster is None else rng.randrange(*cluster)
+        c0, r0 = rng.choice((0, 0, 3)), rng.choice((0, 0, 2))
+        c1, r1 = w - rng.choice((0, 0, 5)), h - rng.choice((0, 0, 4))
+        out.append((kind, (LM_STRIDE, rng.randrange(0, 400), y, w, h, c0, r0, c1, r1)))
+    return out
+
+
+@pytest.mark.parametrize("nbands", [2, 3, 4, 8, 9])
+def test_light_split_cuts_balanced_bands(render_lib, nbands):
+    """blr_lq_split: the cuts start at the queue's first row and end at its
+    end, never decrease, and no band weighs more than its share plus the
+    heaviest single row (a cut falls between rows)."""
+    rng = random.Random(f"split-{nbands}")
+    for trial in range(30):
+        cluster = None if trial % 3 else (300, 330)
+        stamps = _random_split_stamps(rng, rng.randint(1, 40), cluster=cluster)
+        b = render_lib.light_split(stamps, nbands)
+        spans = [render_lib.stamp_span(k, a) for k, a in stamps]
+        spans = [s for s in spans if s is not None]
+        if not spans:
+            assert b is None
+            continue
+        first, end = min(s[0] for s in spans), max(s[1] for s in spans)
+        assert b[0] == first and b[-1] == end
+        assert all(b[i] <= b[i + 1] for i in range(nbands)), b
+        rows = _split_weights(render_lib, stamps)
+        tot = sum(rows.values())
+        if tot == 0:
+            continue
+        heaviest = max(rows.values())
+        for i in range(nbands):
+            band = sum(v for y, v in rows.items() if b[i] <= y < b[i + 1])
+            assert band <= tot / nbands + heaviest, (i, b, band, tot)
+
+
+def test_light_split_even_without_weight_or_beyond_its_histogram(render_lib):
+    """Even cuts, first + rows * k / n, when no stamp weighs (w == 0 or col1
+    <= 0) and when the rows exceed BLR_LQ_SPLIT_MAX_ROWS (8192)."""
+    def even(first, end, n):
+        return [first + (end - first) * k // n for k in range(n)] + [end]
+
+    flat = [(Z01, (LM_STRIDE, 10, 10, 0, 90, 0, 0, 0, 90)),
+            (Z01, (LM_STRIDE, 10, 50, 40, 90, 0, 0, -3, 90))]
+    assert render_lib.light_split(flat, 4) == even(10, 140, 4)
+    far = [(Z01, (LM_STRIDE, 0, 0, 30, 10, 0, 0, 30, 10)),
+           (Z01, (LM_STRIDE, 0, 9000, 30, 10, 0, 0, 30, 10))]
+    assert render_lib.light_split(far, 8) == even(0, 9010, 8)
+    # just inside the histogram: weighted (both stamps' rows are cut evenly
+    # between them, nothing in the empty gap)
+    near = [(Z01, (LM_STRIDE, 0, 0, 30, 10, 0, 0, 30, 10)),
+            (Z01, (LM_STRIDE, 0, 8182, 30, 10, 0, 0, 30, 10))]
+    b = render_lib.light_split(near, 2)
+    assert b[0] == 0 and b[2] == 8192 and b[1] in (10, 8182)
+
+
+def test_light_queue_clustered_lights_match_original(pristine, render_lib):
+    """A night frame whose lights crowd the bottom of the map with a few at
+    the top: the weighted cuts make bands of very different heights (some
+    empty at 8 threads); the bytes are the original's, at every count."""
+    rng = random.Random(88)
+    shapes = [(w, h, _rle_shape(rng, w, h)) for w, h in ((150, 120), (170, 100), (40, 30))]
+    ops = []
+    for i in range(14):
+        w, h, shape = shapes[i % 2]
+        ops.append(("stamp", Z2, shape,
+                    _clipped(w, h, rng.randrange(0, 2 * LM_STRIDE - w),
+                             rng.randrange(2 * LM_ROWS - h - 40, 2 * LM_ROWS - h),
+                             2 * LM_STRIDE, 2 * LM_ROWS)))
+    for i in range(2):
+        w, h, shape = shapes[2]
+        ops.append(("stamp", Z2, shape,
+                    (LM_STRIDE, 100 + 50 * i, 4, w, h, 0, 0, w, h)))
+    lm0 = _lm_initial(rng, _lm_size())
+    want = _emu_light(pristine, lm0, ops)
+    assert want != lm0
+    assert sum(_stamp_pixels(op[3]) for op in ops) >= 65536
+    for nthreads in (1, 2, 4, 8):
+        got, stats, parallel = render_lib.light_run(lm0, LM_MARGIN, ops, nthreads)
+        assert got == want, f"{nthreads} threads: " + _diff(want, got, 1)
+        assert parallel == (1 if nthreads > 1 else 0)
+
+
 def test_light_reader_flush_matches_end_frame(pristine, render_lib):
     """The safety net: a light-map reader's entry flush (blr_lq_late) finds
     stamps still queued (none in game: the end-of-frame flush ran) and
@@ -1653,3 +2526,861 @@ def test_light_reader_flush_matches_end_frame(pristine, render_lib):
         ref = render_lib.light_run(lm0, LM_MARGIN, ops, nthreads)
         assert ref[0] == want and ref[1] == stats_want
         assert parallel == ref[2]           # the late flush ran as banded as the final one
+
+
+# ------------------------------------------- the zoom-2 sprite blitter
+# 0x00405B20, 14 cdecl arguments: (wb, rle, pal, stride, x, y, w, h, col0,
+# row0, col1, row1, depth, k0). It calls nothing and reads the words M1 at
+# 0x005881CC and M2 at 0x005881CE. P1 (col0 <= 0, row0 <= 0, col1 >= w,
+# row1 >= h) draws the even shape rows and returns h (k0 when h <= 0); P2
+# (col0 > 0) and P3 (otherwise) the odd rows after the top clip, returning a
+# value nobody reads (not compared). docs/superpowers/specs/
+# 2026-12-06-sprite-bands-research.md, section 1, has the reading.
+SPRITE2 = 0x00405B20
+SP_M1_VA, SP_M2_VA = 0x005881CC, 0x005881CE
+SP_MASKS = {"565": (0xE79C, 0xF7DE), "555": (0x739C, 0x7BDE)}
+SP_STRIDE = 320                 # work-buffer dwords per row
+SP_ROWS = 160
+SP_MARGIN = 4 * SP_STRIDE * 4   # writable slack before and after the buffer, bytes
+SP_MODES = (0x00, 0x40, 0x80, 0xC0)
+# safe tokens after a shape: a path that reads further than the shape's own
+# rows (-128 in P2 moves the column back) reads the same bytes in both runs
+SP_TAIL = (bytes([0x10]) + bytes(range(0x30, 0x40))) * 600
+
+
+def _sp_trunc2(v):
+    """v / 2 truncated toward zero (`cdq / sub / sar`), not floored."""
+    return -((-v) // 2) if v < 0 else v // 2
+
+
+def _sp_path(args):
+    _, _, _, w, h, c0, r0, c1, r1, _, _ = args
+    if c0 > 0:
+        return 2
+    if r0 > 0 or c1 < w or r1 < h:
+        return 3
+    return 1
+
+
+def _sp_shape(rng, w, h, *, modes=SP_MODES, neg128=False, zeros=False):
+    """A sprite frame's RLE: per row, tokens until the column reaches w
+    exactly (c > 0: c pixel bytes, mode | index, follow; c < 0: skip -c);
+    neg128 adds -128 skips (0x80), zeros adds 0 tokens. SP_TAIL follows."""
+    out = bytearray()
+    for _ in range(h):
+        col = 0
+        while col < w:
+            left = w - col
+            if zeros and rng.random() < 0.06:
+                out.append(0)
+                continue
+            if rng.random() < 0.6:
+                n = rng.randint(1, min(127, left))
+                out.append(n)
+                out += bytes(rng.choice(modes) | rng.randrange(64) for _ in range(n))
+            else:
+                if neg128 and left >= 128 and rng.random() < 0.35:
+                    n = 128
+                else:
+                    n = rng.randint(1, min(127, left))
+                out.append((-n) & 0xFF)
+            col += n
+    return bytes(out) + SP_TAIL
+
+
+def _sp_palette(rng):
+    """64 palette words, the whole 16 bits."""
+    return struct.pack("<64H", *(rng.getrandbits(16) for _ in range(64)))
+
+
+def _sp_buffer(rng, hi_of=None, spread=40, base=0x1000):
+    """The work buffer with its margins: random low words; high words (the
+    depth) hi_of(dest_row) when it gives one, else base +- spread."""
+    out = []
+    first = -SP_MARGIN // (4 * SP_STRIDE)
+    for row in range(first, SP_ROWS - first):
+        want = hi_of(row) if hi_of else None
+        for _ in range(SP_STRIDE):
+            hi = want if want is not None else base + rng.randint(-spread, spread)
+            if callable(hi):
+                hi = hi()
+            out.append(((hi & 0xFFFF) << 16) | rng.getrandbits(16))
+    return struct.pack(f"<{len(out)}I", *out)
+
+
+def _sp_row_depths(args):
+    """{destination row: the high word of the depth its drawn shape row
+    compares against}, as section 1.3 reads it."""
+    _, _, y, w, h, c0, r0, c1, r1, a12, k0 = args
+    d = (((a12 + (8 if y & 1 else 0)) & 0xFFFF) + k0 * 0xFFF8) << 16
+    k, out, y2 = k0, {}, _sp_trunc2(y)
+
+    def step():
+        nonlocal d, k
+        d = (d + (-0x80000 if k < 0 else 0x100000)) & 0xFFFFFFFF
+        k += 1
+
+    if _sp_path(args) == 1:
+        for r in range(h):
+            step()
+            if not r & 1:
+                out[y2 + r // 2] = d >> 16
+        return out
+    for _ in range(r0):
+        step()
+    for r in range(r1 - r0):
+        step()
+        if r & 1:
+            out[y2 + r // 2] = d >> 16
+    return out
+
+
+def _sp_emu(pristine, wb0, calls, masks):
+    """The original, call by call, on one work buffer: (buffer, eax per
+    call). A call is (rle, pal, args), args arguments 3..13."""
+    emu = Emu(pristine, heap_size=HEAP)
+    emu.write(SP_M1_VA, struct.pack("<H", masks[0]))
+    emu.write(SP_M2_VA, struct.pack("<H", masks[1]))
+    wb_va = emu.alloc(len(wb0))
+    emu.write(wb_va, wb0)
+    placed, rets = {}, []
+    for rle, pal, args in calls:
+        for blob in (rle, pal):
+            if id(blob) not in placed:
+                placed[id(blob)] = emu.alloc(len(blob))
+                emu.write(placed[id(blob)], blob)
+        eax = emu.call(SPRITE2, args=(wb_va + SP_MARGIN, placed[id(rle)], placed[id(pal)])
+                       + tuple(a & 0xFFFFFFFF for a in args), max_insns=50_000_000)
+        assert _eip(emu) == SENTINEL_RET, "the original did not return"
+        rets.append(eax)
+    return emu.read(wb_va, len(wb0)), rets
+
+
+def _sp_check(pristine, render_lib, wb0, calls, masks=SP_MASKS["565"], *,
+              vacuous_ok=False):
+    """Both, from the same buffer: every dword, and P1's return value."""
+    want, rets_want = _sp_emu(pristine, wb0, calls, masks)
+    got, rets_got = render_lib.sprite2(wb0, SP_MARGIN, calls, *masks)
+    assert got == want, _diff(want, got)
+    for (_, _, args), rw, rg in zip(calls, rets_want, rets_got):
+        if _sp_path(args) == 1:
+            assert rg == rw, f"P1 return {args}: original {rw:#x}, C {rg:#x}"
+    if not vacuous_ok:
+        assert want != wb0, "the original wrote nothing: a vacuous test"
+    return want, rets_want
+
+
+def _sp_args(w, h, x, y, clip, depth=0x1000, k0=0):
+    c0, r0, dc1, dr1 = clip
+    return (SP_STRIDE, x, y, w, h, c0, r0, w - dc1, h - dr1, depth, k0)
+
+
+# (col0, row0, w - col1, h - row1): the clip on each edge, picking the path.
+SPRITE_CLIPS = {
+    "unclipped": (0, 0, 0, 0),
+    "loose": (-3, -2, -5, -3),          # col0 / row0 < 0, col1 > w, row1 > h: P1
+    "left-even": (6, 0, 0, 0),          # P2
+    "left-odd": (5, 0, 0, 0),
+    "wide-left": (40, 0, 0, 0),
+    "left-right": (3, 0, 9, 0),         # P2 ignores col1
+    "left-top-bottom": (4, 3, 0, 5),
+    "top": (0, 4, 0, 0),                # P3
+    "top-odd": (0, 3, 0, 0),
+    "right": (0, 0, 7, 0),
+    "bottom": (0, 0, 0, 6),
+    "top-right-bottom": (0, 3, 4, 5),
+    "all-four": (6, 3, 8, 2),
+}
+SP_XY = [(40, 30), (41, 31), (40, 31), (41, 30)]
+
+
+@pytest.mark.parametrize("masks", list(SP_MASKS))
+@pytest.mark.parametrize("clip", list(SPRITE_CLIPS), ids=list(SPRITE_CLIPS))
+def test_sprite2_matches_original(pristine, render_lib, clip, masks):
+    """Every path, at the four x / y parities, two shapes (even and odd
+    sizes), one after another on the same buffer, sprite depths against
+    buffer depths around them (some draw, some do not)."""
+    rng = random.Random(f"sp-{clip}-{masks}")
+    calls = []
+    for i, (x, y) in enumerate(SP_XY):
+        w, h = ((64, 48), (91, 37))[i & 1]
+        x, y = x + 150 * (i & 1), y + 70 * (i >> 1)
+        args = _sp_args(w, h, x, y, SPRITE_CLIPS[clip], 0x1000 + rng.randint(-30, 30),
+                        rng.randint(-6, 6))
+        calls.append((_sp_shape(rng, w, h), _sp_palette(rng), args))
+    assert {_sp_path(c[2]) for c in calls} == {_sp_path(calls[0][2])}
+    _sp_check(pristine, render_lib, _sp_buffer(rng), calls, SP_MASKS[masks])
+
+
+@pytest.mark.parametrize("path", [1, 2, 3])
+@pytest.mark.parametrize("k0", [-60, -12, -1, 0, 1, 9])
+def test_sprite2_row_counter_matches_original(pristine, render_lib, path, k0):
+    """k0 negative (every row k <= 0: opaque pixels write the depth), zero,
+    positive, and crossing zero inside the sprite (-8 a row, then +16)."""
+    rng = random.Random(f"spk-{path}-{k0}")
+    clip = {1: (0, 0, 0, 0), 2: (3, 2, 0, 0), 3: (0, 3, 5, 2)}[path]
+    calls = []
+    for x, y in SP_XY:
+        args = _sp_args(40, 26, x + 2 * len(calls) * 60, y, clip, 0x1000, k0)
+        calls.append((_sp_shape(rng, 40, 26), _sp_palette(rng), args))
+    # a second pass over the same places: it compares against the depths the
+    # first one wrote
+    calls += [(s, p, a[:9] + (a[9] + 4, a[10])) for s, p, a in calls]
+    _sp_check(pristine, render_lib, _sp_buffer(rng, spread=600), calls)
+
+
+# Negative and odd positions whose halves stay inside the buffer's margins:
+# (x, y). trunc(x/2) and trunc(y/2) round toward zero, not down.
+SP_NEG = {
+    "neg-odd-x": (-15, 61),
+    "neg-odd-y": (121, -7),
+    "neg-odd-xy": (-13, -5),
+    "neg-even-xy": (-14, -6),
+}
+
+
+@pytest.mark.parametrize("path", [1, 2, 3])
+@pytest.mark.parametrize("case", list(SP_NEG), ids=list(SP_NEG))
+def test_sprite2_negative_positions_match_original(pristine, render_lib, case, path):
+    rng = random.Random(f"spn-{case}-{path}")
+    clip = {1: (0, 0, 0, 0), 2: (5, 0, 0, 0), 3: (0, 1, 3, 0)}[path]
+    x, y = SP_NEG[case]
+    args = _sp_args(60, 30, x, y, clip, 0x1000, 2)
+    _sp_check(pristine, render_lib, _sp_buffer(rng),
+              [(_sp_shape(rng, 60, 30), _sp_palette(rng), args)])
+
+
+@pytest.mark.parametrize("masks", list(SP_MASKS) + ["ones"])
+@pytest.mark.parametrize("mode", SP_MODES, ids=[f"mode{m:02X}" for m in SP_MODES])
+def test_sprite2_each_mode_matches_original(pristine, render_lib, mode, masks):
+    """Shapes of one mode only, each path. "ones" (M1 = M2 = 0xFFFF) is no
+    format the game sets: it checks the blend's word arithmetic where its
+    sums may carry."""
+    rng = random.Random(f"spm-{mode}-{masks}")
+    m = SP_MASKS.get(masks, (0xFFFF, 0xFFFF))
+    calls = []
+    for i, clip in enumerate(((0, 0, 0, 0), (4, 0, 0, 0), (0, 2, 6, 0))):
+        args = _sp_args(50, 30, 30 + 120 * i, 41, clip, 0x1000, rng.randint(-4, 4))
+        calls.append((_sp_shape(rng, 50, 30, modes=(mode,)), _sp_palette(rng), args))
+    _sp_check(pristine, render_lib, _sp_buffer(rng, spread=0, base=0x0F00), calls, m)
+
+
+@pytest.mark.parametrize("path", [1, 2, 3])
+@pytest.mark.parametrize("k0", [-20, -7, 3])
+def test_sprite2_depth_ties_match_original(pristine, render_lib, path, k0):
+    """Each destination row's depth is the drawn row's sprite depth - 1, the
+    same (a tie: drawn) or + 1 (not drawn), dword by dword."""
+    rng = random.Random(f"spt-{path}-{k0}")
+    clip = {1: (0, 0, 0, 0), 2: (3, 4, 0, 0), 3: (0, 4, 2, 3)}[path]
+    args = _sp_args(70, 34, 81, 47, clip, 0x2345, k0)
+    rows = _sp_row_depths(args)
+
+    def hi_of(row):
+        if row not in rows:
+            return None
+        return lambda: rows[row] + rng.choice((-1, 0, 0, 1))
+
+    _sp_check(pristine, render_lib, _sp_buffer(rng, hi_of),
+              [(_sp_shape(rng, 70, 34), _sp_palette(rng), args)])
+
+
+@pytest.mark.parametrize("path", [1, 2, 3])
+@pytest.mark.parametrize("depth,k0", [(0xFFF4, 0), (0xFFFF, -3), (0x0004, 2), (0xFFF0, 5)])
+def test_sprite2_depth_near_the_top_matches_original(pristine, render_lib, path, depth, k0):
+    """Depths near 0xFFFF0000 and wrapping through 0: the compare is
+    unsigned (`ja`), the depth wraps mod 2^32."""
+    rng = random.Random(f"spd-{path}-{depth}-{k0}")
+    clip = {1: (0, 0, 0, 0), 2: (5, 1, 0, 0), 3: (0, 2, 4, 1)}[path]
+    args = _sp_args(64, 40, 60, 40, clip, depth, k0)
+    rows = _sp_row_depths(args)
+    choice = (0xFFFF, 0xFFFE, 0xFFF8, 0x0000, 0x0001, 0x0010)
+
+    def hi_of(row):
+        if row not in rows:
+            return None
+        return lambda: rng.choice(choice + (rows[row], rows[row] + 1, rows[row] - 1))
+
+    _sp_check(pristine, render_lib, _sp_buffer(rng, hi_of),
+              [(_sp_shape(rng, 64, 40), _sp_palette(rng), args)])
+
+
+# (col0, row0, w - col1, h - row1) for the quirky shapes, w = 200
+SP_QUIRK_CLIPS = {
+    "unclipped": (0, 0, 0, 0),
+    "left": (5, 0, 0, 0),
+    "left-odd-wide": (131, 0, 0, 0),    # the clip outlasts a -128 skip
+    "left-top": (6, 3, 0, 0),
+    "right": (0, 0, 9, 0),
+    "top-bottom": (0, 3, 0, 4),
+}
+
+
+@pytest.mark.parametrize("clip", list(SP_QUIRK_CLIPS), ids=list(SP_QUIRK_CLIPS))
+def test_sprite2_quirky_shapes_match_original(pristine, render_lib, clip):
+    """-128 skips and 0 tokens. -128 is 128 forward in P1 and P3 (their
+    undrawn rows included) and in the top-clip skip; in P2, drawn and
+    undrawn rows alike, its remainder after the left clip is a SIGNED byte,
+    so with no clip left the column (and the pointer) go back."""
+    rng = random.Random(f"spq-{clip}")
+    calls = []
+    for seed in range(3):
+        w, h = 200, 24 + seed
+        args = _sp_args(w, h, 201 + 2 * seed, 20 + 80 * (seed & 1) + seed, SP_QUIRK_CLIPS[clip],
+                        0x1000, rng.randint(-5, 5))
+        calls.append((_sp_shape(rng, w, h, neg128=True, zeros=True), _sp_palette(rng), args))
+    _sp_check(pristine, render_lib, _sp_buffer(rng), calls)
+
+
+@pytest.mark.parametrize("args", [
+    (SP_STRIDE, 40, 40, 20, 0, 0, 0, 20, 0, 0x1000, 3),       # h == 0: P1, returns k0
+    (SP_STRIDE, 40, 40, 20, -4, 0, 0, 20, -4, 0x1000, -9),    # h < 0: P1, returns k0
+    (SP_STRIDE, 40, 40, 0, 9, 0, 0, 0, 9, 0x1000, 2),         # w == 0: P1, rows, no token
+    (SP_STRIDE, 40, 40, -5, 9, 0, 0, -5, 9, 0x1000, 2),       # w < 0: P1
+    (SP_STRIDE, 40, 40, 20, 9, 0, 4, 20, 4, 0x1000, 0),       # P3, row1 == row0
+    (SP_STRIDE, 40, 40, 20, 9, 2, 5, 20, 3, 0x1000, 0),       # P2, row1 < row0
+    (SP_STRIDE, 40, 40, 0, 9, 0, 2, 0, 9, 0x1000, -3),        # P3, w == 0
+    (SP_STRIDE, 40, 40, -3, 9, 2, 2, 5, 9, 0x1000, -3),       # P2, w < 0
+    (SP_STRIDE, 40, 40, 20, 0, 0, 0, 10, 0, 0x1000, 1),       # P3, h == 0
+], ids=["h0", "h-neg", "w0", "w-neg", "p3-no-rows", "p2-no-rows", "p3-w0", "p2-w-neg",
+        "p3-h0"])
+def test_sprite2_degenerate_args_match_original(pristine, render_lib, args):
+    rng = random.Random(7)
+    shape = _sp_shape(rng, max(args[3], 1), max(args[4], 1))
+    _sp_check(pristine, render_lib, _sp_buffer(rng), [(shape, _sp_palette(rng), args)],
+              vacuous_ok=True)
+
+
+def test_sprite2_p1_returns_h(pristine, render_lib):
+    """P1's eax: h when h > 0, else k0 (the drawing tests compare it too)."""
+    rng = random.Random(11)
+    calls = [(_sp_shape(rng, 30, h), _sp_palette(rng),
+              (SP_STRIDE, 50, 50, 30, h, 0, 0, 30, h, 0x1000, k0))
+             for h, k0 in ((1, -5), (2, 7), (17, 0), (0, -2), (-1, 0x7FFFFFFF))]
+    _, rets = _sp_check(pristine, render_lib, _sp_buffer(rng), calls)
+    assert rets == [1, 2, 17, 0xFFFFFFFE, 0x7FFFFFFF]
+
+
+@pytest.fixture(scope="module")
+def sprite_frames():
+    """Real type-3 frames from Data/Sprites: (rle + SP_TAIL, the palette's
+    first 64 colours as 565 words, w, h, k0 = the stream's originY), a few
+    frames from every fifth type-3 sprite."""
+    import blsprite
+    from paths import GAME_ROOT
+    sprites = GAME_ROOT / "Data" / "Sprites"
+    if not (sprites / "BLSprite.hdr").is_file():
+        pytest.skip("no Data/Sprites")
+    ar = blsprite.Archive(str(sprites / "BLSprite.hdr"), str(sprites / "BLSprite.dat"))
+    frames = []
+    try:
+        for sp in [s for s in ar.sprites if s.type == 3][::5]:
+            rgb = sp.palette
+            pal = struct.pack("<64H", *(((rgb[3 * i] >> 3) << 11) | ((rgb[3 * i + 1] >> 2) << 5)
+                                        | (rgb[3 * i + 2] >> 3) for i in range(64)))
+            for st in sp.streams:
+                if st.width < 2 or st.height < 2 or not st.noffsets or st.is_mask:
+                    continue
+                if st.width > 2 * (SP_STRIDE - 8) or st.height > 2 * (SP_ROWS - 8):
+                    continue
+                _, t2, body = ar.block(st)
+                bounds = ar.frame_bounds(st, t2)
+                for o0 in sorted(set(t2))[:2]:
+                    o1 = bounds[bounds.index(o0) + 1]
+                    frames.append((body[o0:o1] + SP_TAIL, pal, st.width, st.height, st.oy))
+    finally:
+        if ar._dat:
+            ar._dat.close()
+    assert len(frames) >= 50
+    return frames
+
+
+def test_sprite2_real_frames_match_original(pristine, render_lib, sprite_frames):
+    """A batch of shipped frames at random places, about 70% unclipped (P1),
+    the rest clipped left (P2) or top / right / bottom (P3), with random
+    depths, one after another on one buffer."""
+    rng = random.Random(2002)
+    calls = []
+    for _ in range(80):
+        rle, pal, w, h, k0 = rng.choice(sprite_frames)
+        c0, r0, c1, r1 = 0, 0, w, h
+        r = rng.random()
+        if r < 0.15 and w > 2:
+            c0 = rng.randrange(1, w)
+            if h > 2 and rng.random() < 0.5:
+                r1 = rng.randrange(1, h)
+        elif r < 0.3:
+            if h > 2 and rng.random() < 0.5:
+                r0 = rng.randrange(1, h)
+            if w > 2 and rng.random() < 0.5:
+                c1 = rng.randrange(1, w)
+            if h > 2 and rng.random() < 0.5:
+                r1 = rng.randrange(max(r0, 1), h)
+            if (r0, c1, r1) == (0, w, h):
+                r1 = h - 1
+        x = rng.randrange(0, 2 * (SP_STRIDE - (w + 1) // 2 - 2))
+        y = rng.randrange(0, 2 * (SP_ROWS - (h + 1) // 2 - 2))
+        calls.append((rle, pal, (SP_STRIDE, x, y, w, h, c0, r0, c1, r1,
+                                 0x1000 + rng.randint(-40, 40), k0)))
+    _sp_check(pristine, render_lib, _sp_buffer(rng, spread=200), calls)
+
+
+# ------------------------------------------- the zoom 0/1 sprite blitters
+# 0x00403F60 (every type-3 sprite at zoom 0/1) and 0x00402880 (the same with
+# keylines), the 14 cdecl arguments of 0x00405B20 but 1:1: every shape row r
+# (after the top clip) at wb + 4 * ((y + r) * stride + x), every column. They
+# call nothing and read M1 / M2 (0x005881CC / 0x005881CE); 0x00402880 also
+# reads the dword at 0x005881D4 (the keyline colour: its low word, depth 0).
+# The paths are chosen as at zoom 2; the return value is compared on every
+# call (P1 with h <= 0 returns h, P2 / P3 with row1 - row0 <= 0 that value,
+# otherwise 0). docs/superpowers/specs/2026-12-06-sprite-bands-research.md,
+# section 9, has the reading.
+SPRITE01 = 0x00403F60
+SPRITE01K = 0x00402880
+S1_KEY_VA = 0x005881D4
+S1_ROUTINES = {"plain": SPRITE01, "keyed": SPRITE01K}
+# the keyline dword: 0xFFFF / 0x7FFF (white) under a junk high word, which
+# the routine must drop
+S1_KEYS = {"565": 0xA5A5FFFF, "555": 0xA5A57FFF}
+
+
+def _s1_shape(rng, w, h, *, modes=SP_MODES, max_run=127, run_lens=None, neg128=False,
+              zeros=False, zero_pairs=False):
+    """A frame's RLE, as _sp_shape: per row, tokens until the column reaches
+    w exactly. run_lens picks every run's length from it (clamped to what is
+    left); neg128 adds -128 skips; zeros adds lone 0 tokens (0x00402880's P1
+    then takes the next byte as a pixel, so the stream leaves its rows: the
+    tail keeps both runs reading the same bytes); zero_pairs adds 0x00 0xFF,
+    which every path reads in step (a one-pixel run of 0xFF in 0x00402880's
+    P1, else a no-op and a skip of 1). SP_TAIL follows."""
+    out = bytearray()
+    for _ in range(h):
+        col = 0
+        while col < w:
+            left = w - col
+            if zeros and rng.random() < 0.06:
+                out.append(0)
+                continue
+            if zero_pairs and rng.random() < 0.12:
+                out += b"\x00\xff"
+                col += 1
+                continue
+            if rng.random() < 0.6:
+                n = rng.choice(run_lens) if run_lens else rng.randint(1, max_run)
+                n = min(n, left, 127)
+                out.append(n)
+                out += bytes(rng.choice(modes) | rng.randrange(64) for _ in range(n))
+            else:
+                if neg128 and left >= 128 and rng.random() < 0.35:
+                    n = 128
+                else:
+                    n = rng.randint(1, min(3 if run_lens else 127, left))
+                out.append((-n) & 0xFF)
+            col += n
+    return bytes(out) + SP_TAIL
+
+
+def _s1_row_depths(args):
+    """{destination row: the high word of the depth its shape row compares
+    against}: section 9.2's setup, 1:1 (no +8 for an odd y)."""
+    _, _, y, w, h, c0, r0, c1, r1, a12, k0 = args
+    d = ((((a12 & 0xFFFF) + k0 * 0xFFF8) & 0xFFFFFFFF) << 16) & 0xFFFFFFFF
+    k, out = k0, {}
+
+    def step():
+        nonlocal d, k
+        d = (d + (-0x80000 if k < 0 else 0x100000)) & 0xFFFFFFFF
+        k += 1
+
+    if _sp_path(args) == 1:
+        for r in range(h):
+            step()
+            out[y + r] = d >> 16
+        return out
+    for _ in range(r0):
+        step()
+    for r in range(r1 - r0):
+        step()
+        out[y + r] = d >> 16
+    return out
+
+
+def _s1_emu(pristine, va, wb0, calls, masks, key):
+    """The original routine `va`, call by call, on one work buffer: (buffer,
+    eax per call). A call is (rle, pal, args), args arguments 3..13."""
+    emu = Emu(pristine, heap_size=HEAP)
+    emu.write(SP_M1_VA, struct.pack("<H", masks[0]))
+    emu.write(SP_M2_VA, struct.pack("<H", masks[1]))
+    emu.write(S1_KEY_VA, struct.pack("<I", key))
+    wb_va = emu.alloc(len(wb0))
+    emu.write(wb_va, wb0)
+    placed, rets = {}, []
+    for rle, pal, args in calls:
+        for blob in (rle, pal):
+            if id(blob) not in placed:
+                placed[id(blob)] = emu.alloc(len(blob))
+                emu.write(placed[id(blob)], blob)
+        eax = emu.call(va, args=(wb_va + SP_MARGIN, placed[id(rle)], placed[id(pal)])
+                       + tuple(a & 0xFFFFFFFF for a in args), max_insns=50_000_000)
+        assert _eip(emu) == SENTINEL_RET, "the original did not return"
+        rets.append(eax)
+    return emu.read(wb_va, len(wb0)), rets
+
+
+def _s1_check(pristine, render_lib, routine, wb0, calls, masks=SP_MASKS["565"],
+              key=S1_KEYS["565"], *, vacuous_ok=False):
+    """The original and the kernel from the same buffer: every dword, and
+    every call's return value."""
+    want, rets_want = _s1_emu(pristine, S1_ROUTINES[routine], wb0, calls, masks, key)
+    if routine == "plain":
+        got, rets_got = render_lib.sprite01(wb0, SP_MARGIN, calls, *masks)
+    else:
+        got, rets_got = render_lib.sprite01k(wb0, SP_MARGIN, calls, *masks, key)
+    assert got == want, _diff(want, got)
+    assert rets_got == rets_want, f"return values: original {rets_want}, C {rets_got}"
+    if not vacuous_ok:
+        assert want != wb0, "the original wrote nothing: a vacuous test"
+    return want, rets_want
+
+
+def _s1_keylines(buf, key):
+    """The dwords of `buf` equal to the keyline (key & 0xFFFF: depth 0)."""
+    return sum(1 for (v,) in struct.iter_unpack("<I", buf) if v == key & 0xFFFF)
+
+
+S1_FORMATS = {"565": (SP_MASKS["565"], S1_KEYS["565"]),
+              "555": (SP_MASKS["555"], S1_KEYS["555"])}
+
+
+@pytest.mark.parametrize("fmt", list(S1_FORMATS))
+@pytest.mark.parametrize("clip", list(SPRITE_CLIPS), ids=list(SPRITE_CLIPS))
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_matches_original(pristine, render_lib, routine, clip, fmt):
+    """Every path (P2 with col1 < w: honoured by 0x00403F60, ignored by
+    0x00402880), two shapes (even and odd sizes) at four places, one after
+    another on the same buffer, sprite depths against buffer depths around
+    them (some pixels draw, some fail: keylines)."""
+    rng = random.Random(f"s1-{routine}-{clip}-{fmt}")
+    calls = []
+    for i, (x, y) in enumerate(SP_XY):
+        w, h = ((64, 48), (91, 37))[i & 1]
+        x, y = x + 150 * (i & 1), y + 70 * (i >> 1)
+        args = _sp_args(w, h, x, y, SPRITE_CLIPS[clip], 0x1000 + rng.randint(-30, 30),
+                        rng.randint(-6, 6))
+        calls.append((_s1_shape(rng, w, h), _sp_palette(rng), args))
+    assert {_sp_path(c[2]) for c in calls} == {_sp_path(calls[0][2])}
+    masks, key = S1_FORMATS[fmt]
+    want, _ = _s1_check(pristine, render_lib, routine, _sp_buffer(rng), calls, masks, key)
+    if routine == "keyed" and _sp_path(calls[0][2]) == 1:
+        assert _s1_keylines(want, key) > 0, "no keyline drawn: a vacuous test"
+
+
+@pytest.mark.parametrize("path", [1, 2, 3])
+@pytest.mark.parametrize("k0", [-60, -12, -1, 0, 1, 9])
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_row_counter_matches_original(pristine, render_lib, routine, path, k0):
+    """k0 negative, zero, positive, and crossing zero inside the sprite (-8 a
+    row, then +16), the top-clipped rows stepping it too; then a second pass
+    over the same places, against the depths the first one wrote."""
+    rng = random.Random(f"s1k-{routine}-{path}-{k0}")
+    clip = {1: (0, 0, 0, 0), 2: (3, 2, 0, 0), 3: (0, 3, 5, 2)}[path]
+    calls = []
+    for x, y in SP_XY:
+        args = _sp_args(40, 26, x + 70 * len(calls), y, clip, 0x1000, k0)
+        calls.append((_s1_shape(rng, 40, 26), _sp_palette(rng), args))
+    calls += [(s, p, a[:9] + (a[9] + 4, a[10])) for s, p, a in calls]
+    _s1_check(pristine, render_lib, routine, _sp_buffer(rng, spread=600), calls)
+
+
+# Negative positions inside the buffer's 4-row margin, (x, y): the offset
+# (y * stride + x) * 4 is negative, a 32-bit wrap of wb.
+S1_NEG = {
+    "neg-x": (-15, 61),
+    "neg-y": (121, -3),
+    "neg-xy": (-13, -3),
+    "neg-x-y0": (-7, 0),
+}
+
+
+@pytest.mark.parametrize("path", [1, 2, 3])
+@pytest.mark.parametrize("case", list(S1_NEG), ids=list(S1_NEG))
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_negative_positions_match_original(pristine, render_lib, routine, case,
+                                                   path):
+    rng = random.Random(f"s1n-{routine}-{case}-{path}")
+    clip = {1: (0, 0, 0, 0), 2: (5, 0, 0, 0), 3: (0, 1, 3, 0)}[path]
+    x, y = S1_NEG[case]
+    args = _sp_args(60, 30, x, y, clip, 0x1000, 2)
+    _s1_check(pristine, render_lib, routine, _sp_buffer(rng),
+              [(_s1_shape(rng, 60, 30), _sp_palette(rng), args)])
+
+
+@pytest.mark.parametrize("masks", list(SP_MASKS) + ["ones"])
+@pytest.mark.parametrize("mode", SP_MODES, ids=[f"mode{m:02X}" for m in SP_MODES])
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_each_mode_matches_original(pristine, render_lib, routine, mode, masks):
+    """Shapes of one mode only, each path. "ones" (M1 = M2 = 0xFFFF) is no
+    format the game sets: it checks the word arithmetic where sums carry."""
+    rng = random.Random(f"s1m-{routine}-{mode}-{masks}")
+    m = SP_MASKS.get(masks, (0xFFFF, 0xFFFF))
+    calls = []
+    for i, clip in enumerate(((0, 0, 0, 0), (4, 0, 0, 0), (0, 2, 6, 0))):
+        args = _sp_args(50, 30, 20 + 100 * i, 41, clip, 0x1000, rng.randint(-4, 4))
+        calls.append((_s1_shape(rng, 50, 30, modes=(mode,)), _sp_palette(rng), args))
+    _s1_check(pristine, render_lib, routine, _sp_buffer(rng, spread=0, base=0x0F00),
+              calls, m)
+
+
+@pytest.mark.parametrize("path", [1, 2, 3])
+@pytest.mark.parametrize("k0", [-20, -7, 3])
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_depth_ties_match_original(pristine, render_lib, routine, path, k0):
+    """Each destination row's depth is its shape row's sprite depth - 1, the
+    same (a tie: drawn) or + 1 (not drawn: a keyline at a run's ends in
+    0x00402880's P1), dword by dword."""
+    rng = random.Random(f"s1t-{routine}-{path}-{k0}")
+    clip = {1: (0, 0, 0, 0), 2: (3, 4, 0, 0), 3: (0, 4, 2, 3)}[path]
+    args = _sp_args(70, 34, 81, 47, clip, 0x2345, k0)
+    rows = _s1_row_depths(args)
+
+    def hi_of(row):
+        if row not in rows:
+            return None
+        return lambda: rows[row] + rng.choice((-1, 0, 0, 1))
+
+    want, _ = _s1_check(pristine, render_lib, routine, _sp_buffer(rng, hi_of),
+                        [(_s1_shape(rng, 70, 34), _sp_palette(rng), args)])
+    if routine == "keyed" and path == 1:
+        assert _s1_keylines(want, S1_KEYS["565"]) > 0
+
+
+@pytest.mark.parametrize("path", [1, 2, 3])
+@pytest.mark.parametrize("depth,k0", [(0xFFF4, 0), (0xFFFF, -3), (0x0004, 2), (0xFFF0, 5)])
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_depth_near_the_top_matches_original(pristine, render_lib, routine, path,
+                                                     depth, k0):
+    """Depths near 0xFFFF0000 and wrapping through 0: the compare is
+    unsigned (`ja`), the depth wraps mod 2^32."""
+    rng = random.Random(f"s1d-{routine}-{path}-{depth}-{k0}")
+    clip = {1: (0, 0, 0, 0), 2: (5, 1, 0, 0), 3: (0, 2, 4, 1)}[path]
+    args = _sp_args(64, 40, 60, 40, clip, depth, k0)
+    rows = _s1_row_depths(args)
+    choice = (0xFFFF, 0xFFFE, 0xFFF8, 0x0000, 0x0001, 0x0010)
+
+    def hi_of(row):
+        if row not in rows:
+            return None
+        return lambda: rng.choice(choice + (rows[row], rows[row] + 1, rows[row] - 1))
+
+    _s1_check(pristine, render_lib, routine, _sp_buffer(rng, hi_of),
+              [(_s1_shape(rng, 64, 40), _sp_palette(rng), args)])
+
+
+def _s1_px_keyed(b, pal, old, depth, m1, m2):
+    """0x00402880's drawn pixel (section 9.3): the sprite depth and the mode's
+    colour, cut to 16 bits."""
+    m1q, m2h = m1 >> 2, m2 >> 1
+    c, o, mode = struct.unpack_from("<H", pal, 2 * (b & 0x3F))[0], old & 0xFFFF, b >> 6
+    lo = (c if mode == 0 else
+          ((c >> 1) & m2h) + ((c >> 2) & m1q) + ((o >> 2) & m1q) if mode == 1 else
+          ((c >> 1) & m2h) + ((o >> 1) & m2h) if mode == 2 else
+          ((o >> 1) & m2h) + ((c >> 2) & m1q) + ((o >> 2) & m1q))
+    return (depth + (lo & 0xFFFF)) & 0xFFFFFFFF
+
+
+@pytest.mark.parametrize("path", [1, 2, 3])
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_keyline_edges_match_original(pristine, render_lib, routine, path):
+    """Review focus 1: runs of 1, 2, 3 and 4 pixels, every mode, each pixel
+    of a buffer whose depth is its row's sprite depth - 1, the same or + 1,
+    so a run's first and last pixel pass or fail in every combination. In
+    0x00402880's P1 a failing first or last pixel becomes the keyline, a
+    failing middle pixel is left alone; elsewhere (and in 0x00403F60) no
+    keyline is drawn."""
+    rng = random.Random(f"s1e-{routine}-{path}")
+    clip = {1: (0, 0, 0, 0), 2: (2, 1, 0, 0), 3: (0, 1, 3, 1)}[path]
+    calls, rows = [], {}
+    for i in range(3):
+        args = _sp_args(90, 30, 20 + 100 * i, 50, clip, 0x2000, rng.randint(-6, 6))
+        rows.update(_s1_row_depths(args))
+        calls.append((_s1_shape(rng, 90, 30, run_lens=(1, 2, 3, 4)), _sp_palette(rng), args))
+
+    def hi_of(row):
+        if row not in rows:
+            return None
+        return lambda: rows[row] + rng.choice((-1, 0, 1, 1))
+
+    want, _ = _s1_check(pristine, render_lib, routine, _sp_buffer(rng, hi_of), calls)
+    n = _s1_keylines(want, S1_KEYS["565"])
+    assert (n > 100) if (routine, path) == ("keyed", 1) else (n == 0)
+
+
+@pytest.mark.parametrize("passes", [True, False], ids=["passes", "fails"])
+def test_sprite01k_one_pixel_run_is_drawn_once(pristine, render_lib, passes):
+    """Review focus 1: a one-pixel run in 0x00402880's P1 is one edge pixel,
+    written once: drawn once (a blend applied once, not twice) when it
+    passes, the keyline when it fails. Runs of 1, then 2, then 3 (mode 0x80,
+    the half blend, whose second application would show) on one row."""
+    pal = struct.pack("<64H", *range(0x1111, 0x1111 + 64 * 0x0101, 0x0101))
+    rle = bytes([1, 0x85, 0xFE, 2, 0x86, 0x87, 0xFE, 3, 0x88, 0x89, 0x8A]) + SP_TAIL
+    w, x, y = 10, 30, 20
+    args = (SP_STRIDE, x, y, w, 1, 0, 0, w, 1, 0x2000, 0)
+    depth = 0x2010 << 16                            # after the first row's step
+    hi = 0x2010 if passes else 0x2011
+    wb0 = struct.pack(f"<{SP_STRIDE * 160 + 2 * SP_MARGIN // 4}I",
+                      *[(hi << 16) | 0x4321] * (SP_STRIDE * 160 + 2 * SP_MARGIN // 4))
+    want, rets = _s1_check(pristine, render_lib, "keyed", wb0, [(rle, pal, args)])
+    assert rets == [0]
+    at = SP_MARGIN // 4 + y * SP_STRIDE + x
+    got = struct.unpack_from(f"<{w}I", want, 4 * at)
+    old = (hi << 16) | 0x4321
+    key = S1_KEYS["565"] & 0xFFFF
+    m1, m2 = SP_MASKS["565"]
+    if passes:
+        draw = [_s1_px_keyed(b, pal, old, depth, m1, m2)
+                for b in (0x85, 0x86, 0x87, 0x88, 0x89, 0x8A)]
+        assert got == (draw[0], old, old, draw[1], draw[2], old, old, draw[3], draw[4],
+                       draw[5])
+    else:
+        assert got == (key, old, old, key, key, old, old, key, old, key)
+
+
+@pytest.mark.parametrize("path", [1, 2, 3])
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_zero_tokens_match_original(pristine, render_lib, routine, path):
+    """Review focus 2: 0x00 0xFF pairs, which 0x00402880's P1 draws as a
+    one-pixel run of the byte 0xFF (a keyline when it fails) and every other
+    path reads as a no-op and a skip of 1; and lone 0 tokens (the stream
+    then leaves its rows in 0x00402880's P1, the tail keeping both runs on
+    the same bytes)."""
+    rng = random.Random(f"s1z-{routine}-{path}")
+    clip = {1: (0, 0, 0, 0), 2: (4, 2, 0, 0), 3: (0, 2, 5, 3)}[path]
+    calls, rows = [], {}
+    for i in range(2):
+        args = _sp_args(60, 26, 30 + 120 * i, 30, clip, 0x1800, rng.randint(-4, 4))
+        rows.update(_s1_row_depths(args))
+        calls.append((_s1_shape(rng, 60, 26, zero_pairs=True), _sp_palette(rng), args))
+    args = _sp_args(60, 26, 100, 90, clip, 0x1800, 1)
+    rows.update(_s1_row_depths(args))
+    calls.append((_s1_shape(rng, 60, 26, zeros=True), _sp_palette(rng), args))
+    assert all(b"\x00\xff" in s for s, _, _ in calls[:2])
+
+    def hi_of(row):
+        if row not in rows:
+            return None
+        return lambda: rows[row] + rng.choice((-1, 0, 1))
+
+    _s1_check(pristine, render_lib, routine, _sp_buffer(rng, hi_of), calls)
+
+
+@pytest.mark.parametrize("clip", list(SP_QUIRK_CLIPS), ids=list(SP_QUIRK_CLIPS))
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_minus_128_matches_original(pristine, render_lib, routine, clip):
+    """Review focus 3: -128 skips (shapes 200 wide) in each path of both
+    routines. 128 forward in P1, P3 and the top-clip skip; in P2 the part of
+    it past the left clip is a SIGNED byte, so with no clip left the column
+    and the pointer go back 128 ("left-odd-wide": the clip outlasts one)."""
+    rng = random.Random(f"s1q-{routine}-{clip}")
+    calls = []
+    for seed in range(3):
+        w, h = 200, 24 + seed
+        args = _sp_args(w, h, 61 + 2 * seed, 20 + 50 * seed, SP_QUIRK_CLIPS[clip],
+                        0x1000, rng.randint(-5, 5))
+        calls.append((_s1_shape(rng, w, h, neg128=True), _sp_palette(rng), args))
+    assert sum(s.count(b"\x80") for s, _, _ in calls) > 10
+    _s1_check(pristine, render_lib, routine, _sp_buffer(rng), calls)
+
+
+@pytest.mark.parametrize("key", [0xA5A5FFFF, 0x12347FFF, 0xFFFF0000, 0x0000FFFF],
+                         ids=["junk-565", "junk-555", "junk-black", "clean"])
+def test_sprite01k_keyline_keeps_the_low_word(pristine, render_lib, key):
+    """Review focus 4: the keyline is the LOW word of the dword at
+    0x005881D4, depth 0; its high word (junk in game) never reaches the
+    buffer."""
+    rng = random.Random(f"s1key-{key}")
+    args = _sp_args(80, 40, 50, 40, (0, 0, 0, 0), 0x1000, -2)
+    rows = _s1_row_depths(args)
+
+    def hi_of(row):
+        if row not in rows:
+            return None
+        return lambda: rows[row] + rng.choice((-1, 0, 1, 1))
+
+    want, _ = _s1_check(pristine, render_lib, "keyed", _sp_buffer(rng, hi_of),
+                        [(_s1_shape(rng, 80, 40, max_run=6), _sp_palette(rng), args)],
+                        key=key)
+    words = [v for (v,) in struct.iter_unpack("<I", want)]
+    assert words.count(key & 0xFFFF) > 50
+    if key >> 16:
+        assert key not in words
+
+
+@pytest.mark.parametrize("args,ret", [
+    ((SP_STRIDE, 40, 40, 20, 0, 0, 0, 20, 0, 0x1000, 3), 0),          # h == 0: P1
+    ((SP_STRIDE, 40, 40, 20, -4, 0, 0, 20, -4, 0x1000, -9), -4),      # h < 0: P1, h
+    ((SP_STRIDE, 40, 40, 0, 9, 0, 0, 0, 9, 0x1000, 2), 0),            # w == 0: P1
+    ((SP_STRIDE, 40, 40, -5, 9, 0, 0, -5, 9, 0x1000, 2), 0),          # w < 0: P1
+    ((SP_STRIDE, 40, 40, 20, 9, 0, 4, 20, 4, 0x1000, 0), 0),          # P3, row1 == row0
+    ((SP_STRIDE, 40, 40, 20, 9, 2, 5, 20, 3, 0x1000, 0), -2),         # P2, row1 < row0
+    ((SP_STRIDE, 40, 40, 20, 9, 0, 6, 20, 1, 0x1000, 0), -5),         # P3, row1 < row0
+    ((SP_STRIDE, 40, 40, 0, 9, 0, 2, 0, 9, 0x1000, -3), 0),           # P3, w == 0
+    ((SP_STRIDE, 40, 40, -3, 9, 2, 2, 5, 9, 0x1000, -3), 0),          # P2, w < 0
+    ((SP_STRIDE, 40, 40, 20, 0, 0, 0, 10, 0, 0x1000, 1), 0),          # P3, h == 0
+], ids=["h0", "h-neg", "w0", "w-neg", "p3-no-rows", "p2-no-rows", "p3-neg-rows", "p3-w0",
+        "p2-w-neg", "p3-h0"])
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_degenerate_args_match_original(pristine, render_lib, routine, args, ret):
+    """Nothing (or only skipped rows) to draw: the same buffer, and the
+    original's eax (section 9.2's return values)."""
+    rng = random.Random(7)
+    shape = _s1_shape(rng, max(args[3], 1), max(args[4], 1))
+    _, rets = _s1_check(pristine, render_lib, routine, _sp_buffer(rng),
+                        [(shape, _sp_palette(rng), args)], vacuous_ok=True)
+    assert rets == [ret & 0xFFFFFFFF]
+
+
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_returns_zero_when_it_draws(pristine, render_lib, routine):
+    """P1, P2 and P3 with rows to draw return 0 (the row counter's `dec`)."""
+    rng = random.Random(f"s1r-{routine}")
+    calls = [(_s1_shape(rng, 30, 12), _sp_palette(rng), _sp_args(30, 12, 50, 50, clip, 0x1000, k0))
+             for clip, k0 in (((0, 0, 0, 0), -5), ((3, 2, 0, 1), 7), ((0, 2, 4, 3), 0))]
+    _, rets = _s1_check(pristine, render_lib, routine, _sp_buffer(rng), calls)
+    assert rets == [0, 0, 0]
+
+
+@pytest.mark.parametrize("fmt", list(S1_FORMATS))
+@pytest.mark.parametrize("routine", list(S1_ROUTINES))
+def test_sprite01_real_frames_match_original(pristine, render_lib, sprite_frames, routine,
+                                            fmt):
+    """A batch of shipped frames at random places, about 70% unclipped (P1),
+    the rest clipped left (P2) or top / right / bottom (P3), with random
+    depths, one after another on one buffer."""
+    frames = [f for f in sprite_frames if f[2] <= SP_STRIDE - 8 and f[3] <= SP_ROWS - 8]
+    assert len(frames) >= 50
+    rng = random.Random(f"s1real-{routine}-{fmt}")
+    calls = []
+    for _ in range(80):
+        rle, pal, w, h, k0 = rng.choice(frames)
+        c0, r0, c1, r1 = 0, 0, w, h
+        r = rng.random()
+        if r < 0.15 and w > 2:
+            c0 = rng.randrange(1, w)
+            if rng.random() < 0.5:
+                c1 = rng.randrange(c0, w + 1)
+            if h > 2 and rng.random() < 0.5:
+                r1 = rng.randrange(1, h)
+        elif r < 0.3:
+            if h > 2 and rng.random() < 0.5:
+                r0 = rng.randrange(1, h)
+            if w > 2 and rng.random() < 0.5:
+                c1 = rng.randrange(1, w)
+            if h > 2 and rng.random() < 0.5:
+                r1 = rng.randrange(max(r0, 1), h)
+            if (r0, c1, r1) == (0, w, h):
+                r1 = h - 1
+        x = rng.randrange(0, SP_STRIDE - w - 1)
+        y = rng.randrange(0, SP_ROWS - h - 1)
+        calls.append((rle, pal, (SP_STRIDE, x, y, w, h, c0, r0, c1, r1,
+                                 0x1000 + rng.randint(-40, 40), k0)))
+    masks, key = S1_FORMATS[fmt]
+    _s1_check(pristine, render_lib, routine, _sp_buffer(rng, spread=200), calls, masks, key)

@@ -26,6 +26,10 @@ BUILD_TOOL = ROOT / "tools" / "build_render_dll.py"
 # The session pool: 8 threads with the caller, the DLL's thread cap.
 POOL_WORKERS = 7
 
+# config.h BLR_ABI: blr_init's interface version (8: sprite01_out, the zoom
+# 0/1 sprite blitters).
+BLR_ABI = 8
+
 u16, u32, vp = ctypes.c_uint16, ctypes.c_uint32, ctypes.c_void_p
 
 
@@ -70,6 +74,14 @@ class BlrStampArgs(ctypes.Structure):
                 ("col0", i32), ("row0", i32), ("col1", i32), ("row1", i32)]
 
 
+class BlrSpriteArgs(ctypes.Structure):
+    """kernels.h's BlrSpriteArgs: 0x00405B20's 14 cdecl arguments, in order."""
+    _fields_ = [("wb", vp), ("rle", vp), ("pal", vp), ("stride", i32),
+                ("x", i32), ("y", i32), ("w", i32), ("h", i32),
+                ("col0", i32), ("row0", i32), ("col1", i32), ("row1", i32),
+                ("depth", u32), ("k0", i32)]
+
+
 class BlrLightStats(ctypes.Structure):
     _fields_ = [("queued", u32), ("sync_flushes", u32), ("final_applied", u32),
                 ("late_applied", u32)]
@@ -83,6 +95,21 @@ class BlrTestLightOp(ctypes.Structure):
 
 
 STAMP_Z2, STAMP_Z01, LIGHT_SYNC, LIGHT_LATE = 0, 1, 2, 3
+
+BGC_TILE = 128                  # kernels.h BLR_BGC_TILE: a ground tile's side
+BGC_BLOCK_BYTES = 64 * 64 * 4   # a block: BLR_BGC_SIDE x BLR_BGC_SIDE dwords
+# bgcache.h: the modes, the blocks the cache holds, the cool-down's frames,
+# the blocks built in one frame at most, the dirty hook's sites
+BGC_OFF, BGC_ON, BGC_VERIFY = 0, 1, 2
+BGC_CAP, BGC_COOLDOWN, BGC_BUILD_CAP, BGC_SITES = 1024, 4, 128, 13
+
+
+class BlrBgcStats(ctypes.Structure):
+    """bgcache.h's BlrBgcStats."""
+    _fields_ = [(name, u32) for name in (
+        "mode", "frames", "frames_off", "longest_off", "calls", "served", "built",
+        "blocks", "writes", "unmaps", "handed_back", "mismatches")] + [
+        ("site_writes", u32 * BGC_SITES)]
 
 
 def _load_build_tool():
@@ -167,6 +194,13 @@ class RenderLib:
 
     def abi_ok(self, abi: int) -> int:
         return self.dll.blr_test_abi_ok(abi)
+
+    def parse_bgcache(self, value) -> int:
+        """config.c's blr_parse_bgcache: `[Render] BackgroundCache` as the
+        cache's mode; `value` is a str or None (NULL)."""
+        fn = self.dll.blr_test_parse_bgcache
+        fn.argtypes, fn.restype = [ctypes.c_char_p], ctypes.c_int
+        return fn(None if value is None else value.encode("ascii"))
 
     def haze_ok(self, width: int, rows: int, pitch: int) -> int:
         """config.c's blr_haze_ok: the zoom 1/2 haze hook's preconditions."""
@@ -316,12 +350,138 @@ class RenderLib:
         self.dll.blr_test_bg1(ctypes.byref(args), ctypes.byref(c), nthreads)
         return bytes(d)[:len(dst)]
 
+    # ------------------------------------------ the background cache's kernels
+    def bgc(self, src, dst, dstride, sx, sy, dx, dy, w, h, table, colours,
+            nbands=1):
+        """blr_bgc_rows: the background copy (0x00401350) of `src`, one
+        128 x 128 tile (sstride 128), from the tile's block, in `nbands`
+        consecutive row bands. Returns (destination, rows handed back to
+        blr_bg_rows)."""
+        s, d, t = _buf(src), _buf(dst), _buf(table)
+        args = BlrBgArgs(_addr(s), BGC_TILE, _addr(d), dstride, sx, sy, dx, dy,
+                         w, h, _addr(t))
+        c = BlrColours(*colours)
+        fn = self.dll.blr_test_bgc_rows
+        fn.argtypes = [ctypes.POINTER(BlrBgArgs), ctypes.POINTER(BlrColours), u32]
+        fn.restype = u32
+        handed = fn(ctypes.byref(args), ctypes.byref(c), nbands)
+        return bytes(d)[:len(dst)], handed
+
+    def bg1_sea(self, src, sstride, dst, dstride, sx, sy, dx, dy, w, h, table,
+                colours, nbands=1, table_low16=None):
+        """blr_bg1_sea_rows: the 1:1 copy (0x00401550) as `bg1`, in `nbands`
+        consecutive row bands. Returns (destination, rows handed back to
+        blr_bg1_rows)."""
+        s, d = _buf(src), _buf(dst)
+        if table is None:
+            t, taddr = None, None
+        elif table_low16 is None:
+            t = _buf(table)
+            taddr = _addr(t)
+        else:
+            t, taddr = _aligned(table, table_low16)
+        args = BlrBgArgs(_addr(s), sstride, _addr(d), dstride, sx, sy, dx, dy,
+                         w, h, taddr)
+        c = BlrColours(*colours)
+        fn = self.dll.blr_test_bg1_sea
+        fn.argtypes = [ctypes.POINTER(BlrBgArgs), ctypes.POINTER(BlrColours), u32]
+        fn.restype = u32
+        handed = fn(ctypes.byref(args), ctypes.byref(c), nbands)
+        return bytes(d)[:len(dst)], handed
+
+    def bgc_check(self, blk, tile, tinted):
+        """blr_bgc_check of the block `blk` (bytes) against `tile` (bytes).
+        Returns (1 if it differed, else 0; the block afterwards)."""
+        b, t = _buf(blk), _buf(tile)
+        fn = self.dll.blr_test_bgc_check
+        fn.argtypes, fn.restype = [vp, vp, u32], u32
+        changed = fn(_addr(b), _addr(t), tinted)
+        return changed, bytes(b)[:len(blk)]
+
+    def bgc_usable(self, sstride, sx, sy, w, h) -> bool:
+        """blr_bgc_usable of a call with these source arguments."""
+        args = BlrBgArgs(None, sstride, None, 0, sx, sy, 0, 0, w, h, None)
+        fn = self.dll.blr_test_bgc_usable
+        fn.argtypes, fn.restype = [ctypes.POINTER(BlrBgArgs)], ctypes.c_int
+        return bool(fn(ctypes.byref(args)))
+
+    # --------------------------------------- the background cache (bgcache.c)
+    # Its state is module-static: one cache per library, as per DLL.
+    def _bgc_fn(self, name, argtypes, restype):
+        fn = getattr(self.dll, name)
+        fn.argtypes, fn.restype = argtypes, restype
+        return fn
+
+    def bgc_reset(self, mode) -> None:
+        """Drop every block, zero every counter and the cool-down, set `mode`
+        (the test library's reset between tests)."""
+        self._bgc_fn("blr_test_bgc_reset", [u32], None)(mode)
+
+    def bgc_fail_alloc(self, fail) -> None:
+        """The test-only seam (bgcache.c, BLR_TEST_LIB): drop every block,
+        free the blocks' memory, and make the next allocation fail while
+        `fail` (the failed-allocation path). Clear it, then bgc_reset, to
+        get a working cache back."""
+        self._bgc_fn("blr_test_bgc_fail_alloc", [ctypes.c_int], None)(int(bool(fail)))
+
+    def bgc_set_mode(self, mode) -> None:
+        """blr_bgc_set_mode: a change drops every block."""
+        self._bgc_fn("blr_test_bgc_set_mode", [u32], None)(mode)
+
+    def bgc_mode(self) -> int:
+        return self._bgc_fn("blr_test_bgc_mode", [], u32)()
+
+    def bgc_assign(self, args: BlrBgArgs) -> int:
+        """blr_bgc_assign of one call: the block's address, or 0."""
+        fn = self._bgc_fn("blr_test_bgc_assign", [ctypes.POINTER(BlrBgArgs)], vp)
+        return fn(ctypes.byref(args)) or 0
+
+    def bgc_prepare(self, nthreads) -> None:
+        self._bgc_fn("blr_test_bgc_prepare", [u32], None)(nthreads)
+
+    def bgc_end_frame(self) -> None:
+        self._bgc_fn("blr_test_bgc_end_frame", [], None)()
+
+    def bgc_dirty(self, site) -> None:
+        self._bgc_fn("blr_test_bgc_dirty", [u32], None)(site)
+
+    def bgc_unmap(self, addr) -> None:
+        self._bgc_fn("blr_test_bgc_unmap", [vp], None)(addr)
+
+    def bgc_add_handed_back(self, rows) -> None:
+        self._bgc_fn("blr_test_bgc_add_handed_back", [u32], None)(rows)
+
+    def bgc_stats(self) -> dict:
+        """blr_bgc_stats as a dict; site_writes a list."""
+        s = BlrBgcStats()
+        self._bgc_fn("blr_test_bgc_stats", [ctypes.POINTER(BlrBgcStats)], None)(
+            ctypes.byref(s))
+        out = {name: getattr(s, name) for name, _ in BlrBgcStats._fields_}
+        out["site_writes"] = list(s.site_writes)
+        return out
+
+    def bgc_block(self, addr):
+        """The 16 KB of the block the cache holds for the tile at `addr`, or
+        None when it holds none."""
+        blk = self._bgc_fn("blr_test_bgc_block", [vp], vp)(addr)
+        return None if not blk else ctypes.string_at(blk, BGC_BLOCK_BYTES)
+
+    def bgc_build(self, tile: bytes, tinted) -> bytes:
+        """blr_bgc_build of `tile` (128 x 128 dwords): the block's bytes."""
+        t = _buf(tile)
+        blk = (ctypes.c_uint8 * BGC_BLOCK_BYTES)()
+        self._bgc_fn("blr_test_bgc_build", [vp, vp, u32], None)(
+            _addr(blk), _addr(t), tinted)
+        return bytes(blk)
+
     def _batch_args(self, dsts, dstride, calls, table_low16):
         d = [_buf(x) for x in dsts]
         keep = {}                       # one ctypes buffer per distinct input
         def share(b, aligned=False):
             if b is None:
                 return None
+            if isinstance(b, int):
+                return b                # an address the caller owns (a tile)
             if id(b) not in keep:
                 if aligned and table_low16 and id(b) in table_low16:
                     raw, at = _aligned(b, table_low16[id(b)])
@@ -346,6 +506,56 @@ class RenderLib:
         destinations' final bytes."""
         d, args, cols, _keep = self._batch_args(dsts, dstride, calls, None)
         self.dll.blr_test_bg_batch(args, cols, len(calls), nthreads)
+        return [bytes(b)[:len(x)] for b, x in zip(d, dsts)]
+
+    def bg_frames(self, dsts, dstride, ops, nthreads=1, table_low16=None):
+        """The DLL's background path with the cache (dll.c), on the test
+        library's queue, op by op:
+          ("call", call)   a zoom-2 copy as blr_bg_copy queues it
+                           (blr_bgq_submit_cached: queued, then given its
+                           tile's block);
+          ("call1", call)  a zoom 0/1 copy as blr_bg1_copy queues it (kind 1);
+          ("dirty", site)  blr_bgq_dirty, the dirty hook's work;
+          ("unmap", addr)  blr_bgq_unmap, the unmap hook's work;
+          ("end",)         the frame's end: blr_bgq_flush, blr_bgc_end_frame;
+          ("do", fn)       fn() in Python at that point (change a tile).
+        A call is as in bg_batch; its src may be an int address (a tile).
+        Anything still queued at the end is discarded, not run.
+        `table_low16` as in bg_batch_kinds. Returns the destinations' final
+        bytes."""
+        calls = [op[1] for op in ops if op[0] in ("call", "call1")]
+        d, args, cols, _keep = self._batch_args(dsts, dstride, calls, table_low16)
+        pa, pc = ctypes.POINTER(BlrBgArgs), ctypes.POINTER(BlrColours)
+        cached = self._bgc_fn("blr_test_bgq_submit_cached", [pa, pc, u32], None)
+        submit = self._bgc_fn("blr_test_bgq_submit", [pa, pc, u32, u32], None)
+        flush = self._bgc_fn("blr_test_bgq_flush", [u32], None)
+        dirty = self._bgc_fn("blr_test_bgq_dirty", [u32, u32], None)
+        unmap = self._bgc_fn("blr_test_bgq_unmap", [vp, u32], None)
+        reset = self._bgc_fn("blr_test_bgq_reset", [], None)
+        k = 0
+        reset()
+        try:
+            for op in ops:
+                if op[0] in ("call", "call1"):
+                    if op[0] == "call":
+                        cached(ctypes.byref(args[k]), ctypes.byref(cols[k]), nthreads)
+                    else:
+                        submit(ctypes.byref(args[k]), ctypes.byref(cols[k]), 1,
+                               nthreads)
+                    k += 1
+                elif op[0] == "dirty":
+                    dirty(op[1], nthreads)
+                elif op[0] == "unmap":
+                    unmap(op[1], nthreads)
+                elif op[0] == "end":
+                    flush(nthreads)
+                    self.bgc_end_frame()
+                elif op[0] == "do":
+                    op[1]()
+                else:
+                    raise ValueError(op)
+        finally:
+            reset()                     # nothing queued over freed buffers
         return [bytes(b)[:len(x)] for b, x in zip(d, dsts)]
 
     def bg_batch_kinds(self, dsts, dstride, calls, kinds, nthreads=1,
@@ -392,6 +602,67 @@ class RenderLib:
         """One band [row0, row1) of the same pass, called directly."""
         return _conv0_call(self.dll, "blr_test_conv0_rows", dst, pitch, src,
                            prev, light, lut, halfw, rows, is555, row0, row1)
+
+    # ------------------------------- the unlit conversions (LightEffects off)
+    def convu_ok(self, width: int, rows: int) -> int:
+        """config.c's blr_convu_ok: the zoom 1/2 unlit hook's gate."""
+        fn = self.dll.blr_test_convu_ok
+        fn.argtypes, fn.restype = [u32, u32], ctypes.c_int
+        return fn(width, rows)
+
+    def _convu(self, name, dst, pitch, src, lut, width, rows, is555, *tail,
+               restype=None):
+        d, s, t = _buf(dst), _buf(src), _buf(lut)
+        args = BlrConvArgs(_addr(d), pitch, _addr(s), None, _addr(t), width, rows,
+                           is555)
+        fn = getattr(self.dll, name)
+        fn.argtypes = [ctypes.POINTER(BlrConvArgs)] + [u32] * len(tail)
+        fn.restype = restype
+        ret = fn(ctypes.byref(args), *tail)
+        return ret, bytes(d)[:len(dst)]
+
+    def convu(self, dst, pitch, src, lut, width, rows, is555, nthreads=1) -> bytes:
+        """The zoom 1/2 unlit conversion (0x004104D0's port) through the pool
+        at `nthreads`: `rows` rows of `width` pixels, row stride `width`.
+        Returns the destination."""
+        return self._convu("blr_test_convu", dst, pitch, src, lut, width, rows, is555,
+                           nthreads)[1]
+
+    def convu_band(self, dst, pitch, src, lut, width, rows, is555, row0,
+                   row1) -> bytes:
+        """One band [row0, row1) of the same pass, called directly."""
+        return self._convu("blr_test_convu_rows", dst, pitch, src, lut, width, rows,
+                           is555, row0, row1)[1]
+
+    def convu_hook(self, dst, pitch, src, lut, width, rows, is555, nthreads):
+        """The pass as dll.c's blr_convertu runs it: its gate, then
+        blr_conv_threads(width, rows, pitch, nthreads) threads. Returns
+        (the hook's return value, the destination)."""
+        return self._convu("blr_test_convu_hook", dst, pitch, src, lut, width, rows,
+                           is555, nthreads, restype=ctypes.c_int)
+
+    def conv0u(self, dst, pitch, src, prev, lut, halfw, rows, is555,
+               nthreads=1) -> bytes:
+        """The zoom-0 unlit conversion (0x0040F820's loops' port) through the
+        pool: `rows` work rows of `halfw` pixels, row stride 2 * halfw. `prev`
+        is the dword just before `src` (read by row 0). Returns the
+        destination."""
+        return _conv0_call(self.dll, "blr_test_conv0u", dst, pitch, src, prev, None,
+                           lut, halfw, rows, is555, nthreads)
+
+    def conv0u_band(self, dst, pitch, src, prev, lut, halfw, rows, is555, row0,
+                    row1) -> bytes:
+        """One band [row0, row1) of the same pass, called directly."""
+        return _conv0_call(self.dll, "blr_test_conv0u_rows", dst, pitch, src, prev,
+                           None, lut, halfw, rows, is555, row0, row1)
+
+    def conv0u_hook(self, dst, pitch, src, prev, lut, halfw, rows, is555, nthreads):
+        """The pass as dll.c's blr_convert0u runs it: blr_zoom0_ok, then
+        blr_threads_for(4 * halfw * rows, nthreads) threads. Returns (the
+        hook's return value, the destination)."""
+        return _conv0_call(self.dll, "blr_test_conv0u_hook", dst, pitch, src, prev,
+                           None, lut, halfw, rows, is555, nthreads,
+                           restype=ctypes.c_int, with_ret=True)
 
 
     def haze(self, dst, pitch, src, lut, wave, width, rows, is555,
@@ -540,6 +811,87 @@ class RenderLib:
         assert threads != 0xFFFFFFFF, "a stamp did not fit in the queue"
         return bytes(l)[:len(lm)], threads
 
+    def light_split(self, stamps, nbands):
+        """blr_lq_split of `stamps` [(kind, args)] over their rows: the cuts
+        [b0 .. b_nbands], or None when they draw no row. Reads no shape and
+        no light map (both pointers are dummies)."""
+        n = max(len(stamps), 1)
+        arr, kinds = (BlrStampArgs * n)(), (u32 * n)()
+        for i, (kind, args) in enumerate(stamps):
+            arr[i] = self._stamp_args(0x10000, 0x1000, args)
+            kinds[i] = kind
+        b = (i32 * (nbands + 1))()
+        fn = self.dll.blr_test_lightq_split
+        fn.argtypes = [ctypes.POINTER(BlrStampArgs), ctypes.POINTER(u32), u32, u32,
+                       ctypes.POINTER(i32)]
+        fn.restype = ctypes.c_int
+        if not fn(arr, kinds, len(stamps), nbands, b):
+            return None
+        return list(b)
+
+    # ------------------------------------------- the zoom-2 sprite blitter
+    def sprite2(self, wb, margin, calls, m1, m2):
+        """blr_sprite2_draw, 0x00405B20's port, for each call in order on
+        one work buffer. `wb` is the buffer's initial bytes, argument 0 is
+        `margin` bytes into it; a call is (rle bytes, palette bytes, (stride,
+        x, y, w, h, col0, row0, col1, row1, depth, k0)); m1 / m2 are the
+        words at 0x005881CC / 0x005881CE. Returns (buffer, the value of each
+        call)."""
+        b = _buf(wb)
+        keep = {}
+        n = max(len(calls), 1)
+        arr = (BlrSpriteArgs * n)()
+        for i, (rle, pal, args) in enumerate(calls):
+            for blob in (rle, pal):
+                if id(blob) not in keep:
+                    keep[id(blob)] = _buf(blob)
+            stride, x, y, w, h, c0, r0, c1, r1, depth, k0 = args
+            arr[i] = BlrSpriteArgs(_addr(b) + margin, _addr(keep[id(rle)]),
+                                   _addr(keep[id(pal)]), stride, x, y, w, h,
+                                   c0, r0, c1, r1, depth & 0xFFFFFFFF, k0)
+        rets = (u32 * n)()
+        fn = self.dll.blr_test_sprite2
+        fn.argtypes = [ctypes.POINTER(BlrSpriteArgs), u32, u16, u16,
+                       ctypes.POINTER(u32)]
+        fn.restype = None
+        fn(arr, len(calls), m1, m2, rets)
+        return bytes(b)[:len(wb)], list(rets)[:len(calls)]
+
+    # ------------------------------------------ the zoom 0/1 sprite blitters
+    def _sprite01_run(self, name, wb, margin, calls, m1, m2, *key):
+        """Shared by sprite01 / sprite01k: the calls as BlrSpriteArgs on one
+        buffer, through the test export `name` (its arguments: the calls, their
+        count, m1, m2, then `key` when given, then the return values)."""
+        b = _buf(wb)
+        keep = {}
+        n = max(len(calls), 1)
+        arr = (BlrSpriteArgs * n)()
+        for i, (rle, pal, args) in enumerate(calls):
+            for blob in (rle, pal):
+                if id(blob) not in keep:
+                    keep[id(blob)] = _buf(blob)
+            stride, x, y, w, h, c0, r0, c1, r1, depth, k0 = args
+            arr[i] = BlrSpriteArgs(_addr(b) + margin, _addr(keep[id(rle)]),
+                                   _addr(keep[id(pal)]), stride, x, y, w, h,
+                                   c0, r0, c1, r1, depth & 0xFFFFFFFF, k0)
+        rets = (u32 * n)()
+        fn = getattr(self.dll, name)
+        fn.argtypes = ([ctypes.POINTER(BlrSpriteArgs), u32, u16, u16] + [u32] * len(key)
+                       + [ctypes.POINTER(u32)])
+        fn.restype = None
+        fn(arr, len(calls), m1, m2, *(k & 0xFFFFFFFF for k in key), rets)
+        return bytes(b)[:len(wb)], list(rets)[:len(calls)]
+
+    def sprite01(self, wb, margin, calls, m1, m2):
+        """blr_sprite01_draw, 0x00403F60's port, for each call in order on one
+        work buffer, as `sprite2`. Returns (buffer, the value of each call)."""
+        return self._sprite01_run("blr_test_sprite01", wb, margin, calls, m1, m2)
+
+    def sprite01k(self, wb, margin, calls, m1, m2, key):
+        """blr_sprite01k_draw, 0x00402880's port (keylines), as `sprite01`;
+        `key` is the dword at 0x005881D4 (its low word is the keyline)."""
+        return self._sprite01_run("blr_test_sprite01k", wb, margin, calls, m1, m2, key)
+
     def lightq_cap(self) -> int:
         """BLR_LIGHTQ_CAP, as the library was built."""
         fn = self.dll.blr_test_lightq_cap
@@ -582,19 +934,22 @@ def _haze_call(dll, name, argcls, dst, pitch, src, prev, lut, wave, size, rows,
 
 
 def _conv0_call(dll, name, dst, pitch, src, prev, light, lut, halfw, rows,
-                is555, *tail):
-    """Shared by RenderLib.conv0 / conv0_bands: buffers in, destination out.
-    `src` sits 4 bytes into its buffer, after the dword `prev`, because row 0
-    of the original reads the dword BEFORE the work buffer."""
+                is555, *tail, restype=None, with_ret=False):
+    """Shared by RenderLib.conv0 / conv0_bands and the unlit conv0u wrappers
+    (light None: a NULL light map): buffers in, destination out, or
+    (return value, destination) with `with_ret`. `src` sits 4 bytes into its
+    buffer, after the dword `prev`, because row 0 of the original reads the
+    dword BEFORE the work buffer."""
     d, l, t = _buf(dst), _buf(light), _buf(lut)
     s = _buf(struct.pack("<I", prev) + bytes(src))
     args = BlrConv0Args(_addr(d), pitch, _addr(s) + 4, _addr(l), _addr(t),
                         halfw, rows, is555)
     fn = getattr(dll, name)
     fn.argtypes = [ctypes.POINTER(BlrConv0Args)] + [u32] * len(tail)
-    fn.restype = None
-    fn(ctypes.byref(args), *tail)
-    return bytes(d)[:len(dst)]
+    fn.restype = restype
+    ret = fn(ctypes.byref(args), *tail)
+    out = bytes(d)[:len(dst)]
+    return (ret, out) if with_ret else out
 
 
 def build_render_lib(out_dir: Path) -> RenderLib:

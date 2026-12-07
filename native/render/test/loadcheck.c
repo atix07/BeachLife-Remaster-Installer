@@ -16,19 +16,38 @@
  *       without resolving any of its imports, the original ones included.)
  *
  *   loadcheck dll DLL
- *       Load BeachLifeRender.dll and call its blr_init (interface version 4:
- *       blr_init(abi, hooks_out[2], flush_out, more_out[4], night_out[4]))
- *       five times, every slot pre-set to 0xA5A5A5A5 each time, and print
- *       "<tag> <ret> <the eleven slots: h0 h1 flush m0..m3 n0..n3>" for
- *       "abi3"      blr_init(3, ...): a phase-3a exe, which must be declined;
- *       "nullflush" blr_init(4, hooks, NULL, more, night),
- *       "nullmore"  blr_init(4, hooks, &flush, NULL, night),
- *       "nullnight" blr_init(4, hooks, &flush, more, NULL): declined too;
- *       "abi4"      blr_init(4, hooks, &flush, more, night), followed by the
- *                   DLL's own exports in slot order (bg conv bgflush bg1
- *                   conv0 haze haze0 light_stamp2 light_stamp01
- *                   light_end_frame light_sync).
- *       When blr_init(4) returned 1, it writes the game's colour globals at
+ *       Load BeachLifeRender.dll and call its blr_init (interface version 8:
+ *       blr_init(abi, hooks_out[2], flush_out, more_out[4], night_out[4],
+ *       ground_out[2], sprite_out[1], unlit_out[2], sprite01_out[2]))
+ *       fourteen times, every slot pre-set to 0xA5A5A5A5 once before the
+ *       first call (a decline must write nothing, so a write shows under
+ *       every later tag), and print "<tag> <ret> <the eighteen slots: h0 h1
+ *       flush m0..m3 n0..n3 g0 g1 s0 u0 u1 p0 p1>" for
+ *       "abi4"       blr_init(4, ...): a version-4 exe, which must be
+ *                    declined (its ground_out, sprite_out, unlit_out and
+ *                    sprite01_out, which a version-4 exe never passes, are
+ *                    pointers that would fault);
+ *       "abi5"       blr_init(5, ...): a version-5 exe, declined (its
+ *                    sprite_out, unlit_out and sprite01_out, never passed,
+ *                    pointers that would fault);
+ *       "abi6"       blr_init(6, ...): a version-6 exe, declined (its
+ *                    unlit_out and sprite01_out, never passed, pointers that
+ *                    would fault);
+ *       "abi7"       blr_init(7, ...): a version-7 exe, declined (its
+ *                    sprite01_out, never passed, a pointer that would fault);
+ *       "abi9"       blr_init(9, ...) with every pointer valid: declined;
+ *       "nullhooks"  blr_init(8, NULL, &flush, more, night, ground, sprite,
+ *                    unlit, sprite01),
+ *       "nullflush"  .. "nullsprite01": each of the eight pointers NULL in
+ *                    turn (hooks, flush, more, night, ground, sprite,
+ *                    unlit, sprite01): declined too;
+ *       "abi8"       blr_init(8, hooks, &flush, more, night, ground, sprite,
+ *                    unlit, sprite01), followed by the DLL's own exports in
+ *                    slot order (bg conv bgflush bg1 conv0 haze haze0
+ *                    light_stamp2 light_stamp01 light_end_frame light_sync
+ *                    bg_dirty bg_unmap sprite2 convertu convert0u sprite01
+ *                    sprite01k).
+ *       When blr_init(8) returned 1, it writes the game's colour globals at
  *       their absolute addresses and runs the hooks on xorshift32 inputs:
  *       the background hook (which only queues the call), then
  *       "bgqueued <1 if its destination is still untouched>", the flush,
@@ -59,8 +78,46 @@
  *       output> <fnv map>" (blr_convert0, halfw 160, 120 rows), "late_haze0
  *       <ret> <fnv map>" (blr_haze0 with halfw 0: its gate declines), each
  *       followed by the end-of-frame flush and "late_<hook>_stats <the four
- *       counters>". The pytest tests regenerate the same inputs and compare
- *       with the x64 test library.
+ *       counters>". Then the background cache (version 5, run_bgcache), on
+ *       one 128 x 128 tile in a mapped 64 KB view (a pagefile-backed
+ *       section, as the game's tiles are views) and a tinted zoom-2 copy of
+ *       part of it, its counters read from the exported DATA symbol
+ *       blr_bg_cache_stats: the same call in two frames (copy hook, then the
+ *       flush) and "bgcache <frame 2's served> <hex of the destination after
+ *       frame 2>", "bgbuilt <frame 1's built> <frame 2's built>"; the same
+ *       pixels in a 64 KB-aligned PRIVATE buffer (VirtualAlloc: not a view,
+ *       as a --wide-zoom fill tile), two more frames: "bgprivate <frame 4's
+ *       served> <frame 3's built> <frame 4's built> <1 if both destinations
+ *       equal frame 2's>"; the unmap hook with the tile as its frame's first
+ *       argument, "bgunmap <blocks held> <unmaps>"; the call queued again,
+ *       then the dirty hook (site 0): "bgdirtyflush <1 if the hook had already
+ *       written the destination, as frame 2 did>", the frame's flush, the
+ *       dirty hook for the other twelve sites' return addresses and an
+ *       unknown one, then a frame: "bgdirty <its served>" and "bgsites
+ *       <writes> <the thirteen site counts>"; last the switch
+ *       blr_bg_cache_ctl: "bgctl <its value at start> <the mode after
+ *       writing 0 and a frame> <after writing 2 and a frame>". Then the
+ *       sprite hook (version 6, run_sprite): one RLE frame, a palette and a
+ *       work buffer from SP_SEED; the 565 masks written at 0x005881CC /
+ *       0x005881CE, an unclipped (P1) call, "sprite_p1 <ret> <hex of the
+ *       buffer>"; the buffer reset, the 555 masks written, a clipped (P3)
+ *       call, "sprite_p3 <ret> <hex>". Last the unlit conversions (version
+ *       7, run_unlit), on a LUT and work pixels from UL_SEED (the first
+ *       dword is the one before the work buffer), per format: "convu_565
+ *       <ret> <hex>" and "conv0u_565 <ret> <hex>" on small passes,
+ *       "bigconvu_565 <ret> <fnv>", "overconvu_565 <ret> <fnv>" (rows
+ *       overlapping: pitch < 2 * width) and "bigconv0u_565 <ret> <fnv>" over
+ *       BLR_MIN_PARALLEL_PIXELS (and _555); then "unlitgates <ret>..." for 8
+ *       calls that break a gate and "unlitgatesclean <1 if none wrote
+ *       anything>". Last the zoom 0/1 sprite hooks (version 8,
+ *       run_sprite01): one RLE frame, a palette and a 1:1 work buffer from
+ *       S1_SEED, five calls each from the initial buffer, the masks and the
+ *       keyline dword (0x005881D4, a junk high word) written before each:
+ *       "sprite01_p1 <ret> <hex>" (blr_sprite01, 565, P1), "sprite01_p2"
+ *       (555, P2 with col1 < w), "sprite01k_p1" (blr_sprite01k, 565, key
+ *       0xA5A5FFFF), "sprite01k_p1b" (555, key 0x5A5A7FFF), "sprite01k_p2"
+ *       (the same, P2). The pytest tests regenerate the same inputs and
+ *       compare with the x64 test library.
  *
  * Where the game's addresses come from. A 32-bit process's low address
  * space is filled, before any of its code runs, with the system's early
@@ -82,7 +139,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef int(__cdecl* InitFn)(uint32_t, void**, void**, void**, void**);
+typedef int(__cdecl* InitFn)(uint32_t, void**, void**, void**, void**, void**,
+                             void**, void**, void**);
 typedef void(__cdecl* FlushFn)(void);
 typedef void(__cdecl* BgFn)(const uint32_t*, uint32_t, uint32_t*, uint32_t,
                             uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
@@ -106,12 +164,32 @@ typedef void(__cdecl* StampFn)(uint8_t*, const uint8_t*, const void*, int32_t,
                                int32_t, int32_t, int32_t, int32_t, int32_t,
                                int32_t, int32_t, int32_t);
 
+/* blr_bg_dirty / blr_bg_unmap: the exe's saved frame (dll.c BlrHookFrame) */
+typedef struct {
+    uint32_t edi, esi, ebp, esp, ebx, edx, ecx, eax, eflags, ret, args[1];
+} HookFrame;
+typedef void(__cdecl* GroundFn)(const HookFrame*);
+
+/* blr_sprite2, blr_sprite01 and blr_sprite01k: the 14 arguments of
+ * 0x00405B20 / 0x00403F60 / 0x00402880 (wb, rle, pal, stride, x, y, w, h,
+ * col0, row0, col1, row1, depth, k0) */
+typedef uint32_t(__cdecl* SpriteFn)(uint32_t*, const int8_t*, const uint16_t*,
+                                    int32_t, int32_t, int32_t, int32_t, int32_t,
+                                    int32_t, int32_t, int32_t, int32_t, uint32_t,
+                                    int32_t);
+
+/* blr_convertu / blr_convert0u: dst, pitch, src, lut, width or halfw, rows,
+ * is555 */
+typedef int(__cdecl* ConvUFn)(uint8_t*, uint32_t, const uint32_t*, const uint16_t*,
+                              uint32_t, uint32_t, uint32_t);
+
 static const char* const NAMES[4] = {"LoadLibraryA", "GetProcAddress",
                                      "GetCurrentThread",
                                      "SetThreadAffinityMask"};
 
 #define EXE_BASE 0x00400000u
-#define COLOURS_LO 0x005881CCu       /* mask_quart, then mask_half */
+#define COLOURS_LO 0x005881CCu       /* mask_quart, then mask_half; the keyline
+                                      * dword at 0x005881D4 */
 #define COLOURS_HI 0x00588820u       /* past tint_1a / tint_1c (tint_1e) */
 
 /* .bss: with the image at 0x00400000 this spans the colour globals */
@@ -175,6 +253,70 @@ static uint32_t rnd(void)
 #define LATE_ROWS (LQ_ROWS / 2)
 #define LATE_PITCH (2 * LATE_W + 8)
 #define LATE_PITCH0 (4 * LATE_HALFW + 8)
+
+/* run_bgcache (test_fast_render_patch.py mirrors these) */
+#define BGC_SEED 0x2545F491u
+#define BGC_TILE 128
+#define BGC_SX 2
+#define BGC_SY 4
+#define BGC_W 60
+#define BGC_H 40
+#define BGC_DX 2
+#define BGC_DY 2
+#define BGC_DSTRIDE 32
+#define BGC_DROWS 22
+#define BGC_DST (BGC_DSTRIDE * BGC_DROWS)
+/* BlrBgcStats (bgcache.h), as dwords */
+#define ST_MODE 0
+#define ST_SERVED 5
+#define ST_BUILT 6
+#define ST_BLOCKS 7
+#define ST_WRITES 8
+#define ST_UNMAPS 9
+#define ST_SITES 12
+#define NSITES 13
+
+/* run_sprite (test_fast_render_patch.py mirrors these) */
+#define SP_SEED 0x6C8E9CF5u
+#define SP_W 40
+#define SP_H 30
+#define SP_STRIDE 48
+#define SP_ROWS 24
+#define SP_X 7
+#define SP_Y 5
+#define SP_TAIL_N 8             /* copies of 0x10, 0x30..0x3F after the rows */
+
+/* run_sprite01 (test_fast_render_patch.py mirrors these) */
+#define S1_SEED 0x2F6B3A1Du
+#define S1_W 40
+#define S1_H 30
+#define S1_STRIDE 48
+#define S1_ROWS 40
+#define S1_X 4
+#define S1_Y 5
+#define S1_KEY1 0xA5A5FFFFu             /* junk high words */
+#define S1_KEY2 0x5A5A7FFFu
+#define VA_KEYLINE 0x005881D4u
+
+/* run_unlit (test_fast_render_patch.py mirrors these) */
+#define UL_SEED 0x51ED270Bu
+#define UW 24
+#define UROWS 5
+#define UPITCH (2 * UW + 8)
+#define U0W 9
+#define U0ROWS 4
+#define U0PITCH (4 * U0W + 8)
+#define UBIGW 512
+#define UBIGROWS 130
+#define UBIGPITCH (2 * UBIGW + 4)
+#define UOVW 256
+#define UOVROWS 260
+#define UOVPITCH (2 * UOVW - 2)         /* overlapping rows */
+#define UB0W 200
+#define UB0ROWS 170
+#define UB0PITCH (4 * UB0W + 8)
+#define UN (2 * UB0W * UB0ROWS)         /* the largest pass's work pixels */
+#define UBDST (UB0PITCH * 2 * UB0ROWS)
 
 static void print_hex(const char* tag, const uint8_t* p, size_t n)
 {
@@ -569,8 +711,8 @@ static int run_night(HMODULE h, void* const* night)
 }
 
 /* The safety net: stamps queued with no end-of-frame flush, then a hook
- * whose pass reads (or, past the hook, clears) the light map. s: the eleven
- * slots. */
+ * whose pass reads (or, past the hook, clears) the light map. s: the
+ * eighteen slots. */
 static int run_late(HMODULE h, void* const* s)
 {
     static uint32_t src[1 + LATE_W * LATE_H];
@@ -626,6 +768,321 @@ static int run_late(HMODULE h, void* const* s)
     return 0;
 }
 
+/* The dirty hook's sites as their return addresses (call site + 5), in site
+ * order (dll.c DIRTY_RET). */
+static const uint32_t DIRTY_RETS[NSITES] = {
+    0x00414461u, 0x004151E6u, 0x004151F7u, 0x00414C03u, 0x00415883u,
+    0x00415861u, 0x004324E4u, 0x00432552u, 0x0043258Bu, 0x00432602u,
+    0x0041A123u, 0x00418AEDu, 0x0041F2AFu};
+
+/* The background cache through the hooks (version 5). s: the eighteen
+ * slots (version 8). */
+static int run_bgcache(HMODULE h, void* const* s)
+{
+    static uint32_t dst[BGC_DST], frame2[BGC_DST];
+    static uint8_t table[BGC_TILE * BGC_TILE];
+    BgFn bg = (BgFn)s[0];
+    FlushFn flush = (FlushFn)s[2];
+    GroundFn dirty = (GroundFn)s[11], unmap = (GroundFn)s[12];
+    const volatile uint32_t* st =
+        (const volatile uint32_t*)GetProcAddress(h, "blr_bg_cache_stats");
+    volatile uint32_t* ctl = (volatile uint32_t*)GetProcAddress(h, "blr_bg_cache_ctl");
+    uint32_t *tile, *priv, built1, start, mode0, mode2, t1c, pbuilt3, pbuilt4;
+    uint16_t quart, half, t1a;
+    HANDLE section;
+    HookFrame f;
+    char tag[32];
+    int i, written, psame;
+
+    if (!st || !ctl) {
+        printf("error no blr_bg_cache_stats / blr_bg_cache_ctl\n");
+        return 3;
+    }
+    /* the tile is a mapped view, as the game's (the cache serves nothing
+     * else); priv is aligned like one but private, as a --wide-zoom fill
+     * tile could be (never served) */
+    section = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                                 4 * BGC_TILE * BGC_TILE, NULL);
+    tile = section ? (uint32_t*)MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0,
+                                              4 * BGC_TILE * BGC_TILE)
+                   : NULL;
+    priv = (uint32_t*)VirtualAlloc(NULL, 4 * BGC_TILE * BGC_TILE,
+                                   MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!tile || ((uintptr_t)tile & 0xFFFF) || !priv || ((uintptr_t)priv & 0xFFFF)) {
+        printf("error tile %08x %08x\n", (unsigned)(uintptr_t)tile,
+               (unsigned)(uintptr_t)priv);
+        return 3;
+    }
+    g_seed = BGC_SEED;
+    quart = (uint16_t)rnd();
+    half = (uint16_t)rnd();
+    t1a = (uint16_t)rnd();
+    t1c = rnd();
+    *(volatile uint16_t*)0x005881CCu = quart;
+    *(volatile uint16_t*)0x005881CEu = half;
+    *(volatile uint16_t*)0x0058881Au = t1a;
+    *(volatile uint32_t*)0x0058881Cu = t1c;
+    for (i = 0; i < BGC_TILE * BGC_TILE; ++i)
+        tile[i] = rnd();
+    for (i = 0; i < BGC_TILE * BGC_TILE; ++i)
+        table[i] = (uint8_t)(rnd() & 1);            /* the sea's modes */
+    start = *ctl;
+    memset(&f, 0, sizeof f);
+
+    /* frame 1 builds the tile's block, frame 2 is served from it */
+    memset(dst, 0xAB, sizeof dst);
+    bg(tile, BGC_TILE, dst, BGC_DSTRIDE, BGC_SX, BGC_SY, BGC_DX, BGC_DY, BGC_W,
+       BGC_H, table);
+    flush();
+    built1 = st[ST_BUILT];
+    memset(dst, 0xAB, sizeof dst);
+    bg(tile, BGC_TILE, dst, BGC_DSTRIDE, BGC_SX, BGC_SY, BGC_DX, BGC_DY, BGC_W,
+       BGC_H, table);
+    flush();
+    sprintf_s(tag, sizeof tag, "bgcache %u", st[ST_SERVED]);
+    print_hex(tag, (const uint8_t*)dst, sizeof dst);
+    printf("bgbuilt %u %u\n", built1, st[ST_BUILT]);
+    memcpy(frame2, dst, sizeof dst);
+
+    /* the same pixels in the private buffer, two frames: never given a
+     * block, and the same destination */
+    memcpy(priv, tile, 4 * BGC_TILE * BGC_TILE);
+    memset(dst, 0xAB, sizeof dst);
+    bg(priv, BGC_TILE, dst, BGC_DSTRIDE, BGC_SX, BGC_SY, BGC_DX, BGC_DY, BGC_W,
+       BGC_H, table);
+    flush();
+    pbuilt3 = st[ST_BUILT];
+    psame = !memcmp(dst, frame2, sizeof dst);
+    memset(dst, 0xAB, sizeof dst);
+    bg(priv, BGC_TILE, dst, BGC_DSTRIDE, BGC_SX, BGC_SY, BGC_DX, BGC_DY, BGC_W,
+       BGC_H, table);
+    flush();
+    pbuilt4 = st[ST_BUILT];
+    psame = psame && !memcmp(dst, frame2, sizeof dst);
+    printf("bgprivate %u %u %u %d\n", st[ST_SERVED], pbuilt3, pbuilt4, psame);
+
+    /* the unmap hook drops the tile's block (published at the frame's end) */
+    f.args[0] = (uint32_t)(uintptr_t)tile;
+    unmap(&f);
+    flush();
+    printf("bgunmap %u %u\n", st[ST_BLOCKS], st[ST_UNMAPS]);
+
+    /* a call queued (its block marked, not built), then the dirty hook */
+    memset(dst, 0xAB, sizeof dst);
+    bg(tile, BGC_TILE, dst, BGC_DSTRIDE, BGC_SX, BGC_SY, BGC_DX, BGC_DY, BGC_W,
+       BGC_H, table);
+    f.ret = DIRTY_RETS[0];
+    dirty(&f);
+    written = !memcmp(dst, frame2, sizeof dst);
+    flush();
+    printf("bgdirtyflush %d\n", written);
+    for (i = 1; i < NSITES; ++i) {
+        f.ret = DIRTY_RETS[i];
+        dirty(&f);
+    }
+    f.ret = 0x00401000u;                            /* no site's */
+    dirty(&f);
+    bg(tile, BGC_TILE, dst, BGC_DSTRIDE, BGC_SX, BGC_SY, BGC_DX, BGC_DY, BGC_W,
+       BGC_H, table);
+    flush();
+    printf("bgdirty %u\n", st[ST_SERVED]);
+    printf("bgsites %u", st[ST_WRITES]);
+    for (i = 0; i < NSITES; ++i)
+        printf(" %u", st[ST_SITES + i]);
+    printf("\n");
+
+    /* the switch, applied at the next frame's end */
+    *ctl = 0;
+    flush();
+    mode0 = st[ST_MODE];
+    *ctl = 2;
+    flush();
+    mode2 = st[ST_MODE];
+    printf("bgctl %u %u %u\n", start, mode0, mode2);
+    return 0;
+}
+
+/* A sprite frame from `seed`: w x h of RLE (runs and skips of 1..20, every
+ * mode), SP_TAIL_N copies of 0x10 0x30..0x3F after it, 64 palette words, and
+ * n work-buffer dwords whose depths are 0x1000 +- 32. */
+static void sprite_inputs(uint32_t seed, int w, int h, uint8_t* shape, uint16_t* pal,
+                          uint32_t* wb0, int n)
+{
+    uint8_t* out = shape;
+    int row, i, k;
+
+    g_seed = seed;
+    for (row = 0; row < h; ++row) {
+        int col = 0;
+        while (col < w) {
+            uint32_t v = rnd();
+            int len = 1 + (int)((v >> 8) % (uint32_t)min_i(w - col, 20));
+            if (v & 1) {
+                *out++ = (uint8_t)len;
+                for (i = 0; i < len; ++i)
+                    *out++ = (uint8_t)rnd();
+            } else {
+                *out++ = (uint8_t)-len;
+            }
+            col += len;
+        }
+    }
+    for (k = 0; k < SP_TAIL_N; ++k) {
+        *out++ = 0x10;
+        for (i = 0; i < 16; ++i)
+            *out++ = (uint8_t)(0x30 + i);
+    }
+    for (i = 0; i < 64; ++i)
+        pal[i] = (uint16_t)rnd();
+    for (i = 0; i < n; ++i) {
+        uint32_t hi = 0x1000u + rnd() % 64u - 32u;
+        uint32_t lo = rnd() & 0xFFFFu;
+        wb0[i] = (hi << 16) | lo;
+    }
+}
+
+/* The sprite hook (version 6): two calls on the same inputs, each from the
+ * initial buffer, the masks rewritten before each (the hook reads them at
+ * every call). */
+static int run_sprite(void* hook)
+{
+    static uint8_t shape[SP_H * 2 * SP_W + 17 * SP_TAIL_N];
+    static uint16_t pal[64];
+    static uint32_t wb0[SP_STRIDE * SP_ROWS], wb[SP_STRIDE * SP_ROWS];
+    SpriteFn sprite = (SpriteFn)hook;
+    uint32_t r;
+
+    sprite_inputs(SP_SEED, SP_W, SP_H, shape, pal, wb0, SP_STRIDE * SP_ROWS);
+
+    /* P1: unclipped, k0 crossing zero, the 565 masks */
+    *(volatile uint16_t*)0x005881CCu = 0xE79Cu;
+    *(volatile uint16_t*)0x005881CEu = 0xF7DEu;
+    memcpy(wb, wb0, sizeof wb);
+    r = sprite(wb, (const int8_t*)shape, pal, SP_STRIDE, SP_X, SP_Y, SP_W, SP_H,
+               0, 0, SP_W, SP_H, 0x1000u, -3);
+    print_ret_hex("sprite_p1", (int)r, (const uint8_t*)wb, sizeof wb);
+
+    /* P3: top, right and bottom clips, the 555 masks */
+    *(volatile uint16_t*)0x005881CCu = 0x739Cu;
+    *(volatile uint16_t*)0x005881CEu = 0x7BDEu;
+    memcpy(wb, wb0, sizeof wb);
+    r = sprite(wb, (const int8_t*)shape, pal, SP_STRIDE, SP_X, SP_Y + 3, SP_W,
+               SP_H, 0, 3, SP_W - 7, SP_H - 4, 0x1000u, 2);
+    print_ret_hex("sprite_p3", (int)r, (const uint8_t*)wb, sizeof wb);
+    return 0;
+}
+
+/* One zoom 0/1 sprite call from the initial buffer, after writing the masks
+ * and the keyline dword; prints "<tag> <ret> <hex of the buffer>". */
+static void sprite01_call(const char* tag, SpriteFn sprite, uint16_t m1, uint16_t m2,
+                          uint32_t key, const uint8_t* shape, const uint16_t* pal,
+                          const uint32_t* wb0, uint32_t* wb, size_t bytes, int clipped)
+{
+    uint32_t r;
+    *(volatile uint16_t*)0x005881CCu = m1;
+    *(volatile uint16_t*)0x005881CEu = m2;
+    *(volatile uint32_t*)VA_KEYLINE = key;
+    memcpy(wb, wb0, bytes);
+    if (!clipped)       /* P1: unclipped, k0 crossing zero */
+        r = sprite(wb, (const int8_t*)shape, pal, S1_STRIDE, S1_X, S1_Y, S1_W, S1_H, 0, 0,
+                   S1_W, S1_H, 0x1000u, -3);
+    else                /* P2: left, top and bottom clips, col1 < w */
+        r = sprite(wb, (const int8_t*)shape, pal, S1_STRIDE, S1_X, S1_Y + 2, S1_W, S1_H, 5,
+                   2, S1_W - 6, S1_H - 1, 0x1000u, 2);
+    print_ret_hex(tag, (int)r, (const uint8_t*)wb, bytes);
+}
+
+/* The zoom 0/1 sprite hooks (version 8): five calls on the same inputs,
+ * each from the initial buffer, the masks and the keyline dword rewritten
+ * before each (the hooks read them at every call). */
+static int run_sprite01(void* hook, void* hook_k)
+{
+    static uint8_t shape[S1_H * 2 * S1_W + 17 * SP_TAIL_N];
+    static uint16_t pal[64];
+    static uint32_t wb0[S1_STRIDE * S1_ROWS], wb[S1_STRIDE * S1_ROWS];
+    SpriteFn plain = (SpriteFn)hook, keyed = (SpriteFn)hook_k;
+
+    sprite_inputs(S1_SEED, S1_W, S1_H, shape, pal, wb0, S1_STRIDE * S1_ROWS);
+    sprite01_call("sprite01_p1", plain, 0xE79Cu, 0xF7DEu, 0, shape, pal, wb0, wb,
+                  sizeof wb, 0);
+    sprite01_call("sprite01_p2", plain, 0x739Cu, 0x7BDEu, 0, shape, pal, wb0, wb,
+                  sizeof wb, 1);
+    sprite01_call("sprite01k_p1", keyed, 0xE79Cu, 0xF7DEu, S1_KEY1, shape, pal, wb0, wb,
+                  sizeof wb, 0);
+    sprite01_call("sprite01k_p1b", keyed, 0x739Cu, 0x7BDEu, S1_KEY2, shape, pal, wb0, wb,
+                  sizeof wb, 0);
+    sprite01_call("sprite01k_p2", keyed, 0x739Cu, 0x7BDEu, S1_KEY2, shape, pal, wb0, wb,
+                  sizeof wb, 1);
+    return 0;
+}
+
+/* The unlit conversions (version 7): the hooks called as the exe's thunks
+ * call them, with the frame's seven values. */
+static int run_unlit(void* convu_hook, void* conv0u_hook)
+{
+    static uint16_t lut[LUT_N];
+    static uint32_t src[1 + UN];                /* [0]: the dword before src */
+    static uint8_t dst[UPITCH * UROWS + 16], dst0[U0PITCH * 2 * U0ROWS + 16];
+    static uint8_t bdst[UBDST];
+    ConvUFn convu = (ConvUFn)convu_hook, conv0u = (ConvUFn)conv0u_hook;
+    const uint32_t* s = src + 1;
+    int i, r, is555, g[8];
+
+    g_seed = UL_SEED;
+    for (i = 0; i < LUT_N; ++i)
+        lut[i] = (uint16_t)rnd();
+    for (i = 0; i < 1 + UN; ++i)
+        src[i] = rnd();
+    for (is555 = 0; is555 < 2; ++is555) {
+        const char* fmt = is555 ? "555" : "565";
+        char tag[32];
+        memset(dst, 0xAB, sizeof dst);
+        r = convu(dst, UPITCH, s, lut, UW, UROWS, (uint32_t)is555);
+        sprintf_s(tag, sizeof tag, "convu_%s", fmt);
+        print_ret_hex(tag, r, dst, sizeof dst);
+        memset(dst0, 0xAB, sizeof dst0);
+        r = conv0u(dst0, U0PITCH, s, lut, U0W, U0ROWS, (uint32_t)is555);
+        sprintf_s(tag, sizeof tag, "conv0u_%s", fmt);
+        print_ret_hex(tag, r, dst0, sizeof dst0);
+        /* over BLR_MIN_PARALLEL_PIXELS: through the DLL's pool, except the
+         * overlapping rows (one thread) */
+        memset(bdst, 0xAB, sizeof bdst);
+        r = convu(bdst, UBIGPITCH, s, lut, UBIGW, UBIGROWS, (uint32_t)is555);
+        sprintf_s(tag, sizeof tag, "bigconvu_%s", fmt);
+        print_fnv(tag, r, bdst, sizeof bdst);
+        memset(bdst, 0xAB, sizeof bdst);
+        r = convu(bdst, UOVPITCH, s, lut, UOVW, UOVROWS, (uint32_t)is555);
+        sprintf_s(tag, sizeof tag, "overconvu_%s", fmt);
+        print_fnv(tag, r, bdst, sizeof bdst);
+        memset(bdst, 0xAB, sizeof bdst);
+        r = conv0u(bdst, UB0PITCH, s, lut, UB0W, UB0ROWS, (uint32_t)is555);
+        sprintf_s(tag, sizeof tag, "bigconv0u_%s", fmt);
+        print_fnv(tag, r, bdst, sizeof bdst);
+    }
+
+    /* every gate broken once: each returns 0 and writes nothing */
+    memset(dst, 0xAB, sizeof dst);
+    memset(dst0, 0xAB, sizeof dst0);
+    g[0] = convu(dst, UPITCH, s, lut, UW - 1, UROWS, 0);          /* odd */
+    g[1] = convu(dst, UPITCH, s, lut, 0, UROWS, 0);
+    g[2] = convu(dst, UPITCH, s, lut, UW, 0, 0);
+    g[3] = convu(dst, UPITCH, s, lut, UW, 0u - 88u, 0);           /* H < 88 */
+    g[4] = conv0u(dst0, U0PITCH, s, lut, 0, U0ROWS, 0);
+    g[5] = conv0u(dst0, U0PITCH, s, lut, U0W, 0, 0);
+    g[6] = conv0u(dst0, 4 * U0W - 1, s, lut, U0W, U0ROWS, 0);     /* pitch */
+    g[7] = conv0u(dst0, U0PITCH, s, lut, U0W, (0u - 88u) >> 1, 0);
+    printf("unlitgates");
+    for (i = 0; i < 8; ++i)
+        printf(" %d", g[i]);
+    printf("\n");
+    printf("unlitgatesclean %d\n", all_bytes(dst, sizeof dst, 0xAB) &&
+                                       all_bytes(dst0, sizeof dst0, 0xAB));
+    return 0;
+}
+
+/* blr_init's slots (version 8) */
+#define NSLOTS 18
+
 static void print_slots(const char* tag, int r, void* const* p, int n)
 {
     int i;
@@ -636,16 +1093,20 @@ static void print_slots(const char* tag, int r, void* const* p, int n)
 
 static int check_dll(const char* dll)
 {
-    static const char* const EXPORTS[11] = {
+    static const char* const EXPORTS[NSLOTS] = {
         "blr_bg_copy", "blr_convert", "blr_bg_flush", "blr_bg1_copy",
         "blr_convert0", "blr_haze", "blr_haze0", "blr_light_stamp2",
-        "blr_light_stamp01", "blr_light_end_frame", "blr_light_sync"};
+        "blr_light_stamp01", "blr_light_end_frame", "blr_light_sync",
+        "blr_bg_dirty", "blr_bg_unmap", "blr_sprite2", "blr_convertu",
+        "blr_convert0u", "blr_sprite01", "blr_sprite01k"};
     HMODULE h = LoadLibraryA(dll);
     InitFn init;
-    /* hooks_out[0..1], flush_out, more_out[0..3], night_out[0..3]: the
-     * exe's slot order */
-    void* s[11];
+    /* hooks_out[0..1], flush_out, more_out[0..3], night_out[0..3],
+     * ground_out[0..1], sprite_out[0], unlit_out[0..1], sprite01_out[0..1]:
+     * the exe's slot order */
+    void* s[NSLOTS];
     void* const sent = (void*)(uintptr_t)0xA5A5A5A5u;
+    void** const bad = (void**)sent;            /* a pointer that would fault */
     int r, i, rc;
     if (!h) {
         printf("error LoadLibraryA %lu\n", GetLastError());
@@ -657,23 +1118,50 @@ static int check_dll(const char* dll)
         return 2;
     }
     /* the declined calls first: a successful blr_init starts the pool */
-    for (i = 0; i < 11; ++i)
+    for (i = 0; i < NSLOTS; ++i)
         s[i] = sent;
-    r = init(3, s, &s[2], &s[3], &s[7]);
-    print_slots("abi3", r, s, 11);
+    r = init(4, s, &s[2], &s[3], &s[7], bad, bad, bad, bad);
+    print_slots("abi4", r, s, NSLOTS);
     printf("\n");
-    r = init(4, s, NULL, &s[3], &s[7]);
-    print_slots("nullflush", r, s, 11);
+    r = init(5, s, &s[2], &s[3], &s[7], &s[11], bad, bad, bad);
+    print_slots("abi5", r, s, NSLOTS);
     printf("\n");
-    r = init(4, s, &s[2], NULL, &s[7]);
-    print_slots("nullmore", r, s, 11);
+    r = init(6, s, &s[2], &s[3], &s[7], &s[11], &s[13], bad, bad);
+    print_slots("abi6", r, s, NSLOTS);
     printf("\n");
-    r = init(4, s, &s[2], &s[3], NULL);
-    print_slots("nullnight", r, s, 11);
+    r = init(7, s, &s[2], &s[3], &s[7], &s[11], &s[13], &s[14], bad);
+    print_slots("abi7", r, s, NSLOTS);
     printf("\n");
-    r = init(4, s, &s[2], &s[3], &s[7]);
-    print_slots("abi4", r, s, 11);
-    for (i = 0; i < 11; ++i)
+    r = init(9, s, &s[2], &s[3], &s[7], &s[11], &s[13], &s[14], &s[16]);
+    print_slots("abi9", r, s, NSLOTS);
+    printf("\n");
+    r = init(8, NULL, &s[2], &s[3], &s[7], &s[11], &s[13], &s[14], &s[16]);
+    print_slots("nullhooks", r, s, NSLOTS);
+    printf("\n");
+    r = init(8, s, NULL, &s[3], &s[7], &s[11], &s[13], &s[14], &s[16]);
+    print_slots("nullflush", r, s, NSLOTS);
+    printf("\n");
+    r = init(8, s, &s[2], NULL, &s[7], &s[11], &s[13], &s[14], &s[16]);
+    print_slots("nullmore", r, s, NSLOTS);
+    printf("\n");
+    r = init(8, s, &s[2], &s[3], NULL, &s[11], &s[13], &s[14], &s[16]);
+    print_slots("nullnight", r, s, NSLOTS);
+    printf("\n");
+    r = init(8, s, &s[2], &s[3], &s[7], NULL, &s[13], &s[14], &s[16]);
+    print_slots("nullground", r, s, NSLOTS);
+    printf("\n");
+    r = init(8, s, &s[2], &s[3], &s[7], &s[11], NULL, &s[14], &s[16]);
+    print_slots("nullsprite", r, s, NSLOTS);
+    printf("\n");
+    r = init(8, s, &s[2], &s[3], &s[7], &s[11], &s[13], NULL, &s[16]);
+    print_slots("nullunlit", r, s, NSLOTS);
+    printf("\n");
+    r = init(8, s, &s[2], &s[3], &s[7], &s[11], &s[13], &s[14], NULL);
+    print_slots("nullsprite01", r, s, NSLOTS);
+    printf("\n");
+    r = init(8, s, &s[2], &s[3], &s[7], &s[11], &s[13], &s[14], &s[16]);
+    print_slots("abi8", r, s, NSLOTS);
+    for (i = 0; i < NSLOTS; ++i)
         printf(" %08x", (unsigned)(uintptr_t)GetProcAddress(h, EXPORTS[i]));
     printf("\n");
     if (r != 1)
@@ -684,7 +1172,19 @@ static int check_dll(const char* dll)
     rc = run_night(h, &s[7]);
     if (rc)
         return rc;
-    return run_late(h, s);
+    rc = run_late(h, s);
+    if (rc)
+        return rc;
+    rc = run_bgcache(h, s);
+    if (rc)
+        return rc;
+    rc = run_sprite(s[13]);
+    if (rc)
+        return rc;
+    rc = run_unlit(s[14], s[15]);
+    if (rc)
+        return rc;
+    return run_sprite01(s[16], s[17]);
 }
 
 int main(int argc, char** argv)

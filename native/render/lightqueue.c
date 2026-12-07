@@ -73,10 +73,67 @@ uint32_t blr_lq_apply_rows(const BlrLightQueue* q, int32_t y0, int32_t y1)
     uint32_t i, refused = 0;
     for (i = 0; i < q->n; ++i) {
         const BlrLightEntry* e = &q->e[i];
+        int64_t f, end;
+        /* Without this a band parses every stamp from its top row down to
+         * y1, those wholly above it included: the lowest band re-walked
+         * nearly the whole queue (render.md, "The wait, explained"). */
+        if (!blr_stamp_rows_span(&e->a, e->kind, &f, &end) || end <= y0 || f >= y1)
+            continue;
         refused += e->kind == BLR_STAMP_Z2 ? blr_stamp2_rows(&e->a, y0, y1)
                                            : blr_stamp01_rows(&e->a, y0, y1);
     }
     return refused;
+}
+
+static int64_t g_split_w[BLR_LQ_SPLIT_MAX_ROWS + 1];
+
+void blr_lq_split(const BlrLightQueue* q, int64_t first, int64_t end, uint32_t n,
+                  int32_t* b)
+{
+    int64_t rows = end - first, tot = 0, cum = 0, run = 0;
+    uint32_t i, k = 1;
+    int32_t r;
+    b[0] = (int32_t)first;
+    b[n] = (int32_t)end;
+    if (rows > 0 && rows <= BLR_LQ_SPLIT_MAX_ROWS) {
+        /* the per-row weights as a difference array, then summed */
+        for (r = 0; r <= (int32_t)rows; ++r)
+            g_split_w[r] = 0;
+        for (i = 0; i < q->n; ++i) {
+            const BlrStampArgs* a = &q->e[i].a;
+            int64_t f, e;
+            int32_t wd = a->col1 < a->w ? a->col1 : a->w;
+            if (wd <= 0 || !blr_stamp_rows_span(a, q->e[i].kind, &f, &e))
+                continue;
+            if (f < first)
+                f = first;
+            if (e > end)
+                e = end;
+            if (f >= e)
+                continue;
+            g_split_w[f - first] += wd;
+            g_split_w[e - first] -= wd;
+        }
+        for (r = 0; r < (int32_t)rows; ++r) {
+            run += g_split_w[r];
+            g_split_w[r] = run;
+            tot += run;
+        }
+        if (tot > 0) {
+            /* cut k after the first row where the running total reaches
+             * k / n of the whole */
+            for (r = 0; r < (int32_t)rows && k < n; ++r) {
+                cum += g_split_w[r];
+                while (k < n && cum * (int64_t)n >= tot * (int64_t)k)
+                    b[k++] = (int32_t)(first + r + 1);
+            }
+            while (k < n)
+                b[k++] = (int32_t)end;
+            return;
+        }
+    }
+    for (k = 1; k < n; ++k)
+        b[k] = (int32_t)(first + rows * (int64_t)k / (int64_t)n);
 }
 
 static void apply_one(const BlrStampArgs* a, uint32_t kind)
@@ -97,17 +154,19 @@ static void apply_sequential(const BlrLightQueue* q)
 
 typedef struct {
     const BlrLightQueue* q;
-    int64_t first;
+    int32_t b[BLR_POOL_MAX_WORKERS + 2];    /* band i: rows [b[i], b[i + 1]) */
     volatile long refused;      /* summed by the bands */
 } LqJob;
 
-static void lq_band(const void* ctx, uint32_t row0, uint32_t row1)
+/* The pool's "rows" here are band indices: one each (blr_lq_flush runs as
+ * many bands as threads), more if the pool clamps. */
+static void lq_band(const void* ctx, uint32_t i0, uint32_t i1)
 {
     LqJob* j = (LqJob*)ctx;
-    uint32_t refused = blr_lq_apply_rows(j->q, (int32_t)(j->first + row0),
-                                         (int32_t)(j->first + row1));
-    if (refused)
-        _InterlockedExchangeAdd(&j->refused, 1);
+    uint32_t i;
+    for (i = i0; i < i1; ++i)
+        if (j->b[i] < j->b[i + 1] && blr_lq_apply_rows(j->q, j->b[i], j->b[i + 1]))
+            _InterlockedExchangeAdd(&j->refused, 1);
 }
 
 uint32_t blr_lq_flush(BlrLightQueue* q, uint32_t nthreads)
@@ -127,9 +186,9 @@ uint32_t blr_lq_flush(BlrLightQueue* q, uint32_t nthreads)
         } else {
             LqJob job;
             job.q = q;
-            job.first = first;
             job.refused = 0;
-            blr_pool_run(lq_band, &job, (uint32_t)(end - first), threads);
+            blr_lq_split(q, first, end, threads, job.b);
+            blr_pool_run(lq_band, &job, threads, threads);
             if (job.refused)
                 apply_sequential(q);    /* a stamp wrote outside its rows */
         }

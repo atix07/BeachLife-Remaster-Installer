@@ -1,5 +1,6 @@
 /* See config.h. */
 #include "config.h"
+#include "bgcache.h"
 
 static int is_space(char c)
 {
@@ -9,6 +10,35 @@ static int is_space(char c)
 static char lower(char c)
 {
     return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+/* A setting's value without its inline comment and surrounding spaces:
+ * [*p, *end). 0 when that is empty (or value is NULL). */
+static int trimmed(const char* value, const char** p, const char** end)
+{
+    const char *a, *b;
+    if (!value)
+        return 0;
+    a = value;
+    while (is_space(*a))
+        ++a;
+    b = a;
+    while (*b && *b != ';')                 /* an inline comment ends it */
+        ++b;
+    while (b > a && is_space(b[-1]))
+        --b;
+    *p = a;
+    *end = b;
+    return b > a;
+}
+
+/* [p, end) equals `word` (lower case) in any case. */
+static int is_word(const char* p, const char* end, const char* word)
+{
+    for (; p < end; ++p, ++word)
+        if (!*word || lower(*p) != *word)
+            return 0;
+    return !*word;
 }
 
 int blr_parse_threads(const char* value, uint32_t logical)
@@ -22,21 +52,10 @@ int blr_parse_threads(const char* value, uint32_t logical)
     if (auto_workers > BLR_MAX_THREADS - 1)
         auto_workers = BLR_MAX_THREADS - 1;
 
-    if (!value)
-        return auto_workers;
-    p = value;
-    while (is_space(*p))
-        ++p;
-    end = p;
-    while (*end && *end != ';')             /* an inline comment ends it */
-        ++end;
-    while (end > p && is_space(end[-1]))
-        --end;
-    if (end == p)
+    if (!trimmed(value, &p, &end))
         return auto_workers;
 
-    if (end - p == 3 && lower(p[0]) == 'o' && lower(p[1]) == 'f' &&
-        lower(p[2]) == 'f')
+    if (is_word(p, end, "off"))
         return -1;
 
     {
@@ -54,6 +73,18 @@ int blr_parse_threads(const char* value, uint32_t logical)
             n = BLR_MAX_THREADS;
         return (int)n - 1;
     }
+}
+
+int blr_parse_bgcache(const char* value)
+{
+    const char *p, *end;
+    if (!trimmed(value, &p, &end))
+        return BLR_BGC_ON;
+    if (is_word(p, end, "off"))
+        return BLR_BGC_OFF;
+    if (is_word(p, end, "verify"))
+        return BLR_BGC_VERIFY;
+    return BLR_BGC_ON;
 }
 
 uint32_t blr_cpu_count(uint64_t mask)
@@ -100,6 +131,11 @@ int blr_zoom0_ok(uint32_t halfw, uint32_t rows, uint32_t pitch)
 {
     return halfw != 0 && rows != 0 && rows <= BLR_MAX_ROWS &&
            (uint64_t)pitch >= 4 * (uint64_t)halfw;
+}
+
+int blr_convu_ok(uint32_t width, uint32_t rows)
+{
+    return width != 0 && (width & 1) == 0 && rows != 0 && rows <= BLR_MAX_ROWS;
 }
 
 uint32_t blr_out_pixels(uint32_t per_row, uint32_t rows)

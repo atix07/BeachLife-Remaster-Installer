@@ -8,8 +8,9 @@ hot software-render passes through it, falling back to its own code.
   real loader, test_windows_resolves_the_new_imports); the loader stub; the
   thunks. Hooks and status live in .data's zero-filled tail;
 - 0x004A09F1 (WinMain: call App::App) -> the loader stub, which loads the DLL,
-  calls blr_init(BLR_ABI = 4, &FAST_HOOK_BG, &FAST_HOOK_FLUSH, FAST_MORE,
-  FAST_NIGHT) and records FAST_STATUS;
+  calls blr_init(BLR_ABI = 8, &FAST_HOOK_BG, &FAST_HOOK_FLUSH, FAST_MORE,
+  FAST_NIGHT, FAST_GROUND, FAST_SPRITE, FAST_UNLIT, FAST_SPRITE01) and
+  records FAST_STATUS;
 - 0x0040C503 (call 0x00401350, the zoom-2 background copy) and 0x0040C533
   (call 0x00401550, the zoom 0/1 copy) -> thunks that jump to their hook
   (which queues the call), or to the original when there is none;
@@ -30,10 +31,30 @@ hot software-render passes through it, falling back to its own code.
   order-dependent writers (0x0040895E -> 0x004087B0, 0x0045F69A -> 0x00408CE0)
   and the world draw's last call (0x0043C9D2 -> 0x0043A160) -> thunks that
   call the light sync / end-of-frame flush, if any, with every register and
-  the flags kept, then jump to the original target.
+  the flags kept, then jump to the original target;
+- interface version 5, the zoom-2 background cache: the thirteen calls of
+  the functions that write ground-tile pixels and the three calls of the
+  unmap function 0x0049EF40 -> frame thunks (one per target) that call the
+  dirty / unmap hook, if any, with a pointer to the saved frame (pushad's
+  registers, the flags, the call's return address and its arguments), then
+  jump to the original target with every register and the flags kept;
+- interface version 6, the zoom-2 sprite port: the one call of the sprite
+  blitter (0x004089B9 -> 0x00405B20) -> a thunk that jumps to the hook
+  (blr_sprite2, which draws at once), or to the original when there is none;
+- interface version 7, the LightEffects-off conversions: 0x00410538 (zoom
+  1/2, in 0x004104D0) and 0x0040F8F7 (zoom 0, inline in 0x0040F820) -> V3
+  thunks (as the zoom-0 lit conversion's) calling blr_convertu /
+  blr_convert0u with seven arguments (the thunk pops 4 * len(args));
+- interface version 8, the zoom 0/1 sprite port: the one call of each zoom
+  0/1 blitter (0x00408A5F -> 0x00403F60, 0x00408A10 -> 0x00402880, the
+  keyline one) -> copy thunks that jump to their hook (blr_sprite01 /
+  blr_sprite01k, which draw at once), or to the original when there is none.
 
 docs/superpowers/specs/2026-12-06-fast-render-design.md, "Hooks", "Phase 2:
-batching the background tiles" and "Phase 3".
+batching the background tiles" and "Phase 3";
+docs/superpowers/specs/2026-12-06-background-cache-design.md;
+docs/superpowers/specs/2026-12-06-sprite-bands-research.md, sections 5.1
+and 9; docs/superpowers/plans/2026-12-07-sprite01-port.md.
 """
 import random
 import shutil
@@ -78,8 +99,17 @@ V3 = {
     "haze": (0x00410753, "837e4401894df80f85e2000000", 0x00410760, 0x00410842,
              0x0041091F),
     "haze0": (0x00410206, "837e44010f852e010000", 0x00410210, 0x0041033E, 0x0041046D),
+    # interface version 7, the LightEffects-off conversions (read from the
+    # pristine exe, docs/superpowers/plans/2026-12-07-unlit-conversion.md,
+    # "As read"): zoom 1/2 in 0x004104D0, zoom 0 inline in 0x0040F820
+    "convu": (0x00410538, "837e44010f85a1000000", 0x00410542, 0x004105E3, 0x0041067F),
+    "conv0u": (0x0040F8F7, "837e44010f8504010000", 0x0040F901, 0x0040FA05, 0x0040FB0C),
 }
 V3_KINDS = list(V3)
+UNLIT_KINDS = ["convu", "conv0u"]
+# .fastr: the unlit thunks after the sprite thunk, 0x80 apart as the other V3
+# thunks
+UNLIT_OFF = {"convu": 0x990, "conv0u": 0xA10}
 # interface version 4, the night lights: (site, its pristine call, the
 # call's target), read from the pristine exe (task 18's verified call scan:
 # no other reference to any of the five targets, no jump, no pointer)
@@ -96,7 +126,57 @@ NIGHT = {
 NIGHT_KINDS = list(NIGHT)
 STAMP_KINDS = [k for k in NIGHT_KINDS if k.startswith("stamp")]
 LIGHT_KINDS = ["sync_sprite", "sync_bld", "light_end"]
-KINDS = ["loader", "bg", "conv", "flush", "bg1", *V3_KINDS, *NIGHT_KINDS]
+# interface version 5, the zoom-2 background cache: (site, its pristine call,
+# the call's target, its slot), read from the pristine exe (the design's
+# verified call scan: no other call or jump to any of the eleven targets, no
+# absolute reference). The dirty rows are in blr_bg_dirty's site order
+# (DIRTY_RETS), then the three unmaps.
+GROUND = {
+    "bake_scenery": (0x0041445C, "e80f000000", 0x00414470, "FAST_HOOK_DIRTY"),
+    "bake_obj_a": (0x004151E1, "e80af5ffff", 0x004146F0, "FAST_HOOK_DIRTY"),
+    "bake_obj_b": (0x004151F2, "e819000000", 0x00415210, "FAST_HOOK_DIRTY"),
+    "bake_load_a": (0x00414BFE, "e80d000000", 0x00414C10, "FAST_HOOK_DIRTY"),
+    "bake_bld_a": (0x0041587E, "e80d000000", 0x00415890, "FAST_HOOK_DIRTY"),
+    "bake_bld_b": (0x0041585C, "e8df030000", 0x00415C40, "FAST_HOOK_DIRTY"),
+    "bake_load_b1": (0x004324DF, "e87c3bfeff", 0x00416060, "FAST_HOOK_DIRTY"),
+    "bake_load_b2": (0x0043254D, "e80e3bfeff", 0x00416060, "FAST_HOOK_DIRTY"),
+    "bake_load_b3": (0x00432586, "e8d53afeff", 0x00416060, "FAST_HOOK_DIRTY"),
+    "bake_load_b4": (0x004325FD, "e85e3afeff", 0x00416060, "FAST_HOOK_DIRTY"),
+    "restore_load": (0x0041A11E, "e80d000000", 0x0041A130, "FAST_HOOK_DIRTY"),
+    "restore_tile": (0x00418AE8, "e863120000", 0x00419D50, "FAST_HOOK_DIRTY"),
+    "restore_rect": (0x0041F2AA, "e8f1abffff", 0x00419EA0, "FAST_HOOK_DIRTY"),
+    "unmap_a": (0x0041A712, "e829480800", 0x0049EF40, "FAST_HOOK_UNMAP"),
+    "unmap_b": (0x0041AC8F, "e8ac420800", 0x0049EF40, "FAST_HOOK_UNMAP"),
+    "unmap_c": (0x0041B642, "e8f9380800", 0x0049EF40, "FAST_HOOK_UNMAP"),
+}
+GROUND_KINDS = list(GROUND)
+DIRTY_KINDS = [k for k in GROUND_KINDS if GROUND[k][3] == "FAST_HOOK_DIRTY"]
+# one frame thunk per target, 0x20 apart from .fastr+0x820, in the table's order
+GROUND_TARGETS = list(dict.fromkeys(v[2] for v in GROUND.values()))
+GROUND_OFF = {k: 0x820 + 0x20 * GROUND_TARGETS.index(v[2]) for k, v in GROUND.items()}
+GROUND_THUNKS = [next(k for k in GROUND_KINDS if GROUND[k][2] == t) for t in GROUND_TARGETS]
+# interface version 6, the zoom-2 sprite port: the blitter's one call (the
+# research's verified scan: no other e8 / e9 / jcc rel32 to it, no absolute
+# reference); the caller pops the 14 arguments (add esp,0x38 at the return)
+SPRITE_SITE, SPRITE2, SPRITE_RET = 0x004089B9, 0x00405B20, 0x004089BE
+SPRITE_ORIG = "e862d1ffff"
+SPRITE_OFF = 0x980                      # .fastr: after the eleven frame thunks
+SPRITE_THUNK_SIZE = 16                  # build_fast_copy_thunk's
+# interface version 8, the zoom 0/1 sprite port: each blitter's one call, both
+# in the same dispatcher 0x00408910 (the plan's verified scan: no other e8 /
+# e9 / jcc rel32 to either, no absolute reference), the caller popping the 14
+# arguments (add esp,0x38 at the return). (site, its pristine call, the
+# target, the return address, the slot, the thunk's .fastr offset: after the
+# unlit thunks' 0x80 rooms, which end at +0xA8F)
+SPRITE01 = {
+    "sprite01": (0x00408A5F, "e8fcb4ffff", 0x00403F60, 0x00408A64,
+                 "FAST_HOOK_SPRITE01", 0xA90),
+    "sprite01k": (0x00408A10, "e86b9effff", 0x00402880, 0x00408A15,
+                  "FAST_HOOK_SPRITE01K", 0xAA0),
+}
+SPRITE01_KINDS = list(SPRITE01)
+KINDS = ["loader", "bg", "conv", "flush", "bg1", *V3_KINDS, *NIGHT_KINDS, *GROUND_KINDS,
+         "sprite2", *SPRITE01_KINDS]
 # each night site's slot, and its thunk's offset in .fastr (the two calls of
 # one stamp share a thunk)
 NIGHT_SLOT = {"stamp2_light": "FAST_HOOK_STAMP2", "stamp2_bld": "FAST_HOOK_STAMP2",
@@ -109,9 +189,11 @@ NIGHT_OFF = {"stamp2_light": "FAST_STAMP2_OFF", "stamp2_bld": "FAST_STAMP2_OFF",
              "light_end": "FAST_LIGHT_END_OFF"}
 SENT_NIGHT = (0xB1A00008, 0xB1A00009, 0xB1A0000A, 0xB1A0000B)
 V3_SLOT = {"conv0": "FAST_HOOK_CONV0", "haze": "FAST_HOOK_HAZE",
-           "haze0": "FAST_HOOK_HAZE0"}
+           "haze0": "FAST_HOOK_HAZE0", "convu": "FAST_HOOK_CONVU",
+           "conv0u": "FAST_HOOK_CONV0U"}
 V3_OFF = {"conv0": "FAST_CONV0_OFF", "haze": "FAST_HAZE_OFF",
-          "haze0": "FAST_HAZE0_OFF"}
+          "haze0": "FAST_HAZE0_OFF", "convu": "FAST_CONVU_OFF",
+          "conv0u": "FAST_CONV0U_OFF"}
 
 
 def build(tmp_path, argv):
@@ -170,9 +252,15 @@ def test_sites_hold_pristine_bytes_and_are_unclaimed(pristine, full):
             0x00C533: "e81850ffff"}
     want.update({site - 0x400000: orig for site, orig, *_ in V3.values()})
     want.update({site - 0x400000: orig for site, orig, _ in NIGHT.values()})
+    want.update({site - 0x400000: orig for site, orig, *_ in GROUND.values()})
+    want[SPRITE_SITE - 0x400000] = SPRITE_ORIG
+    want.update({site - 0x400000: orig for site, orig, *_ in SPRITE01.values()})
     assert {o: b.hex() for o, b, _ in pb.FAST_SITES} == want
-    # each night site is a call of its target (rel32 from the next instruction)
-    for site, orig, target in NIGHT.values():
+    # each night, ground and sprite site is a call of its target (rel32 from
+    # the next instruction)
+    for site, orig, target, *_ in (*NIGHT.values(), *GROUND.values(),
+                                   (SPRITE_SITE, SPRITE_ORIG, SPRITE2),
+                                   *SPRITE01.values()):
         b = bytes.fromhex(orig)
         assert b[0] == 0xE8 and site + 5 + struct.unpack("<i", b[1:])[0] == target
     # every conversion's loops end at an rdtsc, the thunk's resume point
@@ -258,7 +346,8 @@ def test_refuses_an_iat_past_the_mapped_rdata(pristine):
 def test_state_block_is_free(pristine, full):
     data = bytearray(pristine)
     tail_va, tail_len = pb.data_tail_padding(data)
-    lo, hi = pb.FAST_STATE_VA, pb.FAST_STATE_VA + 0x40
+    lo, hi = pb.FAST_STATE_VA, pb.FAST_STATE_VA + 0x4C
+    assert pb.FAST_STATE_SIZE == 0x4C
     assert tail_va <= lo and hi <= tail_va + tail_len
     assert pb.wide_state_va(data) + pb.ST_SIZE <= lo
     assert hi <= pb.RADAR_TIER_STATE
@@ -267,14 +356,30 @@ def test_state_block_is_free(pristine, full):
     # interface version 3: more_out is the block's head, four slots
     assert (pb.FAST_MORE, pb.FAST_HOOK_BG1, pb.FAST_HOOK_CONV0, pb.FAST_HOOK_HAZE,
             pb.FAST_HOOK_HAZE0) == (lo, lo, lo + 4, lo + 8, lo + 0xC)
-    # interface version 4: night_out, four slots after the flush's; +0x10..+0x17
-    # and +0x38..+0x3F stay unused
+    # interface version 4: night_out, four slots after the flush's
     assert (pb.FAST_NIGHT, pb.FAST_HOOK_STAMP2, pb.FAST_HOOK_STAMP01,
             pb.FAST_HOOK_LIGHT_END, pb.FAST_HOOK_LIGHT_SYNC) == \
         (lo + 0x28, lo + 0x28, lo + 0x2C, lo + 0x30, lo + 0x34)
-    assert len(pb.FAST_SLOTS) == len(set(pb.FAST_SLOTS)) == 11
+    # interface version 5: ground_out, the two slots at +0x10
+    assert (pb.FAST_GROUND, pb.FAST_HOOK_DIRTY, pb.FAST_HOOK_UNMAP) == \
+        (lo + 0x10, lo + 0x10, lo + 0x14)
+    # interface version 6: sprite_out, the reserved +0x38
+    assert (pb.FAST_SPRITE, pb.FAST_HOOK_SPRITE2) == (lo + 0x38, lo + 0x38) == \
+        (0x0060BF38, 0x0060BF38)
+    # interface version 7: unlit_out, the reserved +0x3C and the new +0x40
+    assert (pb.FAST_UNLIT, pb.FAST_HOOK_CONVU, pb.FAST_HOOK_CONV0U) == \
+        (lo + 0x3C, lo + 0x3C, lo + 0x40) == (0x0060BF3C, 0x0060BF3C, 0x0060BF40)
+    # interface version 8: sprite01_out, +0x44 and +0x48; the block now ends
+    # at 0x0060BF4B, below --hud-scale's 0x0060BFB0
+    assert (pb.FAST_SPRITE01, pb.FAST_HOOK_SPRITE01, pb.FAST_HOOK_SPRITE01K) == \
+        (lo + 0x44, lo + 0x44, lo + 0x48) == (0x0060BF44, 0x0060BF44, 0x0060BF48)
+    assert hi - 1 == 0x0060BF4B
+    assert len(pb.FAST_SLOTS) == len(set(pb.FAST_SLOTS)) == 18
+    assert pb.FAST_SLOTS[-5:] == (pb.FAST_HOOK_SPRITE2, pb.FAST_HOOK_CONVU,
+                                  pb.FAST_HOOK_CONV0U, pb.FAST_HOOK_SPRITE01,
+                                  pb.FAST_HOOK_SPRITE01K)   # appended last
     used = {va for s in pb.FAST_SLOTS + (pb.FAST_STATUS,) for va in range(s, s + 4)}
-    assert not used & (set(range(lo + 0x10, lo + 0x18)) | set(range(lo + 0x38, hi)))
+    assert used == set(range(lo, hi))
     for img in (pristine, full):
         for va in range(lo, hi):
             assert struct.pack("<I", va) not in img, hex(va)
@@ -332,6 +437,14 @@ def test_byte_diff_is_only_the_intended_ranges(request, which):
     assert diff
     for lo, hi in diff:
         assert set(range(lo, hi)) <= ok, (hex(lo), hex(hi))
+    # the sixteen ground sites are among them, each a changed call (its
+    # opcode kept, its rel32 retargeted), and nothing around them moved
+    changed = {o for lo, hi in diff for o in range(lo, hi)}
+    for site, orig, *_ in GROUND.values():
+        off = site - 0x400000
+        assert before[off:off + 5].hex() == orig and data[off] == 0xE8
+        assert changed & set(range(off + 1, off + 5)), hex(site)
+        assert not changed & {off - 1, off + 5}, hex(site)
     sec = _section(data, pb.FAST_SECTION_NAME)
     assert sec[0] == len(before) and sec[2] == pb.FAST_SECTION_SIZE
     hdr = data[slot:slot + 40]
@@ -455,35 +568,43 @@ def test_windows_resolves_the_new_imports(loadcheck, patched_exe):
         assert int(slot, 16) == int(real, 16) != 0, name
 
 
-def _dll_run(loadcheck, folder, threads):
+def _dll_run(loadcheck, folder, threads, extra=""):
     """loadcheck's dll mode, run from `folder` beside a BeachLifeRender.ini
-    with Threads=`threads` (the DLL reads it beside the process's exe)."""
+    with Threads=`threads` and the lines `extra` (the DLL reads it beside the
+    process's exe)."""
     folder.mkdir()
     exe = folder / "loadcheck.exe"
     shutil.copy2(loadcheck, exe)
     (folder / "BeachLifeRender.ini").write_text(
-        f"[Render]\r\nThreads={threads}\r\n", encoding="ascii")
+        f"[Render]\r\nThreads={threads}\r\n{extra}", encoding="ascii")
     rc, lines, err = _run(exe, "dll", DLL_PATH, cwd=folder)
     assert rc == 0, (lines, err)
     return {line.split()[0]: line.split()[1:] for line in lines}
 
 
-# hooks[0], hooks[1], flush, more[0..3], night[0..3]
-SLOTS_UNTOUCHED = ["a5a5a5a5"] * 11
-DECLINED = ("abi3", "nullflush", "nullmore", "nullnight")
+# hooks[0], hooks[1], flush, more[0..3], night[0..3], ground[0..1], sprite[0],
+# unlit[0..1], sprite01[0..1]
+NSLOTS = 18
+SLOTS_UNTOUCHED = ["a5a5a5a5"] * NSLOTS
+DECLINED = ("abi4", "abi5", "abi6", "abi7", "abi9", "nullhooks", "nullflush", "nullmore",
+            "nullnight", "nullground", "nullsprite", "nullunlit", "nullsprite01")
 
 
 def test_dll_declines_other_abi_and_threads_off(loadcheck, tmp_path):
-    """blr_init declines ABI 3 (a phase-3a exe, which passes four pointers:
-    the ABI is checked first, so the fifth is never read), a NULL flush_out,
-    more_out or night_out, and (here) Threads=off, each time leaving the
-    eleven slots as they were: the exe's stub then clears them itself
-    (test_loader_failure_clears_all_slots)."""
+    """blr_init declines ABI 4, 5, 6 and 7 (a version-4 / 5 / 6 / 7 exe,
+    which passes five / six / seven / eight pointers: the ABI is checked
+    first, so the missing ones are never read; loadcheck passes pointers
+    that would fault) and 9, a NULL hooks_out, flush_out, more_out,
+    night_out, ground_out, sprite_out, unlit_out or sprite01_out, and (here)
+    Threads=off, each time leaving the eighteen slots as they were: the
+    exe's stub then clears them itself (test_loader_failure_clears_all_slots)."""
     out = _dll_run(loadcheck, tmp_path / "off", "off")
     for tag in DECLINED:
         assert out[tag] == ["0", *SLOTS_UNTOUCHED], tag
-    assert out["abi4"][:12] == ["0", *SLOTS_UNTOUCHED]
-    assert "bg" not in out and "night" not in out
+    assert out["abi8"][:1 + NSLOTS] == ["0", *SLOTS_UNTOUCHED]
+    assert "bg" not in out and "night" not in out and "bgcache" not in out
+    assert "sprite_p1" not in out and "convu_565" not in out
+    assert "sprite01_p1" not in out
 
 
 class _XorShift:
@@ -536,11 +657,11 @@ def test_dll_hooks_match_the_test_library(loadcheck, tmp_path, render_lib):
     out = _dll_run(loadcheck, tmp_path / "eight", "8")
     for tag in DECLINED:
         assert out[tag] == ["0", *SLOTS_UNTOUCHED], tag
-    ret, *slots = out["abi4"][:12]
-    exports = out["abi4"][12:]
-    assert ret == "1" and slots == exports and len(exports) == 11
+    ret, *slots = out["abi8"][:1 + NSLOTS]
+    exports = out["abi8"][1 + NSLOTS:]
+    assert ret == "1" and slots == exports and len(exports) == NSLOTS
     assert all(int(v, 16) for v in exports)
-    assert len(set(exports)) == 11
+    assert len(set(exports)) == NSLOTS
     # the background hooks only queue: the destination is untouched until
     # the flush, and a second flush (of the empty queue) changes nothing
     assert out["bgqueued"] == ["1"]
@@ -706,7 +827,7 @@ def test_dll_night_hooks_match_the_test_library(loadcheck, tmp_path, render_lib)
     lm0, ops, pixels = _night_frame()
     assert min(pixels) > 65536
     out = _dll_run(loadcheck, tmp_path / "night", "8")
-    assert out["abi4"][0] == "1"
+    assert out["abi8"][0] == "1"
     assert out["nightqueued"] == ["1"]
     want, stats, parallel = render_lib.light_run(lm0, LQ_MARGIN, ops, 8)
     assert want != lm0
@@ -736,7 +857,7 @@ def test_dll_light_readers_apply_late_stamps(loadcheck, tmp_path, render_lib):
     flush and the pass; the light map is that map; and the end-of-frame
     flush that follows publishes (queued, 0, 0, late_applied = queued)."""
     out = _dll_run(loadcheck, tmp_path / "late", "8")
-    assert out["abi4"][0] == "1"
+    assert out["abi8"][0] == "1"
     rnd = _XorShift(LQ_SEED)
     lm0, shapes = _night_inputs(rnd)
     seg, pixels = _night_segment(rnd, shapes)
@@ -763,6 +884,243 @@ def test_dll_light_readers_apply_late_stamps(loadcheck, tmp_path, render_lib):
 
     assert out["late_haze0"] == ["0", _fnv(lm)]
     assert out["late_haze0_stats"] == late
+
+
+# loadcheck.c's run_bgcache: one tile in a mapped 64 KB view (and the same
+# pixels in an aligned private buffer, never served), a tinted zoom-2 copy of
+# part of it, and the hooks' saved frames
+BGC_SEED = 0x2545F491
+BGC_SX, BGC_SY, BGC_W, BGC_H, BGC_DX, BGC_DY = 2, 4, 60, 40, 2, 2
+BGC_DSTRIDE, BGC_DROWS = 32, 22
+# the dirty hook's sites: the return addresses (call site + 5) in site order
+DIRTY_RETS = (0x00414461, 0x004151E6, 0x004151F7, 0x00414C03, 0x00415883,
+              0x00415861, 0x004324E4, 0x00432552, 0x0043258B, 0x00432602,
+              0x0041A123, 0x00418AED, 0x0041F2AF)
+
+
+def _bgcache_want(render_lib):
+    """loadcheck.c's run_bgcache inputs, regenerated: the destination the
+    original makes of the call (the x64 library's blr_bg_rows path)."""
+    rnd = _XorShift(BGC_SEED)
+    quart, half, t1a, t1c = rnd() & 0xFFFF, rnd() & 0xFFFF, rnd() & 0xFFFF, rnd()
+    colours = (half, quart, t1c, t1c >> 16, t1a)
+    tile = rnd.dwords(128 * 128)
+    table = bytes(rnd() & 1 for _ in range(128 * 128))     # the sea's modes
+    dst0 = bytes([FILL]) * (4 * BGC_DSTRIDE * BGC_DROWS)
+    want = render_lib.bg(tile, 128, dst0, BGC_DSTRIDE, BGC_SX, BGC_SY, BGC_DX,
+                         BGC_DY, BGC_W, BGC_H, table, colours)
+    assert want != dst0
+    return want
+
+
+def test_dll_background_cache_serves_and_drops(loadcheck, tmp_path, render_lib):
+    """The real DLL's background cache, through its hooks and DATA exports
+    (no BackgroundCache line: the default, on). The same zoom-2 copy call in
+    two frames: the first builds the tile's block, the second is served from
+    it; both write what the original writes. The same pixels in an aligned
+    private buffer (not a view, as a --wide-zoom fill tile) are never given a
+    block and write the same. The unmap hook (the tile in its
+    frame's first stack argument) drops the block. A call queued before the
+    dirty hook runs before it (the destination is written when the hook
+    returns). After the dirty hook the cache serves nothing (the cool-down);
+    each of the thirteen sites' return addresses counts in its own slot and
+    an unknown one only in `writes`. blr_bg_cache_ctl starts as the INI's
+    mode and a write to it is applied at the next frame's end."""
+    want = _bgcache_want(render_lib)
+    out = _dll_run(loadcheck, tmp_path / "bgc", "8")
+    assert out["abi8"][0] == "1"
+    assert out["bgcache"] == ["1", want.hex()]
+    assert out["bgbuilt"] == ["1", "0"]
+    assert out["bgprivate"] == ["0", "0", "0", "1"]
+    assert out["bgunmap"] == ["0", "1"]
+    assert out["bgdirtyflush"] == ["1"]
+    assert out["bgdirty"] == ["0"]
+    assert out["bgsites"] == [str(len(DIRTY_RETS) + 1)] + ["1"] * len(DIRTY_RETS)
+    assert out["bgctl"] == ["1", "0", "2"]
+
+
+def test_dll_background_cache_off_in_ini(loadcheck, tmp_path, render_lib):
+    """BackgroundCache=off: the same frames run today's path (nothing built
+    or served, the same pixels); the hooks still count; the switch starts at
+    0 and can still turn the cache on."""
+    want = _bgcache_want(render_lib)
+    out = _dll_run(loadcheck, tmp_path / "bgcoff", "8",
+                   "BackgroundCache=off ; for a test\r\n")
+    assert out["abi8"][0] == "1"
+    assert out["bgcache"] == ["0", want.hex()]
+    assert out["bgbuilt"] == ["0", "0"]
+    assert out["bgprivate"] == ["0", "0", "0", "1"]
+    assert out["bgunmap"] == ["0", "1"]
+    assert out["bgdirtyflush"] == ["1"]
+    assert out["bgdirty"] == ["0"]
+    assert out["bgsites"] == [str(len(DIRTY_RETS) + 1)] + ["1"] * len(DIRTY_RETS)
+    assert out["bgctl"] == ["0", "0", "2"]
+
+
+# loadcheck.c's run_sprite: one RLE frame (every mode), a palette and a work
+# buffer whose depths sit around the sprite's, then two calls of the sprite
+# hook (interface version 6), each from the same buffer
+SP_SEED = 0x6C8E9CF5
+SP_W, SP_H = 40, 30
+SP_STRIDE, SP_ROWS = 48, 24
+SP_X, SP_Y = 7, 5
+SP_TAIL = (bytes([0x10]) + bytes(range(0x30, 0x40))) * 8
+SP_M565, SP_M555 = (0xE79C, 0xF7DE), (0x739C, 0x7BDE)
+# (stride, x, y, w, h, col0, row0, col1, row1, depth, k0): P1 (unclipped, k0
+# crossing zero), then P3 (top, right and bottom clips)
+SP_P1 = (SP_STRIDE, SP_X, SP_Y, SP_W, SP_H, 0, 0, SP_W, SP_H, 0x1000, -3)
+SP_P3 = (SP_STRIDE, SP_X, SP_Y + 3, SP_W, SP_H, 0, 3, SP_W - 7, SP_H - 4, 0x1000, 2)
+
+
+def _sprite_inputs(seed=SP_SEED, w=SP_W, h=SP_H, dwords=SP_STRIDE * SP_ROWS):
+    """loadcheck.c's sprite_inputs, regenerated: (shape, palette, wb0). The
+    defaults are run_sprite's; run_sprite01 passes its own."""
+    rnd = _XorShift(seed)
+    shape = bytearray()
+    for _ in range(h):
+        col = 0
+        while col < w:
+            r = rnd()
+            n = 1 + (r >> 8) % min(w - col, 20)
+            if r & 1:
+                shape.append(n)
+                shape += bytes(rnd() & 0xFF for _ in range(n))
+            else:
+                shape.append(-n & 0xFF)
+            col += n
+    shape = bytes(shape) + SP_TAIL
+    pal = struct.pack("<64H", *(rnd() & 0xFFFF for _ in range(64)))
+    words = []
+    for _ in range(dwords):
+        hi = (0x1000 + rnd() % 64 - 32) & 0xFFFF
+        words.append((hi << 16) | (rnd() & 0xFFFF))
+    return shape, pal, struct.pack(f"<{len(words)}I", *words)
+
+
+def test_dll_sprite_hook_matches_the_kernel(loadcheck, tmp_path, render_lib):
+    """The real 32-bit DLL's sprite hook (sprite_out[0], blr_sprite2), called
+    with 0x00405B20's 14 cdecl arguments as the exe's thunk calls it, draws
+    at once (no queue, no flush) exactly what the x64 library's kernel draws
+    (itself checked against the pristine bytes in test_render_kernels), and
+    returns the kernel's value (P1: h). The masks are read at each call from
+    0x005881CC / 0x005881CE: loadcheck writes the 565 pair before the P1
+    call and the 555 pair before the P3 call, and the P3 result differs
+    between the two pairs, so a hook reading them once would fail."""
+    shape, pal, wb0 = _sprite_inputs()
+    want1, rets1 = render_lib.sprite2(wb0, 0, [(shape, pal, SP_P1)], *SP_M565)
+    want3, rets3 = render_lib.sprite2(wb0, 0, [(shape, pal, SP_P3)], *SP_M555)
+    stale3, _ = render_lib.sprite2(wb0, 0, [(shape, pal, SP_P3)], *SP_M565)
+    assert want1 != wb0 and want3 != wb0 and stale3 != want3
+    assert rets1 == [SP_H] and rets3 == [0]
+    out = _dll_run(loadcheck, tmp_path / "sprite", "8")
+    assert out["abi8"][0] == "1"
+    assert out["sprite_p1"] == [str(SP_H), want1.hex()]
+    assert out["sprite_p3"] == ["0", want3.hex()]
+
+
+# loadcheck.c's run_sprite01: the zoom 0/1 sprite hooks (interface version 8,
+# sprite01_out[0] blr_sprite01, [1] blr_sprite01k) on one frame, a palette
+# and a 1:1 work buffer, each call from the same buffer, the masks and the
+# keyline dword (0x005881D4) rewritten between calls
+S1_SEED = 0x2F6B3A1D
+S1_W, S1_H = 40, 30
+S1_STRIDE, S1_ROWS = 48, 40
+S1_X, S1_Y = 4, 5
+S1_KEY1, S1_KEY2 = 0xA5A5FFFF, 0x5A5A7FFF       # junk high words
+# (stride, x, y, w, h, col0, row0, col1, row1, depth, k0): P1 (unclipped, k0
+# crossing zero), P2 (left, top and bottom clips, col1 < w)
+S1_P1 = (S1_STRIDE, S1_X, S1_Y, S1_W, S1_H, 0, 0, S1_W, S1_H, 0x1000, -3)
+S1_P2 = (S1_STRIDE, S1_X, S1_Y + 2, S1_W, S1_H, 5, 2, S1_W - 6, S1_H - 1, 0x1000, 2)
+
+
+def test_dll_sprite01_hooks_match_the_kernels(loadcheck, tmp_path, render_lib):
+    """The real 32-bit DLL's zoom 0/1 sprite hooks (sprite01_out[0]
+    blr_sprite01, [1] blr_sprite01k), called with the 14 cdecl arguments as
+    the exe's thunks call them, draw at once exactly what the x64 library's
+    kernels draw (themselves checked against the pristine bytes in
+    test_render_kernels) and return their value. Between calls loadcheck
+    rewrites the masks (0x005881CC / 0x005881CE) and the keyline dword
+    (0x005881D4); each changed value changes the result, so a hook that
+    cached one would fail. The keyline is the dword's low word only."""
+    shape, pal, wb0 = _sprite_inputs(S1_SEED, S1_W, S1_H, S1_STRIDE * S1_ROWS)
+
+    def plain(args, masks):
+        buf, rets = render_lib.sprite01(wb0, 0, [(shape, pal, args)], *masks)
+        assert rets == [0]
+        return buf
+
+    def keyed(args, masks, key):
+        buf, rets = render_lib.sprite01k(wb0, 0, [(shape, pal, args)], *masks, key)
+        assert rets == [0]
+        return buf
+
+    p1 = plain(S1_P1, SP_M565)
+    p2 = plain(S1_P2, SP_M555)
+    k1 = keyed(S1_P1, SP_M565, S1_KEY1)
+    k1b = keyed(S1_P1, SP_M555, S1_KEY2)
+    k2 = keyed(S1_P2, SP_M555, S1_KEY2)
+    assert len({wb0, p1, p2, k1, k1b, k2}) == 6
+    assert plain(S1_P2, SP_M565) != p2                         # the masks, per call
+    assert keyed(S1_P1, SP_M555, S1_KEY1) != k1b               # the keyline, per call
+    assert keyed(S1_P1, SP_M565, S1_KEY2) != k1b
+    for buf, key in ((k1, S1_KEY1), (k1b, S1_KEY2)):
+        words = struct.unpack(f"<{len(buf) // 4}I", buf)
+        assert words.count(key & 0xFFFF) > 0 and key not in words
+    out = _dll_run(loadcheck, tmp_path / "sprite01", "8")
+    assert out["abi8"][0] == "1"
+    assert out["sprite01_p1"] == ["0", p1.hex()]
+    assert out["sprite01_p2"] == ["0", p2.hex()]
+    assert out["sprite01k_p1"] == ["0", k1.hex()]
+    assert out["sprite01k_p1b"] == ["0", k1b.hex()]
+    assert out["sprite01k_p2"] == ["0", k2.hex()]
+
+
+# loadcheck.c's run_unlit: the two LightEffects-off conversions (interface
+# version 7, unlit_out[0] blr_convertu, [1] blr_convert0u)
+UL_SEED = 0x51ED270B
+UW, UROWS, UPITCH = 24, 5, 2 * 24 + 8
+U0W, U0ROWS, U0PITCH = 9, 4, 4 * 9 + 8
+UBIGW, UBIGROWS, UBIGPITCH = 512, 130, 2 * 512 + 4
+UOVW, UOVROWS, UOVPITCH = 256, 260, 2 * 256 - 2         # overlapping rows
+UB0W, UB0ROWS, UB0PITCH = 200, 170, 4 * 200 + 8
+UN = 2 * UB0W * UB0ROWS                                 # the largest pass's pixels
+
+
+def test_dll_unlit_hooks_match_the_test_library(loadcheck, tmp_path, render_lib):
+    """The real 32-bit DLL's unlit hooks, called with the arguments the exe's
+    thunks pass (dst, pitch, src, lut, width or halfW, rows, is555), at
+    Threads=8, against the x64 library's kernels (themselves checked against
+    the pristine loops in test_render_kernels): small passes, passes over
+    BLR_MIN_PARALLEL_PIXELS (through the pool), the zoom 1/2 pass with
+    overlapping rows (one thread, as blr_convert), and every gate: each
+    failing call returns 0 and writes nothing, so the thunk runs the
+    original."""
+    assert UBIGW * UBIGROWS > 65536 and 4 * UB0W * UB0ROWS > 65536
+    assert UOVW * UOVROWS > 65536
+    rnd = _XorShift(UL_SEED)
+    lut = struct.pack("<32768H", *(rnd() & 0xFFFF for _ in range(32768)))
+    words = rnd.dwords(1 + UN)
+    prev, src = struct.unpack_from("<I", words)[0], words[4:]
+    out = _dll_run(loadcheck, tmp_path / "unlit", "8")
+    assert out["abi8"][0] == "1"
+    for is555, fmt in ((0, "565"), (1, "555")):
+        dst0 = bytes([FILL]) * (UPITCH * UROWS + 16)
+        want = render_lib.convu(dst0, UPITCH, src, lut, UW, UROWS, is555)
+        assert want != dst0
+        assert out["convu_" + fmt] == ["1", want.hex()], fmt
+        dst0 = bytes([FILL]) * (U0PITCH * 2 * U0ROWS + 16)
+        want = render_lib.conv0u(dst0, U0PITCH, src, prev, lut, U0W, U0ROWS, is555)
+        assert want != dst0
+        assert out["conv0u_" + fmt] == ["1", want.hex()], fmt
+        dst0 = bytes([FILL]) * (UB0PITCH * 2 * UB0ROWS)
+        want = render_lib.convu(dst0, UBIGPITCH, src, lut, UBIGW, UBIGROWS, is555)
+        assert out["bigconvu_" + fmt] == ["1", _fnv(want)], fmt
+        want = render_lib.convu(dst0, UOVPITCH, src, lut, UOVW, UOVROWS, is555)
+        assert out["overconvu_" + fmt] == ["1", _fnv(want)], fmt
+        want = render_lib.conv0u(dst0, UB0PITCH, src, prev, lut, UB0W, UB0ROWS, is555)
+        assert out["bigconv0u_" + fmt] == ["1", _fnv(want)], fmt
+    assert out["unlitgates"] == ["0"] * 8
+    assert out["unlitgatesclean"] == ["1"]
 
 
 # ---------------------------------------------------------------- the loader
@@ -815,19 +1173,24 @@ def _run_loader(image, init=None, getproc=True):
 
 
 def _slots():
-    """The eleven hook slots, in the order blr_init fills them: hooks_out[0],
-    hooks_out[1], the flush, more_out[0..3], night_out[0..3]."""
+    """The eighteen hook slots, in the order blr_init fills them (loadcheck.c
+    checks the DLL's side in the same order): hooks_out[0], hooks_out[1], the
+    flush, more_out[0..3], night_out[0..3], ground_out[0..1], sprite_out[0],
+    unlit_out[0..1], sprite01_out[0..1]."""
     return (pb.FAST_HOOK_BG, pb.FAST_HOOK_CONV, pb.FAST_HOOK_FLUSH,
             pb.FAST_HOOK_BG1, pb.FAST_HOOK_CONV0, pb.FAST_HOOK_HAZE,
             pb.FAST_HOOK_HAZE0, pb.FAST_HOOK_STAMP2, pb.FAST_HOOK_STAMP01,
-            pb.FAST_HOOK_LIGHT_END, pb.FAST_HOOK_LIGHT_SYNC)
+            pb.FAST_HOOK_LIGHT_END, pb.FAST_HOOK_LIGHT_SYNC,
+            pb.FAST_HOOK_DIRTY, pb.FAST_HOOK_UNMAP, pb.FAST_HOOK_SPRITE2,
+            pb.FAST_HOOK_CONVU, pb.FAST_HOOK_CONV0U,
+            pb.FAST_HOOK_SPRITE01, pb.FAST_HOOK_SPRITE01K)
 
 
 def _state(emu):
     return (_u32(emu, pb.FAST_STATUS), *(_u32(emu, va) for va in _slots()))
 
 
-NO_HOOKS = (0,) * 11
+NO_HOOKS = (0,) * 18
 
 
 def test_slot_order_is_the_stubs():
@@ -858,20 +1221,28 @@ def test_loader_init_declines(full_fast, missing):
     assert calls["thread"] == 1 and calls["pin"] == [(PSEUDO_THREAD, 1)]
 
 
-ALL_SENT = (SENT_BG, SENT_CONV, SENT_FLUSH, *SENT_MORE, *SENT_NIGHT)
+SENT_GROUND = (0xB1A0000C, 0xB1A0000D)
+SENT_SPRITE = 0xB1A0000E
+SENT_UNLIT = (0xB1A0000F, 0xB1A00010)
+SENT_SPRITE01 = (0xB1A00011, 0xB1A00012)
+ALL_SENT = (SENT_BG, SENT_CONV, SENT_FLUSH, *SENT_MORE, *SENT_NIGHT, *SENT_GROUND,
+            SENT_SPRITE, *SENT_UNLIT, *SENT_SPRITE01)
 
 
 def _init_args():
-    return (4, pb.FAST_HOOK_BG, pb.FAST_HOOK_FLUSH, pb.FAST_MORE, pb.FAST_NIGHT)
+    return (8, pb.FAST_HOOK_BG, pb.FAST_HOOK_FLUSH, pb.FAST_MORE, pb.FAST_NIGHT,
+            pb.FAST_GROUND, pb.FAST_SPRITE, pb.FAST_UNLIT, pb.FAST_SPRITE01)
 
 
 def _init_writing_all_slots(seen, ret):
-    """A fake blr_init(abi, hooks_out, flush_out, more_out, night_out) that
-    fills all eleven slots and returns `ret`."""
+    """A fake blr_init(abi, hooks_out, flush_out, more_out, night_out,
+    ground_out, sprite_out, unlit_out, sprite01_out) that fills all eighteen
+    slots and returns `ret`."""
     def init(e):
         esp = e.reg("esp")
-        abi, hooks, flush, more, night = (_u32(e, esp + 4 + 4 * i) for i in range(5))
-        seen.append((abi, hooks, flush, more, night))
+        args = tuple(_u32(e, esp + 4 + 4 * i) for i in range(9))
+        seen.append(args)
+        _, hooks, flush, more, night, ground, sprite, unlit, sprite01 = args
         e.w32(hooks, SENT_BG)
         e.w32(hooks + 4, SENT_CONV)
         e.w32(flush, SENT_FLUSH)
@@ -879,33 +1250,143 @@ def _init_writing_all_slots(seen, ret):
             e.w32(more + 4 * i, v)
         for i, v in enumerate(SENT_NIGHT):
             e.w32(night + 4 * i, v)
+        for i, v in enumerate(SENT_GROUND):
+            e.w32(ground + 4 * i, v)
+        e.w32(sprite, SENT_SPRITE)
+        for i, v in enumerate(SENT_UNLIT):
+            e.w32(unlit + 4 * i, v)
+        for i, v in enumerate(SENT_SPRITE01):
+            e.w32(sprite01 + 4 * i, v)
         e.set("eax", ret)
         return 0                          # cdecl: the stub cleans the stack
     return init
 
 
-def test_loader_pushes_abi_4_and_five_pointers(full_fast):
-    """blr_init(4, &FAST_HOOK_BG, &FAST_HOOK_FLUSH, FAST_MORE, FAST_NIGHT),
-    cdecl: the stub pops the five arguments (_run_loader checks the stack at
-    App::App)."""
-    assert pb.BLR_ABI == 4
+def test_loader_pushes_abi_8_and_nine_pointers(full_fast):
+    """blr_init(8, &FAST_HOOK_BG, &FAST_HOOK_FLUSH, FAST_MORE, FAST_NIGHT,
+    FAST_GROUND, FAST_SPRITE, FAST_UNLIT, FAST_SPRITE01), cdecl: the stub pops
+    the nine arguments (_run_loader checks the stack at App::App).
+    ground_out[0] is the dirty hook, [1] the unmap hook; sprite_out[0] the
+    sprite hook; unlit_out[0] blr_convertu, [1] blr_convert0u;
+    sprite01_out[0] blr_sprite01, [1] blr_sprite01k (dll.c's blr_init)."""
+    assert pb.BLR_ABI == 8
     config_h = (ROOT / "native" / "render" / "config.h").read_text(encoding="ascii")
-    assert "#define BLR_ABI 4\n" in config_h          # the DLL's side agrees
+    assert "#define BLR_ABI 8\n" in config_h          # the DLL's side agrees
     seen = []
     emu, calls = _run_loader(full_fast, init=_init_writing_all_slots(seen, 1))
     assert seen == [_init_args()]
     assert _state(emu) == (3, *ALL_SENT)
+    assert (_u32(emu, pb.FAST_HOOK_DIRTY), _u32(emu, pb.FAST_HOOK_UNMAP)) == SENT_GROUND
+    assert _u32(emu, pb.FAST_HOOK_SPRITE2) == SENT_SPRITE
+    assert (_u32(emu, pb.FAST_HOOK_CONVU), _u32(emu, pb.FAST_HOOK_CONV0U)) == SENT_UNLIT
+    assert (_u32(emu, pb.FAST_HOOK_SPRITE01),
+            _u32(emu, pb.FAST_HOOK_SPRITE01K)) == SENT_SPRITE01
     assert calls["thread"] == 0 and calls["pin"] == []
 
 
+def _loader_ins(image):
+    """The loader stub, decoded from its start (the loader site's target)."""
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    off = LOADER_SITE - 0x400000
+    assert image[off] == 0xE8
+    va = LOADER_SITE + 5 + struct.unpack_from("<i", image, off + 1)[0]
+    sec_off, sec_va, _ = _section(image, pb.FAST_SECTION_NAME)
+    assert va == sec_va + pb.FAST_LOADER_OFF
+    code = image[sec_off + pb.FAST_LOADER_OFF:sec_off + pb.FAST_BG_OFF]
+    out = []
+    for i in Cs(CS_ARCH_X86, CS_MODE_32).disasm(code, va):
+        out.append(i)
+        if i.mnemonic == "jmp" and i.op_str == f"{APP_CTOR:#x}":
+            break
+    return out
+
+
+def test_loader_bytes_push_nine_and_clear_eighteen(full_fast):
+    """The stub's bytes: blr_init's nine arguments pushed last-first
+    (sprite01_out first, then unlit_out, sprite_out, ground_out, night_out,
+    more_out, &flush, &hooks, the ABI), `add esp,0x24` after the call; on a
+    decline `mov [slot],eax` (eax 0) for all eighteen slots, the two zoom 0/1
+    sprite slots last; zeros from its end to the background thunk. The
+    success path's jump over the eighteen clears and the pin is near (e9):
+    it no longer fits a rel8."""
+    ins = _loader_ins(full_fast)
+    text = [(i.mnemonic, i.op_str) for i in ins]
+    at = text.index(("call", "eax"))
+    assert text[at - 9:at + 2] == [
+        ("push", f"{pb.FAST_SPRITE01:#x}"),
+        ("push", f"{pb.FAST_UNLIT:#x}"),
+        ("push", f"{pb.FAST_SPRITE:#x}"),
+        ("push", f"{pb.FAST_GROUND:#x}"),
+        ("push", f"{pb.FAST_NIGHT:#x}"),
+        ("push", f"{pb.FAST_MORE:#x}"),
+        ("push", f"{pb.FAST_HOOK_FLUSH:#x}"),
+        ("push", f"{pb.FAST_HOOK_BG:#x}"),
+        ("push", "8"),
+        ("call", "eax"),
+        ("add", "esp, 0x24"),
+    ]
+    clears = [op for m, op in text if m == "mov" and op.endswith("], eax")]
+    assert clears == [f"dword ptr [{s:#x}], eax" for s in pb.FAST_SLOTS]
+    assert len(clears) == 18
+    assert clears[-2:] == [f"dword ptr [{pb.FAST_HOOK_SPRITE01:#x}], eax",
+                           f"dword ptr [{pb.FAST_HOOK_SPRITE01K:#x}], eax"]
+    xor = text.index(("xor", "eax, eax"))
+    assert text[xor + 1:xor + 19] == [("mov", c) for c in clears]
+    # status 3, then the jump to `done` (pop ecx; jmp App::App), past the
+    # clears and the pin
+    st = text.index(("mov", f"dword ptr [{pb.FAST_STATUS:#x}], 3"))
+    done = ins[st + 1]
+    assert done.mnemonic == "jmp" and done.bytes[0] == 0xE9
+    tgt = int(done.op_str, 16)
+    after = [i for i in ins if i.address == tgt]
+    assert after and (after[0].mnemonic, after[0].op_str) == ("pop", "ecx")
+    assert (ins[-1].mnemonic, ins[-1].op_str) == ("jmp", f"{APP_CTOR:#x}")
+    assert ins[-2].address == tgt
+    sec_off, sec_va, _ = _section(full_fast, pb.FAST_SECTION_NAME)
+    end = ins[-1].address + ins[-1].size - sec_va
+    assert end <= pb.FAST_BG_OFF
+    assert not any(full_fast[sec_off + end:sec_off + pb.FAST_BG_OFF])
+
+
 def test_loader_failure_clears_all_slots(full_fast):
-    """blr_init wrote all eleven slots, then declined: the stub zeroes every
-    one, so no hook runs: neither background hook without its flush, nor a
-    stamp hook without the light flushes (the night group is all or
-    nothing)."""
+    """blr_init wrote all eighteen slots, then declined (a DLL of another
+    version, say): the stub zeroes every one, so no hook runs: neither
+    background hook without its flush, nor a stamp hook without the light
+    flushes (the night group is all or nothing), nor a ground hook, nor a
+    sprite hook, nor an unlit conversion."""
     seen = []
     emu, calls = _run_loader(full_fast, init=_init_writing_all_slots(seen, 0))
     assert seen == [_init_args()]
+    assert _state(emu) == (2, *NO_HOOKS)
+    assert calls["thread"] == 1 and calls["pin"] == [(PSEUDO_THREAD, 1)]
+
+
+def _init_abi7_dll(seen):
+    """A fake of the version-7 DLL's blr_init: it reads only its eight
+    arguments, declines any ABI but 7 writing nothing, and on 7 fills the
+    sixteen slots it knows (never sprite01_out, which a version-7 DLL does
+    not take)."""
+    def init(e):
+        esp = e.reg("esp")
+        args = tuple(_u32(e, esp + 4 + 4 * i) for i in range(8))
+        seen.append(args)
+        if args[0] != 7:
+            e.set("eax", 0)
+            return 0
+        return _init_writing_all_slots([], 1)(e)
+    return init
+
+
+def test_loader_with_an_abi7_dll_runs_the_original(full_fast):
+    """Review Focus 5, the exe side: this ABI-8 exe beside a version-7 DLL.
+    That DLL declines ABI 8 writing nothing; the stub sets FAST_STATUS 2,
+    leaves all eighteen slots 0 and pins the main thread, so every thunk,
+    the two zoom 0/1 sprite thunks included, runs the game's own code. (The
+    other way round, an ABI-7 exe beside this DLL, is the DLL's decline:
+    test_dll_declines_other_abi_and_threads_off's "abi7".)"""
+    seen = []
+    emu, calls = _run_loader(full_fast, init=_init_abi7_dll(seen))
+    assert [a[0] for a in seen] == [8]
     assert _state(emu) == (2, *NO_HOOKS)
     assert calls["thread"] == 1 and calls["pin"] == [(PSEUDO_THREAD, 1)]
 
@@ -1303,7 +1784,7 @@ def _v3_frame(emu, kind, seed, field44):
         regs = {"ecx": pitch, "edi": dst_va, "ebx": 0, "eax": 0x20002000,
                 "edx": 0x20003000}
         args = (dst_va, pitch, src_va, lut_va, wave_va, width, rows, is555)
-    else:                                   # 0x00410170, site 0x00410206
+    elif kind == "haze0":                   # 0x00410170, site 0x00410206
         halfw, rows = 11, 5
         src_va = _put(emu, dwords(1 + 2 * halfw * rows + 256)) + 4
         wave_va = _put(emu, wave())
@@ -1316,6 +1797,30 @@ def _v3_frame(emu, kind, seed, field44):
         regs = {"ecx": pitch, "edi": 0, "eax": 0x11112222, "edx": 0x00003333,
                 "ebx": 0x0B0B0B0B}
         args = (dst_va, pitch, src_va, lut_va, wave_va, halfw, rows, is555)
+    elif kind == "convu":                   # 0x004104D0, site 0x00410538
+        width, rows = 22, 5
+        src_va = _put(emu, dwords(width * rows))
+        pitch = 2 * width + 12
+        dst0 = bytes([FILL]) * (pitch * rows + 16)
+        dst_va = _put(emu, dst0)
+        slots = {-0x1C: this, -0x18: src_va, -0x14: rows, -0x10: dst_va,
+                 -0xC: width, -0x8: lut_va, -0x4: pitch}
+        # eax / edx: rdtsc's; ecx: [this+0x68] (the surface table)
+        regs = {"ecx": 0x0C0C0C0C, "eax": 0x11112222, "edx": 0x00003333,
+                "ebx": 0x0B0B0B0B, "edi": 0x0D10D10D}
+        args = (dst_va, pitch, src_va, lut_va, width, rows, is555)
+    else:                                   # conv0u: inline in 0x0040F820, site 0x0040F8F7
+        halfw, rows = 13, 5
+        src_va = _put(emu, dwords(1 + 2 * halfw * rows)) + 4      # src[-1] readable
+        pitch = 4 * halfw + 12
+        dst0 = bytes([FILL]) * (pitch * 2 * rows + 16)
+        dst_va = _put(emu, dst0)
+        slots = {-0x20: pitch, -0x18: this, -0x14: src_va, -0x10: rows,
+                 -0xC: dst_va, -0x8: halfw, -0x4: lut_va}
+        # ecx: the pitch, just stored at [ebp-0x20]; eax / edx: rdtsc's
+        regs = {"ecx": pitch, "eax": 0x11112222, "edx": 0x00003333,
+                "ebx": 0x0B0B0B0B, "edi": 0x0D10D10D}
+        args = (dst_va, pitch, src_va, lut_va, halfw, rows, is555)
     for off, v in slots.items():
         emu.w32(ebp + off, v)
     regs.update(ebp=ebp, esi=this, esp=STACK_TOP - 0x100)
@@ -1332,7 +1837,8 @@ def _v3_run(image, kind, field44, hook=None, slot_value=None):
     if hook:
         def fake(e):
             esp = e.reg("esp")
-            seen.append(tuple(_u32(e, esp + 4 + 4 * i) for i in range(8)))
+            seen.append(tuple(_u32(e, esp + 4 + 4 * i)
+                              for i in range(len(V3_ARGS[kind]))))
             return hook(e)
         emu.import_hook(getattr(pb, V3_SLOT[kind]), fake)
     emu.run_range(site, end, dict(regs))          # raises unless it lands there
@@ -1420,7 +1926,63 @@ V3_ARGS = {
     "conv0": (-0x10, -0x24, -0x18, -0x4, -0x8, -0xC, -0x14, "is555"),
     "haze": (-0x18, "ecx", -0x20, -0xC, -0x10, -0x14, -0x1C, "is555"),
     "haze0": (-0x14, -0x28, -0x1C, -0x8, -0xC, -0x10, -0x18, "is555"),
+    # blr_convertu(dst, pitch, src, lut, width, rows, is555)
+    "convu": (-0x10, -0x4, -0x18, -0x8, -0xC, -0x14, "is555"),
+    # blr_convert0u(dst, pitch, src, lut, halfw, rows, is555)
+    "conv0u": (-0xC, -0x20, -0x14, -0x4, -0x8, -0x10, "is555"),
 }
+
+
+def test_v3_table_is_the_plans():
+    """The patcher's FAST_V3 rows are this file's V3 / V3_ARGS / V3_SLOT."""
+    assert list(pb.FAST_V3) == V3_KINDS
+    for kind in V3_KINDS:
+        site, orig, j555, j565, end = V3[kind]
+        assert pb.FAST_V3[kind][:6] == (site, j555, j565, end,
+                                        getattr(pb, V3_SLOT[kind]), V3_ARGS[kind])
+        assert bytes.fromhex(orig).startswith(bytes.fromhex(pb.FAST_V3[kind][6]))
+    for kind in UNLIT_KINDS:
+        assert getattr(pb, V3_OFF[kind]) == UNLIT_OFF[kind]
+
+
+# build_fast_v3_thunk's bytes for the three eight-argument kinds, at .fastr
+# VA 0x00613000 (the shipping build's), as the interface-6 patcher built
+# them: popping 4 * len(args) must leave them unchanged
+V3_THUNK_ABI6 = {
+    "conv0": "505152a104bf600085c0742833d2837e44010f94c252ff75ecff75f4ff75f8ff75fcff75e8"
+             "ff75dcff75f0ffd083c42085c075125a5958837e44010f8586c9dfffe947c8dfff83c40ce9"
+             "b1cadfff",
+    "haze": "505152a108bf600085c0742633d2837e44010f94c252ff75e4ff75ecff75f0ff75f4ff75e0"
+            "51ff75e8ffd083c42085c075155a5958837e4401894df80f8580d1dfffe999d0dfff83c40c"
+            "e950d2dfff",
+    "haze0": "505152a10cbf600085c0742833d2837e44010f94c252ff75e8ff75f0ff75f4ff75f8ff75e4"
+             "ff75d8ff75ecffd083c42085c075125a5958837e44010f85fdcbdfffe9cacadfff83c40ce9"
+             "1fcddfff",
+}
+
+
+@pytest.mark.parametrize("kind", list(V3_THUNK_ABI6))
+def test_v3_thunk_bytes_unchanged_for_eight_arguments(full_fast, kind):
+    va = 0x00613000 + getattr(pb, V3_OFF[kind])
+    assert pb.build_fast_v3_thunk(va, kind).hex() == V3_THUNK_ABI6[kind]
+    sec_off, sec_va, _ = _section(full_fast, pb.FAST_SECTION_NAME)
+    assert sec_va == 0x00613000
+    n = len(V3_THUNK_ABI6[kind]) // 2
+    at = sec_off + getattr(pb, V3_OFF[kind])
+    assert full_fast[at:at + n].hex() == V3_THUNK_ABI6[kind]
+
+
+@pytest.mark.parametrize("kind", V3_KINDS)
+def test_v3_thunk_pops_what_it_pushes(kind):
+    """The cleanup after the call is 4 * the hook's arguments: 0x20 for the
+    eight-argument hooks, 0x1C for the seven-argument unlit ones."""
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    blob = pb.build_fast_v3_thunk(0x00613000 + getattr(pb, V3_OFF[kind]), kind)
+    ins = [(i.mnemonic, i.op_str) for i in Cs(CS_ARCH_X86, CS_MODE_32).disasm(blob, 0)]
+    pushes = ins[ins.index(("test", "eax, eax")) + 2:ins.index(("call", "eax"))]
+    assert sum(1 for m, _ in pushes if m == "push") == len(V3_ARGS[kind])
+    at = ins.index(("call", "eax"))
+    assert ins[at + 1] == ("add", f"esp, {4 * len(V3_ARGS[kind]):#x}")
 
 
 @pytest.mark.parametrize("kind", V3_KINDS)
@@ -1465,7 +2027,8 @@ def test_v3_site_and_thunk_disassembly(pristine, full_fast, kind):
             ("mov", f"eax, dword ptr [{getattr(pb, V3_SLOT[kind]):#x}]"),
             ("test", "eax, eax"), ("je", f"{orig_at:#x}"),
             *pushes,
-            ("call", "eax"), ("add", "esp, 0x20"), ("test", "eax, eax"),
+            ("call", "eax"), ("add", f"esp, {4 * len(V3_ARGS[kind]):#x}"),
+            ("test", "eax, eax"),
             ("jne", f"{done_at:#x}"),
             ("pop", "edx"), ("pop", "ecx"), ("pop", "eax"),
             *want_replay, ("jne", f"{j565:#x}"), ("jmp", f"{j555:#x}"),
@@ -1474,7 +2037,8 @@ def test_v3_site_and_thunk_disassembly(pristine, full_fast, kind):
     # zeros from its end up to the next thunk (or the section's end)
     last = ins[len(want) - 1]
     stop = {"conv0": pb.FAST_HAZE_OFF, "haze": pb.FAST_HAZE0_OFF,
-            "haze0": pb.FAST_STAMP2_OFF}[kind]
+            "haze0": pb.FAST_STAMP2_OFF, "convu": UNLIT_OFF["conv0u"],
+            "conv0u": UNLIT_OFF["conv0u"] + 0x80}[kind]
     tail = last.address + last.size - sec_va
     assert tail <= stop
     assert not any(full_fast[sec_off + tail:sec_off + stop])
@@ -1510,10 +2074,10 @@ def _night_thunk_va(image, kind):
 
 def _room_end(off_name):
     """Where the thunk at `off_name` must end: the next night thunk's
-    offset, or the section's end."""
+    offset, or the first ground thunk's (version 5)."""
     i = NIGHT_OFFS.index(off_name)
     return (getattr(pb, NIGHT_OFFS[i + 1]) if i + 1 < len(NIGHT_OFFS)
-            else pb.FAST_SECTION_SIZE)
+            else min(GROUND_OFF.values()))
 
 
 @pytest.mark.parametrize("kind", NIGHT_KINDS)
@@ -1749,6 +2313,695 @@ def test_light_thunk_emulated(pristine, full_fast, kind, eflags):
     assert wrong == []
 
 
+# ------------------------------------- the background cache's frame thunks (v5)
+FAKE_GROUND = SENTINEL + 0xC00          # a ground hook, in the sentinel page
+FAKE_GROUND_OTHER = SENTINEL + 0xD00    # one in the OTHER ground slot: never called
+# the frame thunk's 24 bytes: pushfd; pushad; mov eax,[slot]; test eax,eax;
+# jz skip; push esp; call eax; add esp,4; skip: popad; popfd; jmp target
+FRAME_THUNK_SIZE = 24
+
+
+def test_ground_sites_are_the_table():
+    """FAST_GROUND_SITES is the brief's table: {name: (site, target, slot,
+    .fastr offset)}, one thunk per target at 0x820 + 0x20 * i in the table's
+    order (eleven, to +0x97F); the dirty rows' return addresses are
+    blr_bg_dirty's site order (dll.c DIRTY_RET, loadcheck.c DIRTY_RETS)."""
+    assert pb.FAST_GROUND_SITES == {
+        k: (site, target, getattr(pb, slot), GROUND_OFF[k])
+        for k, (site, _, target, slot) in GROUND.items()}
+    assert list(pb.FAST_GROUND_SITES) == GROUND_KINDS
+    assert sorted(set(GROUND_OFF.values())) == [0x820 + 0x20 * i for i in range(11)]
+    assert max(GROUND_OFF.values()) + 0x20 == 0x980 <= pb.FAST_SECTION_SIZE
+    assert tuple(GROUND[k][0] + 5 for k in DIRTY_KINDS) == DIRTY_RETS
+    dll_c = (ROOT / "native" / "render" / "dll.c").read_text(encoding="ascii")
+    for ret in DIRTY_RETS:
+        assert f"0x{ret:08X}u" in dll_c, hex(ret)
+
+
+def _ground_thunk_va(image, kind):
+    """The patched call's target, checked to be the kind's .fastr thunk."""
+    site = GROUND[kind][0]
+    off = site - 0x400000
+    assert image[off] == 0xE8
+    target = site + 5 + struct.unpack_from("<i", image, off + 1)[0]
+    _, sec_va, _ = _section(image, pb.FAST_SECTION_NAME)
+    assert target == sec_va + GROUND_OFF[kind]
+    return target
+
+
+@pytest.mark.parametrize("kind", GROUND_KINDS)
+def test_ground_site_bytes(pristine, full_fast, kind):
+    """Each ground site is a 5-byte call of its target in the pristine exe,
+    now a call of its target's frame thunk; the bytes around it are
+    untouched."""
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    site, orig, target, _ = GROUND[kind]
+    off = site - 0x400000
+    ins = next(Cs(CS_ARCH_X86, CS_MODE_32).disasm(pristine[off:off + 5], site))
+    assert pristine[off:off + 5].hex() == orig
+    assert (ins.mnemonic, ins.op_str) == ("call", f"{target:#x}")
+    thunk = _ground_thunk_va(full_fast, kind)
+    assert full_fast[off:off + 5] == b"\xe8" + struct.pack("<i", thunk - (site + 5))
+    assert full_fast[off - 8:off] == pristine[off - 8:off]
+    assert full_fast[off + 5:off + 16] == pristine[off + 5:off + 16]
+
+
+def _rel32_refs(image, targets):
+    """[(va, target)]: every byte offset in .text that decodes as an e8 / e9
+    rel32 to one of `targets` (a byte-level superset of the real calls)."""
+    off, va, size = _section(image, b".text")
+    sec = image[off:off + size]
+    out = []
+    for op in (0xE8, 0xE9):
+        i = sec.find(op)
+        while 0 <= i <= size - 5:
+            t = (va + i + 5 + struct.unpack_from("<i", sec, i + 1)[0]) & 0xFFFFFFFF
+            if t in targets:
+                out.append((va + i, t))
+            i = sec.find(op, i + 1)
+    return sorted(out)
+
+
+def test_ground_targets_have_no_other_reference(pristine, full):
+    """In the pristine exe and the full build without --fast-render, the
+    only e8 / e9 rel32 in .text to any of the eleven targets are the sixteen
+    sites' calls, and no dword anywhere in the image equals a target (no
+    pointer, no jump table): every way into each target is a hooked call."""
+    want = sorted((site, target) for site, _, target, _ in GROUND.values())
+    for img in (pristine, full):
+        assert _rel32_refs(img, set(GROUND_TARGETS)) == want
+        for t in GROUND_TARGETS:
+            assert struct.pack("<I", t) not in img, hex(t)
+
+
+@pytest.mark.parametrize("how", ["call", "jmp", "pointer"])
+def test_refuses_another_reference_to_a_ground_target(pristine, how):
+    """A seventeenth way into a target (a call or jmp in .text, or a pointer)
+    would bypass the hook: refused, writing nothing."""
+    data = bytearray(pristine)
+    off, va, size = _section(data, b".text")
+    at = off + size - 0x10                       # .text's zero tail padding
+    assert not any(data[at:at + 0x10])
+    target = 0x00416060
+    if how == "pointer":
+        data[at:at + 4] = struct.pack("<I", target)
+    else:
+        op = b"\xe8" if how == "call" else b"\xe9"
+        data[at:at + 5] = op + struct.pack("<i", target - (va + size - 0x10 + 5))
+    before = bytes(data)
+    with pytest.raises(ValueError, match="0x00416060"):
+        pb.apply_fast_render(data)
+    assert bytes(data) == before
+
+
+@pytest.mark.parametrize("kind", GROUND_THUNKS)
+def test_frame_thunk_disassembly(full_fast, kind):
+    """One frame thunk per target: pushfd / pushad, then, if the slot is
+    set, push esp (the saved frame) / call the hook / add esp,4; popad /
+    popfd, then jmp to the call's original target. Zeros from its end to the
+    next thunk (or the section's end)."""
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    va = _ground_thunk_va(full_fast, kind)
+    _, _, target, slot = GROUND[kind]
+    sec_off, sec_va, _ = _section(full_fast, pb.FAST_SECTION_NAME)
+    code = full_fast[sec_off + (va - sec_va):][:0x20]
+    ins = list(Cs(CS_ARCH_X86, CS_MODE_32).disasm(code, va))[:11]
+    assert [(i.mnemonic, i.op_str) for i in ins] == [
+        ("pushfd", ""),
+        ("pushal", ""),
+        ("mov", f"eax, dword ptr [{getattr(pb, slot):#x}]"),
+        ("test", "eax, eax"),
+        ("je", f"{ins[8].address:#x}"),
+        ("push", "esp"),
+        ("call", "eax"),
+        ("add", "esp, 4"),
+        ("popal", ""),
+        ("popfd", ""),
+        ("jmp", f"{target:#x}"),
+    ]
+    end = ins[-1].address + ins[-1].size - sec_va
+    assert end - GROUND_OFF[kind] == FRAME_THUNK_SIZE
+    stop = GROUND_OFF[kind] + 0x20
+    assert not any(full_fast[sec_off + end:sec_off + stop])
+    # the sites sharing a target share its thunk
+    for k in GROUND_KINDS:
+        if GROUND[k][2] == target:
+            assert _ground_thunk_va(full_fast, k) == va
+
+
+def test_fastr_is_zero_past_the_sprite01_thunks(full_fast):
+    """The eleven frame thunks end at +0x980, the sprite thunk (version 6)
+    takes +0x980..+0x98F, the two unlit thunks (version 7) start at +0x990
+    and +0xA10 (0x80 rooms, as the other V3 thunks: they end at +0xA8F), the
+    two zoom 0/1 sprite thunks (version 8) take +0xA90..+0xA9F and
+    +0xAA0..+0xAAF, and the rest of .fastr is zero."""
+    sec_off, sec_va, size = _section(full_fast, pb.FAST_SECTION_NAME)
+    assert size == pb.FAST_SECTION_SIZE
+    assert pb.FAST_SPRITE2_OFF == SPRITE_OFF == max(GROUND_OFF.values()) + 0x20
+    assert any(full_fast[sec_off + SPRITE_OFF:sec_off + SPRITE_OFF + SPRITE_THUNK_SIZE])
+    assert SPRITE_OFF + SPRITE_THUNK_SIZE == UNLIT_OFF["convu"]
+    assert UNLIT_OFF["conv0u"] == UNLIT_OFF["convu"] + 0x80
+    at = UNLIT_OFF["convu"]
+    for kind in UNLIT_KINDS:
+        assert getattr(pb, V3_OFF[kind]) == UNLIT_OFF[kind] == at
+        blob = pb.build_fast_v3_thunk(sec_va + at, kind)
+        assert len(blob) <= 0x80
+        assert full_fast[sec_off + at:sec_off + at + len(blob)] == blob
+        assert not any(full_fast[sec_off + at + len(blob):sec_off + at + 0x80])
+        at += 0x80
+    assert at == 0xA90
+    assert (pb.FAST_SPRITE01_OFF, pb.FAST_SPRITE01K_OFF) == (0xA90, 0xAA0)
+    for kind in SPRITE01_KINDS:
+        _, _, target, _, slot, off = SPRITE01[kind]
+        assert off == at
+        blob = pb.build_fast_copy_thunk(sec_va + at, getattr(pb, slot), target)
+        assert len(blob) == SPRITE_THUNK_SIZE
+        assert full_fast[sec_off + at:sec_off + at + SPRITE_THUNK_SIZE] == blob
+        at += SPRITE_THUNK_SIZE
+    assert at == 0xAB0
+    assert not any(full_fast[sec_off + at:sec_off + size])
+
+
+GROUND_ARGS = (0xA0000000, 0xA0000001)  # the call's two stack arguments
+# CF PF AF ZF SF OF all set, all clear, and a mix (CF ZF SF)
+GROUND_FLAGS = [0x8D7, 0x002, 0x0C3]
+GROUND_FLAG_IDS = ["flags-set", "flags-clear", "flags-mixed"]
+
+
+def _ground_run(image, kind, eflags, hook=None, other=None):
+    """Run a ground site's call up to its original target, with SITE_REGS
+    and two stack arguments. Returns (GPRs, eflags, the stack from esp up,
+    0x40 bytes)."""
+    from unicorn.x86_const import UC_X86_REG_EFLAGS
+    site, _, target, slot = GROUND[kind]
+    emu = Emu(image)
+    if hook:
+        emu.hook(FAKE_GROUND, hook)
+        emu.w32(getattr(pb, slot), FAKE_GROUND)
+    if other:
+        wrong = "FAST_HOOK_UNMAP" if slot == "FAST_HOOK_DIRTY" else "FAST_HOOK_DIRTY"
+        emu.hook(FAKE_GROUND_OTHER, other)
+        emu.w32(getattr(pb, wrong), FAKE_GROUND_OTHER)
+    esp0 = STACK_TOP - 0x200
+    for i, a in enumerate(GROUND_ARGS):
+        emu.w32(esp0 + 4 * i, a)
+    for i in range(len(GROUND_ARGS), 16):  # the caller's frame above them
+        emu.w32(esp0 + 4 * i, 0xC0000000 + i)
+    emu.uc.reg_write(UC_X86_REG_EFLAGS, eflags)
+    emu.run_range(site, target, {**SITE_REGS, "esp": esp0})
+    out = {r: emu.reg(r) for r in GPRS}
+    return out, emu.uc.reg_read(UC_X86_REG_EFLAGS), emu.read(out["esp"], 0x40)
+
+
+@pytest.mark.parametrize("eflags", GROUND_FLAGS, ids=GROUND_FLAG_IDS)
+@pytest.mark.parametrize("kind", GROUND_KINDS)
+def test_frame_thunk_without_hook_is_the_original(pristine, full_fast, kind, eflags):
+    """Slot 0: at the call's original target every register, the flags and
+    the stack (the return address site + 5, then the two arguments) are the
+    pristine run's. The other ground slot is never called."""
+    site = GROUND[kind][0]
+    esp0 = STACK_TOP - 0x200
+    want = _ground_run(pristine, kind, eflags)
+    assert want[0]["esp"] == esp0 - 4 and want[1] == eflags
+    assert struct.unpack_from("<3I", want[2]) == (site + 5, *GROUND_ARGS)
+    assert _u32(Emu(full_fast), getattr(pb, GROUND[kind][3])) == 0
+    wrong = []
+    assert _ground_run(full_fast, kind, eflags,
+                       other=lambda e: wrong.append(1) or 0) == want
+    assert wrong == []
+
+
+@pytest.mark.parametrize("eflags", GROUND_FLAGS, ids=GROUND_FLAG_IDS)
+@pytest.mark.parametrize("kind", GROUND_KINDS)
+def test_frame_thunk_passes_the_frame(pristine, full_fast, kind, eflags):
+    """With a hook that records its one cdecl argument and then clobbers
+    every register but esp, and the flags: called once, its argument points
+    at the saved frame (dll.c BlrHookFrame) -- the eight registers in pushad
+    order (edi, esi, ebp, esp, ebx, edx, ecx, eax; esp as it was before
+    pushad: below the return address and the flags), the flags, the return
+    address site + 5 and the call's two arguments -- and the target still
+    sees the pristine state. The other ground slot is never called."""
+    from unicorn.x86_const import UC_X86_REG_EFLAGS
+    site = GROUND[kind][0]
+    esp0 = STACK_TOP - 0x200
+    want = _ground_run(pristine, kind, eflags)
+    seen = []
+
+    def hook(e):
+        esp = e.reg("esp")
+        frame = _u32(e, esp + 4)
+        seen.append((esp, _u32(e, esp), frame,
+                     struct.unpack("<12I", e.read(frame, 48))))
+        for i, r in enumerate(("eax", "ecx", "edx", "ebx", "ebp", "esi", "edi")):
+            e.set(r, 0xDEAD0000 + i)
+        e.uc.reg_write(UC_X86_REG_EFLAGS, eflags ^ 0x8D5)
+        return 0                          # cdecl: the thunk pops the argument
+    wrong = []
+    assert _ground_run(full_fast, kind, eflags, hook,
+                       other=lambda e: wrong.append(1) or 0) == want
+    assert wrong == []
+    assert len(seen) == 1
+    esp, ret, frame, words = seen[0]
+    thunk = _ground_thunk_va(full_fast, kind)
+    assert frame == esp0 - 4 - 4 - 32               # return address, flags, pushad
+    assert esp == frame - 4 - 4                     # the pushed pointer, the return
+    assert thunk < ret < thunk + FRAME_THUNK_SIZE
+    r = SITE_REGS
+    assert words == (r["edi"], r["esi"], r["ebp"], esp0 - 8, r["ebx"], r["edx"],
+                     r["ecx"], r["eax"], eflags, site + 5, *GROUND_ARGS)
+
+
+# ------------------------------------------- the zoom-2 sprite port (v6)
+def _sprite_thunk_va(image):
+    """The patched call's target, checked to be .fastr's sprite thunk."""
+    off = SPRITE_SITE - 0x400000
+    assert image[off] == 0xE8
+    target = SPRITE_SITE + 5 + struct.unpack_from("<i", image, off + 1)[0]
+    _, sec_va, _ = _section(image, pb.FAST_SECTION_NAME)
+    assert target == sec_va + SPRITE_OFF
+    return target
+
+
+def test_sprite_site_bytes(pristine, full_fast):
+    """0x004089B9 is a 5-byte call of 0x00405B20 in the pristine exe, the
+    caller popping the 14 arguments after it (add esp,0x38; ret: the
+    dispatcher 0x00408910 returns the blitter's eax); now a call of the
+    sprite thunk. The bytes around it are untouched."""
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    off = SPRITE_SITE - 0x400000
+    ins = list(Cs(CS_ARCH_X86, CS_MODE_32).disasm(pristine[off:off + 9], SPRITE_SITE))
+    assert pristine[off:off + 5].hex() == SPRITE_ORIG
+    assert [(i.mnemonic, i.op_str) for i in ins] == [
+        ("call", f"{SPRITE2:#x}"), ("add", "esp, 0x38"), ("ret", "")]
+    thunk = _sprite_thunk_va(full_fast)
+    assert full_fast[off:off + 5] == b"\xe8" + struct.pack("<i", thunk - SPRITE_RET)
+    assert full_fast[off - 16:off] == pristine[off - 16:off]
+    assert full_fast[off + 5:off + 16] == pristine[off + 5:off + 16]
+
+
+def test_sprite_thunk_disassembly(full_fast):
+    """The background copy's thunk shape, 16 bytes at .fastr+0x980: jmp to
+    the hook in 0x0060BF38, the stack exactly as the blitter sees it (the
+    return address 0x004089BE, the 14 cdecl arguments), or to 0x00405B20
+    when the slot is 0. eax is free: the blitter's first instruction is
+    mov eax,[esp+0x18]."""
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    va = _sprite_thunk_va(full_fast)
+    sec_off, sec_va, _ = _section(full_fast, pb.FAST_SECTION_NAME)
+    code = full_fast[sec_off + (va - sec_va):][:0x20]
+    ins = list(Cs(CS_ARCH_X86, CS_MODE_32).disasm(code, va))[:5]
+    assert [(i.mnemonic, i.op_str) for i in ins] == [
+        ("mov", f"eax, dword ptr [{pb.FAST_HOOK_SPRITE2:#x}]"),
+        ("test", "eax, eax"),
+        ("je", f"{ins[4].address:#x}"),
+        ("jmp", "eax"),
+        ("jmp", f"{SPRITE2:#x}"),
+    ]
+    assert ins[-1].address + ins[-1].size - va == SPRITE_THUNK_SIZE
+    assert pb.FAST_HOOK_SPRITE2 == 0x0060BF38
+    pristine_first = bytes.fromhex("8b442418")              # mov eax,[esp+0x18]
+    assert PRISTINE_EXE.read_bytes()[SPRITE2 - 0x400000:][:4] == pristine_first
+
+
+def _exec_refs(image, target):
+    """[(va, how)]: every byte offset in every executable section that
+    decodes as an e8 / e9 rel32 or an 0f 8x jcc rel32 to `target` (a
+    byte-level superset of the real branches), and every file offset whose
+    dword equals it."""
+    out = []
+    for _, va0, raw in _exec_sections(image):
+        raw = bytes(raw)
+        for op, n, ok in ((0xE8, 5, None), (0xE9, 5, None), (0x0F, 6, range(0x80, 0x90))):
+            i = raw.find(op)
+            while 0 <= i <= len(raw) - n:
+                if ok is None or raw[i + 1] in ok:
+                    t = va0 + i + n + struct.unpack_from("<i", raw, i + n - 4)[0]
+                    if t & 0xFFFFFFFF == target:
+                        out.append((va0 + i, "jcc" if ok else f"{op:02x}"))
+                i = raw.find(op, i + 1)
+    at = image.find(struct.pack("<I", target))
+    while at >= 0:
+        out.append((at, "dword"))
+        at = image.find(struct.pack("<I", target), at + 1)
+    return sorted(out)
+
+
+def test_sprite_target_has_one_reference(pristine, full):
+    """In the pristine exe and the full build without --fast-render, the one
+    way into 0x00405B20 is the call at 0x004089B9: no other e8 / e9 / jcc
+    rel32 in any executable section, no dword anywhere in the image."""
+    for img in (pristine, full):
+        assert _exec_refs(img, SPRITE2) == [(SPRITE_SITE, "e8")]
+
+
+@pytest.mark.parametrize("how", ["call", "jmp", "jcc", "pointer"])
+def test_refuses_another_reference_to_the_sprite_blitter(pristine, how):
+    """A second way into 0x00405B20 (a call, jmp or jcc rel32, or a pointer)
+    would bypass the hook: refused, writing nothing."""
+    data = bytearray(pristine)
+    off, va, size = _section(data, b".text")
+    at = off + size - 0x10                       # .text's zero tail padding
+    assert not any(data[at:at + 0x10])
+    here = va + size - 0x10
+    if how == "pointer":
+        data[at:at + 4] = struct.pack("<I", SPRITE2)
+    elif how == "jcc":
+        data[at:at + 6] = b"\x0f\x85" + struct.pack("<i", SPRITE2 - (here + 6))
+    else:
+        op = b"\xe8" if how == "call" else b"\xe9"
+        data[at:at + 5] = op + struct.pack("<i", SPRITE2 - (here + 5))
+    before = bytes(data)
+    with pytest.raises(ValueError, match="0x00405B20"):
+        pb.apply_fast_render(data)
+    assert bytes(data) == before
+
+
+SPRITE_ARGS_AT = STACK_TOP - 0x200
+# (col0, row0, w - col1, h - row1), k0: P1 with k0 crossing zero, P2 (left,
+# top, right and bottom clips), P3 (top, right, bottom)
+SPRITE_CASES = {"p1": ((0, 0, 0, 0), -3), "p2": ((6, 3, 8, 2), 1),
+                "p3": ((0, 3, 4, 5), 2)}
+
+
+def _sprite_case(emu, case):
+    """A sprite call at the site: the masks, the work buffer, the frame and
+    the palette in memory, the 14 arguments where the caller pushed them.
+    Returns (args, wb_va, n)."""
+    from test_render_kernels import (SP_MARGIN, SP_MASKS, _sp_args, _sp_buffer,
+                                     _sp_palette, _sp_shape)
+    rng = random.Random(70 + list(SPRITE_CASES).index(case))
+    clip, k0 = SPRITE_CASES[case]
+    w, h = 37, 23
+    shape, pal = _sp_shape(rng, w, h), _sp_palette(rng)
+    wb0 = _sp_buffer(rng)
+    m1, m2 = SP_MASKS["565"]
+    emu.write(0x005881CC, struct.pack("<HH", m1, m2))
+    wb_va, rle_va, pal_va = (emu.alloc(len(b)) for b in (wb0, shape, pal))
+    for va, b in ((wb_va, wb0), (rle_va, shape), (pal_va, pal)):
+        emu.write(va, b)
+    args = tuple(a & 0xFFFFFFFF for a in
+                 (wb_va + SP_MARGIN, rle_va, pal_va, *_sp_args(w, h, 41, 30, clip, k0=k0)))
+    for i, a in enumerate(args):
+        emu.w32(SPRITE_ARGS_AT + 4 * i, a)
+    return args, wb_va, len(wb0)
+
+
+def _sprite_run(image, case, eflags, hook=None):
+    """Run the site's call up to its return (0x004089BE). Returns (work
+    buffer, GPRs, eflags, the stack from 0x40 below the arguments to 0x40
+    past them, the hook calls seen as (return address, 14 arguments),
+    the arguments)."""
+    from unicorn.x86_const import UC_X86_REG_EFLAGS
+    emu = Emu(image, heap_size=0x400000)
+    args, wb_va, n = _sprite_case(emu, case)
+    seen = []
+    if hook:
+        def fake(e):
+            esp = e.reg("esp")
+            seen.append((_u32(e, esp), tuple(_u32(e, esp + 4 + 4 * i) for i in range(14))))
+            return hook(e)
+        emu.import_hook(pb.FAST_HOOK_SPRITE2, fake)
+    emu.uc.reg_write(UC_X86_REG_EFLAGS, eflags)
+    emu.run_range(SPRITE_SITE, SPRITE_RET, {**SITE_REGS, "esp": SPRITE_ARGS_AT},
+                  max_insns=20_000_000)
+    regs = {r: emu.reg(r) for r in GPRS}
+    stack = emu.read(SPRITE_ARGS_AT - 0x40, 0x40 + 0x38 + 0x40)
+    return (emu.read(wb_va, n), regs, emu.uc.reg_read(UC_X86_REG_EFLAGS), stack,
+            seen, args)
+
+
+@pytest.mark.parametrize("eflags", FLAG_PATTERNS, ids=["flags-set", "flags-clear"])
+@pytest.mark.parametrize("case", list(SPRITE_CASES))
+def test_sprite_thunk_without_hook_is_the_original(pristine, full_fast, case, eflags):
+    """Slot 0: the call through the thunk is the pristine call -- the same
+    work buffer, every register (eax, the blitter's return value, included)
+    and the flags at the return, and the same stack (the thunk pushes
+    nothing)."""
+    want = _sprite_run(pristine, case, eflags)
+    assert _u32(Emu(full_fast), pb.FAST_HOOK_SPRITE2) == 0
+    got = _sprite_run(full_fast, case, eflags)
+    assert got[:4] == want[:4]
+    if case == "p1":
+        assert want[1]["eax"] == 23                    # P1 returns h
+
+
+def test_sprite_cases_are_not_vacuous(pristine):
+    """Every sprite case draws (the original, in the pristine exe)."""
+    for case in SPRITE_CASES:
+        emu = Emu(pristine, heap_size=0x400000)
+        _, wb_va, n = _sprite_case(emu, case)
+        before = emu.read(wb_va, n)
+        assert _sprite_run(pristine, case, 0x002)[0] != before, case
+
+
+@pytest.mark.parametrize("case", list(SPRITE_CASES))
+def test_sprite_thunk_jumps_to_the_hook(full_fast, case):
+    """Slot set: the hook is reached by jmp, so it sees the caller's return
+    address (0x004089BE) and the 14 arguments in place, and returns straight
+    to the caller, which pops them (cdecl) and gets the hook's eax. The
+    callee-saved registers and esp are the site's, and the original never
+    runs (the buffer is untouched)."""
+    def hook(e):
+        for r in ("ecx", "edx"):
+            e.set(r, 0xDEAD0000)              # caller-saved: a C hook may change them
+        e.set("eax", 0x5EB0)
+        return 0                              # cdecl: the caller cleans the stack
+    wb, regs, _, _, seen, args = _sprite_run(full_fast, case, 0x002, hook)
+    assert seen == [(SPRITE_RET, args)]
+    assert regs["esp"] == SPRITE_ARGS_AT and regs["eax"] == 0x5EB0
+    for r in ("ebx", "ebp", "esi", "edi"):
+        assert regs[r] == SITE_REGS[r], r
+    emu = Emu(full_fast, heap_size=0x400000)
+    _, wb_va, n = _sprite_case(emu, case)
+    assert wb == emu.read(wb_va, n)
+
+
+# ------------------------------------------- the zoom 0/1 sprite port (v8)
+def _sprite01_thunk_va(image, kind):
+    """The patched call's target, checked to be .fastr's thunk for `kind`."""
+    site, _, _, ret, _, off = SPRITE01[kind]
+    o = site - 0x400000
+    assert image[o] == 0xE8
+    target = ret + struct.unpack_from("<i", image, o + 1)[0]
+    _, sec_va, _ = _section(image, pb.FAST_SECTION_NAME)
+    assert target == sec_va + off
+    return target
+
+
+def test_sprite01_sites_are_the_plans():
+    """The patcher's table is the plan's: each site, its target, its slot
+    and its thunk's offset."""
+    assert set(SPRITE01_KINDS) <= set(pb.FAST_SPRITE_SITES)
+    for kind, (site, _, target, _, slot, off) in SPRITE01.items():
+        assert pb.FAST_SPRITE_SITES[kind] == (site, target, getattr(pb, slot), off), kind
+    assert pb.FAST_SPRITE_SITES["sprite2"] == (SPRITE_SITE, SPRITE2,
+                                                pb.FAST_HOOK_SPRITE2, SPRITE_OFF)
+    assert (pb.FAST_HOOK_SPRITE01, pb.FAST_HOOK_SPRITE01K) == (0x0060BF44, 0x0060BF48)
+
+
+@pytest.mark.parametrize("kind", SPRITE01_KINDS)
+def test_sprite01_site_bytes(pristine, full_fast, kind):
+    """Each site is a 5-byte call of its blitter in the pristine exe, inside
+    the dispatcher 0x00408910, the caller popping the 14 arguments after it
+    (add esp,0x38; ret: the dispatcher returns the blitter's eax); now a
+    call of its thunk. The bytes around it are untouched."""
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    site, orig, target, ret, _, _ = SPRITE01[kind]
+    off = site - 0x400000
+    ins = list(Cs(CS_ARCH_X86, CS_MODE_32).disasm(pristine[off:off + 9], site))
+    assert pristine[off:off + 5].hex() == orig
+    assert [(i.mnemonic, i.op_str) for i in ins] == [
+        ("call", f"{target:#x}"), ("add", "esp, 0x38"), ("ret", "")]
+    thunk = _sprite01_thunk_va(full_fast, kind)
+    assert full_fast[off:off + 5] == b"\xe8" + struct.pack("<i", thunk - ret)
+    assert full_fast[off - 16:off] == pristine[off - 16:off]
+    assert full_fast[off + 5:off + 16] == pristine[off + 5:off + 16]
+
+
+@pytest.mark.parametrize("kind", SPRITE01_KINDS)
+def test_sprite01_thunk_disassembly(full_fast, kind):
+    """build_fast_copy_thunk's shape, 16 bytes: jmp to the hook in the slot,
+    the stack exactly as the blitter sees it (the return address, the 14
+    cdecl arguments), or to the blitter when the slot is 0. eax is free:
+    both blitters write it before reading it (push ecx; mov ecx,[esp+..];
+    ...; mov eax,ecx / mov eax,ebx)."""
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    _, _, target, _, slot, _ = SPRITE01[kind]
+    va = _sprite01_thunk_va(full_fast, kind)
+    sec_off, sec_va, _ = _section(full_fast, pb.FAST_SECTION_NAME)
+    code = full_fast[sec_off + (va - sec_va):][:0x20]
+    ins = list(Cs(CS_ARCH_X86, CS_MODE_32).disasm(code, va))[:5]
+    assert [(i.mnemonic, i.op_str) for i in ins] == [
+        ("mov", f"eax, dword ptr [{getattr(pb, slot):#x}]"),
+        ("test", "eax, eax"),
+        ("je", f"{ins[4].address:#x}"),
+        ("jmp", "eax"),
+        ("jmp", f"{target:#x}"),
+    ]
+    assert ins[-1].address + ins[-1].size - va == SPRITE_THUNK_SIZE
+    entry = list(Cs(CS_ARCH_X86, CS_MODE_32).disasm(
+        PRISTINE_EXE.read_bytes()[target - 0x400000:][:24], target))
+    first_eax = next(i for i in entry if "eax" in i.op_str or "ax" in i.op_str)
+    assert first_eax.op_str.startswith("eax,") and first_eax.mnemonic == "mov", \
+        (first_eax.mnemonic, first_eax.op_str)               # written, not read
+
+
+def test_sprite01_targets_have_one_reference(pristine, full):
+    """In the pristine exe and the full build without --fast-render, the one
+    way into 0x00403F60 is the call at 0x00408A5F, and into 0x00402880 the
+    call at 0x00408A10: no other e8 / e9 / jcc rel32 in any executable
+    section, no dword anywhere in the image."""
+    for img in (pristine, full):
+        for site, _, target, *_ in SPRITE01.values():
+            assert _exec_refs(img, target) == [(site, "e8")], hex(target)
+
+
+@pytest.mark.parametrize("how", ["call", "jmp", "jcc", "pointer"])
+@pytest.mark.parametrize("kind", SPRITE01_KINDS)
+def test_refuses_another_reference_to_a_sprite01_blitter(pristine, kind, how):
+    """A second way into either zoom 0/1 blitter (a call, jmp or jcc rel32,
+    or a pointer) would bypass its hook: refused, writing nothing."""
+    target = SPRITE01[kind][2]
+    data = bytearray(pristine)
+    off, va, size = _section(data, b".text")
+    at = off + size - 0x10                       # .text's zero tail padding
+    assert not any(data[at:at + 0x10])
+    here = va + size - 0x10
+    if how == "pointer":
+        data[at:at + 4] = struct.pack("<I", target)
+    elif how == "jcc":
+        data[at:at + 6] = b"\x0f\x85" + struct.pack("<i", target - (here + 6))
+    else:
+        op = b"\xe8" if how == "call" else b"\xe9"
+        data[at:at + 5] = op + struct.pack("<i", target - (here + 5))
+    before = bytes(data)
+    with pytest.raises(ValueError, match=f"0x{target:08X}"):
+        pb.apply_fast_render(data)
+    assert bytes(data) == before
+
+
+# (col0, row0, w - col1, h - row1), k0: P1 with k0 crossing zero, P2 (left,
+# top, right and bottom clips; 0x00403F60 honours col1, 0x00402880 ignores
+# it), P3 (top, right, bottom)
+SPRITE01_CASES = {"p1": ((0, 0, 0, 0), -3), "p2": ((6, 3, 8, 2), 1),
+                  "p3": ((0, 3, 4, 5), 2)}
+S1_THUNK_KEY = 0xA5A5FFFF               # the keyline dword, a junk high word
+
+
+def _sprite01_case(emu, kind, case):
+    """A call at the site: the masks, the keyline dword, the work buffer
+    (1:1), the frame and the palette in memory, the 14 arguments where the
+    caller pushed them. Returns (args, wb_va, n)."""
+    from test_render_kernels import (S1_KEY_VA, SP_MARGIN, SP_MASKS, _s1_shape,
+                                     _sp_args, _sp_buffer, _sp_palette)
+    rng = random.Random(f"s1thunk-{kind}-{case}")
+    clip, k0 = SPRITE01_CASES[case]
+    w, h = 37, 23
+    shape, pal = _s1_shape(rng, w, h), _sp_palette(rng)
+    wb0 = _sp_buffer(rng)
+    m1, m2 = SP_MASKS["565"]
+    emu.write(0x005881CC, struct.pack("<HH", m1, m2))
+    emu.write(S1_KEY_VA, struct.pack("<I", S1_THUNK_KEY))
+    wb_va, rle_va, pal_va = (emu.alloc(len(b)) for b in (wb0, shape, pal))
+    for va, b in ((wb_va, wb0), (rle_va, shape), (pal_va, pal)):
+        emu.write(va, b)
+    args = tuple(a & 0xFFFFFFFF for a in
+                 (wb_va + SP_MARGIN, rle_va, pal_va, *_sp_args(w, h, 41, 30, clip, k0=k0)))
+    for i, a in enumerate(args):
+        emu.w32(SPRITE_ARGS_AT + 4 * i, a)
+    return args, wb_va, len(wb0)
+
+
+def _sprite01_run(image, kind, case, eflags, hook=None, other=None):
+    """Run the site's call up to its return. Returns (work buffer, GPRs,
+    eflags, the stack from 0x40 below the arguments to 0x40 past them, the
+    hook calls seen as (return address, 14 arguments), the arguments). With
+    `other`, a hook in the OTHER zoom 0/1 slot (and in the zoom-2 slot):
+    never called."""
+    from unicorn.x86_const import UC_X86_REG_EFLAGS
+    site, _, _, ret, slot, _ = SPRITE01[kind]
+    emu = Emu(image, heap_size=0x400000)
+    args, wb_va, n = _sprite01_case(emu, kind, case)
+    seen = []
+    if hook:
+        def fake(e):
+            esp = e.reg("esp")
+            seen.append((_u32(e, esp), tuple(_u32(e, esp + 4 + 4 * i) for i in range(14))))
+            return hook(e)
+        emu.import_hook(getattr(pb, slot), fake)
+    if other:
+        for name in {s for *_, s, _ in SPRITE01.values()} - {slot} | {"FAST_HOOK_SPRITE2"}:
+            emu.import_hook(getattr(pb, name), other)
+    emu.uc.reg_write(UC_X86_REG_EFLAGS, eflags)
+    emu.run_range(site, ret, {**SITE_REGS, "esp": SPRITE_ARGS_AT}, max_insns=20_000_000)
+    regs = {r: emu.reg(r) for r in GPRS}
+    stack = emu.read(SPRITE_ARGS_AT - 0x40, 0x40 + 0x38 + 0x40)
+    return (emu.read(wb_va, n), regs, emu.uc.reg_read(UC_X86_REG_EFLAGS), stack,
+            seen, args)
+
+
+@pytest.mark.parametrize("eflags", FLAG_PATTERNS, ids=["flags-set", "flags-clear"])
+@pytest.mark.parametrize("case", list(SPRITE01_CASES))
+@pytest.mark.parametrize("kind", SPRITE01_KINDS)
+def test_sprite01_thunk_without_hook_is_the_original(pristine, full_fast, kind, case,
+                                                     eflags):
+    """Slot 0: the call through the thunk is the pristine call -- the same
+    work buffer, every register (eax, the blitter's return value, included)
+    and the flags at the return, and the same stack (the thunk pushes
+    nothing). The other sprite slots, set, are never called."""
+    want = _sprite01_run(pristine, kind, case, eflags)
+    assert _u32(Emu(full_fast), getattr(pb, SPRITE01[kind][4])) == 0
+    wrong = []
+    got = _sprite01_run(full_fast, kind, case, eflags,
+                        other=lambda e: wrong.append(1) or 0)
+    assert got[:4] == want[:4]
+    assert wrong == []
+    if case == "p1":
+        assert want[1]["eax"] == 0                     # drew: returns 0
+
+
+def test_sprite01_cases_are_not_vacuous(pristine):
+    """Every case draws (the original, in the pristine exe), and the keyed
+    routine's P1 draws keylines (the low word of the dword, depth 0)."""
+    from test_render_kernels import _s1_keylines
+    for kind in SPRITE01_KINDS:
+        for case in SPRITE01_CASES:
+            emu = Emu(pristine, heap_size=0x400000)
+            _, wb_va, n = _sprite01_case(emu, kind, case)
+            before = emu.read(wb_va, n)
+            after = _sprite01_run(pristine, kind, case, 0x002)[0]
+            assert after != before, (kind, case)
+            if kind == "sprite01k" and case == "p1":
+                assert _s1_keylines(after, S1_THUNK_KEY) > _s1_keylines(before, S1_THUNK_KEY)
+
+
+@pytest.mark.parametrize("case", list(SPRITE01_CASES))
+@pytest.mark.parametrize("kind", SPRITE01_KINDS)
+def test_sprite01_thunk_jumps_to_the_hook(full_fast, kind, case):
+    """Slot set: the hook is reached by jmp, so it sees the caller's return
+    address and the 14 arguments in place, and returns straight to the
+    caller, which pops them (cdecl) and gets the hook's eax. The
+    callee-saved registers and esp are the site's, the original never runs
+    (the buffer is untouched), and the other sprite slots are never
+    called."""
+    def hook(e):
+        for r in ("ecx", "edx"):
+            e.set(r, 0xDEAD0000)              # caller-saved: a C hook may change them
+        e.set("eax", 0x5EB0)
+        return 0                              # cdecl: the caller cleans the stack
+    wrong = []
+    wb, regs, _, _, seen, args = _sprite01_run(full_fast, kind, case, 0x002, hook,
+                                               other=lambda e: wrong.append(1) or 0)
+    assert seen == [(SPRITE01[kind][3], args)]
+    assert wrong == []
+    assert regs["esp"] == SPRITE_ARGS_AT and regs["eax"] == 0x5EB0
+    for r in ("ebx", "ebp", "esi", "edi"):
+        assert regs[r] == SITE_REGS[r], r
+    emu = Emu(full_fast, heap_size=0x400000)
+    _, wb_va, n = _sprite01_case(emu, kind, case)
+    assert wb == emu.read(wb_va, n)
+
+
 # ------------------------------------------- nothing jumps into a replaced byte
 # Every hook site, old and new: (va, length). A branch to site + 1 .. site +
 # length - 1 would now land inside the jmp/call or on a dead NOP.
@@ -1756,7 +3009,10 @@ SITE_RANGES = {"loader": (LOADER_SITE, 5), "bg": (BG_SITE, 5),
                "conv": (0x0040FBD1, 10), "flush": (FLUSH_SITE, 5),
                "bg1": (BG1_SITE, 5),
                **{k: (v[0], len(bytes.fromhex(v[1]))) for k, v in V3.items()},
-               **{k: (v[0], 5) for k, v in NIGHT.items()}}
+               **{k: (v[0], 5) for k, v in NIGHT.items()},
+               **{k: (v[0], 5) for k, v in GROUND.items()},
+               "sprite2": (SPRITE_SITE, 5),
+               **{k: (v[0], 5) for k, v in SPRITE01.items()}}
 # Functions decoded from their start (each decode must end exactly at its
 # ret + 1, or it has desynced): a byte-level candidate inside one is real only
 # if an instruction starts there.
@@ -1766,7 +3022,16 @@ KNOWN_FUNCS = [(0x0040C420, 0x0040C545), (0x0040FB60, 0x0040FE02),
                # the stamps' callers: the light callback and the building
                # Draw (its switch table at 0x0046017C, after the ret, holds
                # 0x0045FF10 / 0x0045FF1B only)
-               (0x0041E2E0, 0x0041E4C0), (0x0045F6E0, 0x00460179)]
+               (0x0041E2E0, 0x0041E4C0), (0x0045F6E0, 0x00460179),
+               # the two building bakes' caller (bake_bld_b's new rel32
+               # holds a byte that reads as a jcc into bake_bld_a's call)
+               (0x004155F0, 0x0041588D),
+               # the LightEffects-off conversions (version 7): the frame
+               # function with the inline zoom-0 loops, and the zoom 1/2 one
+               (0x0040F820, 0x0040FB55), (0x004104D0, 0x004106B6),
+               # the sprite dispatcher, with the three sprite sites (versions
+               # 6 and 8), to its last ret
+               (0x00408910, 0x00408A68)]
 
 
 def _exec_sections(image):

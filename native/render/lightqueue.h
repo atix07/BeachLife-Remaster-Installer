@@ -68,9 +68,24 @@ uint32_t blr_lq_pixels(const BlrLightQueue* q);
 int blr_lq_banding_safe(const BlrLightQueue* q);
 
 /* Applies, in call order, each stamp's drawn rows whose nominal row is in
- * [y0, y1), writing only rows [y0, y1). Returns the refused writes. Does not
- * empty the queue. */
+ * [y0, y1), writing only rows [y0, y1). A stamp whose nominal rows all miss
+ * [y0, y1) is passed over unparsed (it would draw and refuse nothing there).
+ * Returns the refused writes. Does not empty the queue. */
 uint32_t blr_lq_apply_rows(const BlrLightQueue* q, int32_t y0, int32_t y1);
+
+/* The split's histogram size: a queue spanning more rows is cut evenly. */
+#define BLR_LQ_SPLIT_MAX_ROWS 8192
+
+/* Cuts the queue's rows [first, end) into n bands of about equal work: band
+ * i is rows [b[i], b[i + 1]), b[0] = first, b[n] = end, never decreasing
+ * (a band may be empty). A stamp weighs its drawn width, min(w, col1), on
+ * each of its nominal rows; from the arguments alone, no shape is read.
+ * Even cuts when nothing weighs or the span exceeds BLR_LQ_SPLIT_MAX_ROWS.
+ * first / end as blr_lq_rows_span gives them, inside the 32-bit row range
+ * blr_lq_banding_safe checks; n >= 1. Not reentrant (a static histogram):
+ * the flush runs on the game thread only. */
+void blr_lq_split(const BlrLightQueue* q, int64_t first, int64_t end, uint32_t n,
+                  int32_t* b);
 
 /* Applies every queued stamp and empties the queue: in one pass split by row
  * when banding is safe and the queue holds at least BLR_MIN_PARALLEL_PIXELS
