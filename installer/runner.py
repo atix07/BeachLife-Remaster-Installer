@@ -329,6 +329,81 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
     return True
 
 
+_REINSTALL_KEYS = ("controls", "cursors", "wrapper", "target")
+_RECONFIGURE_KEYS = ("resolution", "hud_scale", "display_filter", "multicore")
+
+
+def apply_kind(old: dict, new: steps.Options) -> str:
+    """Which apply an option change needs: "none", "reconfigure" (seconds) or
+    "reinstall". A key missing from `old` (an older manifest) counts as
+    different."""
+    missing = object()
+
+    def differs(key):
+        return old.get(key, missing) != getattr(new, key)
+
+    if any(differs(k) for k in _REINSTALL_KEYS):
+        return "reinstall"
+    if any(differs(k) for k in _RECONFIGURE_KEYS):
+        return "reconfigure"
+    return "none"
+
+
+def reconfigure(game_dir, payload_dir, options, log, progress) -> bool:
+    """Apply a resolution / HUD size / picture scaling / multi-core change to
+    an installed game without a reinstall. Returns False, changing the
+    manifest not at all, when it cannot."""
+    game_dir, payload_dir = Path(game_dir), Path(payload_dir)
+    try:
+        current = manifest.read(game_dir)
+    except manifest.ManifestError as exc:
+        log(str(exc))
+        return False
+    if current is None:
+        log("This game is not remastered yet; install it first.")
+        return False
+    if platforms.current().game_running(game_dir):
+        log(RUNNING)
+        return False
+
+    try:
+        plan = steps.reconfigure_plan(
+            game_dir, payload_dir, options, log=log,
+            edition=editions.by_name(current.edition))
+        total = len(plan)
+        for i, step in enumerate(plan, 1):
+            progress(i, total, step.label)
+            log(f"[{i}/{total}] {step.label}")
+            step.run()
+    except Exception as exc:                           # noqa: BLE001
+        log(f"  {exc}")
+        log("Apply failed. Use Repair in Game files.")
+        return False
+
+    try:
+        _write_owned_keys(game_dir, options)
+    except OSError as exc:
+        log(f"Could not update the game's saved settings copy: {exc}")
+
+    current.options = {**current.options,
+                       "resolution": options.resolution,
+                       "controls": options.controls,
+                       "cursors": options.cursors,
+                       "wrapper": options.wrapper,
+                       "multicore": options.multicore,
+                       "hud_scale": options.hud_scale,
+                       "display_filter": options.display_filter,
+                       "target": options.target}
+    try:
+        manifest.write(game_dir, current)
+    except OSError as exc:
+        log(f"  {exc}")
+        log("Apply failed. Use Repair in Game files.")
+        return False
+    log("Done.")
+    return True
+
+
 UNPACK_TICKS = 8
 UNPACK_LABEL = "Unpacking the game from your disc"
 

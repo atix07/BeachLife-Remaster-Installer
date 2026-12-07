@@ -356,6 +356,25 @@ def _island_art_copier(game_dir, payload_dir):
 RENDERER_FILES = ("BeachLifeRender.dll", "BeachLifeRender.ini")
 
 
+def reconfigure_plan(game_dir, payload_dir, options, log=None,
+                     edition=ENGLISH) -> list[Step]:
+    """The two steps of a quick apply (resolution, HUD size, picture scaling,
+    multi-core), built by the same functions `build` uses so the result
+    equals a full install's for the files they touch."""
+    if options.target not in TARGETS:
+        raise ValueError(
+            f"unknown target {options.target!r}; expected one of TARGETS {TARGETS}")
+    if options.multicore:
+        renderer = Step("Installing the multi-core renderer",
+                        _renderer_installer(game_dir, payload_dir))
+    else:
+        renderer = Step("Removing any old renderer files",
+                        _renderer_remover(game_dir))
+    return [renderer,
+            Step("Writing the configuration",
+                 _config_writer(game_dir, payload_dir, options, edition, log))]
+
+
 def _renderer_installer(game_dir, payload_dir):
     """BeachLifeRender.dll always; its INI only when absent. The step itself
     never overwrites an INI already in the folder. A full (re)install
