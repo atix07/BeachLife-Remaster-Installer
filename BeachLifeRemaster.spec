@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for the Beach Life Remaster installer.
+"""PyInstaller spec for the Beach Life Remaster launcher.
 
     python tools/make_ble_diffs.py     # if any .ble changed
     python tools/build_payload.py

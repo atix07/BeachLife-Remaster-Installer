@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Pack a release: the app folder, the README and the licences.
 
-Windows writes dist/Beach-Life-Remaster-Installer.zip, Linux writes
+Windows writes dist/Beach-Life-Remaster-Windows.zip, Linux writes
 dist/Beach-Life-Remaster-Linux.tar.gz. The names are stable so the site's
-releases/latest/download/ links survive every release; the version is the
+releases/latest/download/ links survive every release (the Windows name
+changed once, from Beach-Life-Remaster-Installer.zip, with 1.3 and the
+repo's rename to BeachLife-Remaster); the version is the
 folder inside (BeachLifeRemaster-<version>/).
 
     python tools/make_ble_diffs.py
@@ -37,7 +39,7 @@ with open(os.path.join(ROOT, "installer", "steps.py"), encoding="utf-8") as _f:
                    if line.startswith("REMASTER_VERSION = "))
 DIST = "dist"
 APP = "BeachLifeRemaster"
-WINDOWS_ZIP = "Beach-Life-Remaster-Installer.zip"
+WINDOWS_ZIP = "Beach-Life-Remaster-Windows.zip"
 LINUX_TAR = "Beach-Life-Remaster-Linux.tar.gz"
 
 # (source, name in the archive), under the installer folder.

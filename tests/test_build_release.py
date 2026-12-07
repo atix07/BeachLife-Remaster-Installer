@@ -46,7 +46,7 @@ def test_the_version_is_read_from_steps(br):
 def test_windows_zip_name_and_layout(br, tmp_path):
     dist = _tree(tmp_path, "BeachLifeRemaster.exe")
     out = br.build("win32", tmp_path, "9.9")
-    assert Path(out) == dist / "Beach-Life-Remaster-Installer.zip"
+    assert Path(out) == dist / "Beach-Life-Remaster-Windows.zip"
     with zipfile.ZipFile(out) as z:
         names = sorted(z.namelist())
     assert names == sorted([

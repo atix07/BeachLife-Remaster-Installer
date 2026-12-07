@@ -1,4 +1,4 @@
-"""The Beach Life Remaster installer.
+"""The Beach Life Remaster launcher.
 
 This package is the orchestrator. It owns sequence, preflight, backup,
 rollback and restore; the actual work is done by the tools in `scripts/`,

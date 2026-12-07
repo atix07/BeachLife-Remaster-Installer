@@ -10,20 +10,20 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 
 <br>
 
-<a href="https://github.com/atix07/BeachLife-Remaster-Installer/releases/latest"><img src="https://img.shields.io/badge/Download-Windows-2ea44f?style=for-the-badge&logo=github&logoColor=white" alt="Download the launcher for Windows" height="40"></a>
+<a href="https://github.com/atix07/BeachLife-Remaster/releases/latest"><img src="https://img.shields.io/badge/Download-Windows-2ea44f?style=for-the-badge&logo=github&logoColor=white" alt="Download the launcher for Windows" height="40"></a>
 &nbsp;
-<a href="https://github.com/atix07/BeachLife-Remaster-Installer/releases/latest"><img src="https://img.shields.io/badge/Download-Linux_(experimental)-8a8a8a?style=for-the-badge&logo=linux&logoColor=white" alt="Download the launcher for Linux (experimental)" height="40"></a>
+<a href="https://github.com/atix07/BeachLife-Remaster/releases/latest"><img src="https://img.shields.io/badge/Download-Linux_(experimental)-8a8a8a?style=for-the-badge&logo=linux&logoColor=white" alt="Download the launcher for Linux (experimental)" height="40"></a>
 &nbsp;
 <a href="https://beachlife-remaster.netlify.app/"><img src="https://img.shields.io/badge/See_it-Screenshots-0a84ff?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Screenshots and before/after pictures" height="40"></a>
 
 <br><br>
 
-<img src="https://img.shields.io/github/v/release/atix07/BeachLife-Remaster-Installer?style=flat-square&label=latest&color=ff7a59" alt="Latest release">
-<img src="https://img.shields.io/github/downloads/atix07/BeachLife-Remaster-Installer/total?style=flat-square&label=downloads&color=2ea44f" alt="Downloads">
+<img src="https://img.shields.io/github/v/release/atix07/BeachLife-Remaster?style=flat-square&label=latest&color=ff7a59" alt="Latest release">
+<img src="https://img.shields.io/github/downloads/atix07/BeachLife-Remaster/total?style=flat-square&label=downloads&color=2ea44f" alt="Downloads">
 <img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square&logo=windows&logoColor=white" alt="Windows">
 <img src="https://img.shields.io/badge/platform-Linux_(experimental)-8a8a8a?style=flat-square&logo=linux&logoColor=white" alt="Linux (experimental)">
 <img src="https://img.shields.io/badge/languages-EN_FR_IT_DE_ES_PL-f4b400?style=flat-square" alt="Six languages">
-<img src="https://img.shields.io/github/license/atix07/BeachLife-Remaster-Installer?style=flat-square&color=8250df" alt="MIT licence">
+<img src="https://img.shields.io/github/license/atix07/BeachLife-Remaster?style=flat-square&color=8250df" alt="MIT licence">
 
 </div>
 
@@ -171,7 +171,7 @@ disc image.
 ## 🚀 How to install
 
 1. **Close the game** if it's running.
-2. **[Download the launcher](https://github.com/atix07/BeachLife-Remaster-Installer/releases/latest)**,
+2. **[Download the launcher](https://github.com/atix07/BeachLife-Remaster/releases/latest)**,
    unzip it anywhere you like to keep it, and run **`BeachLifeRemaster.exe`**.
 3. The launcher finds your game by itself in most cases ("✓ Found it").
    If it doesn't, click **Choose game folder…** and pick the folder that
@@ -196,7 +196,7 @@ launcher. Your saves and your in-game settings are kept.
 
 | file | md5 |
 | --- | --- |
-| `Beach-Life-Remaster-Installer.zip` (Windows) | `c7bbe76642990183e09576ab498d9876` |
+| `Beach-Life-Remaster-Windows.zip` (Windows) | `c7bbe76642990183e09576ab498d9876` |
 | `Beach-Life-Remaster-Linux.tar.gz` (Linux) | `cac1b0789d1c2f8dbdd38cd3df119e1a` |
 
 > 🛟 **Your files are safe.** Everything is backed up before a single change is
@@ -233,12 +233,12 @@ on Ubuntu 26.04 under WSL, on a private X server, and nowhere else: not on a
 real Linux desktop, not on a real graphics card (so no frame rates), not with
 gamescope, not with sound, not with someone playing by keyboard. It is not
 tested on a Steam Deck and nothing here claims it works there. If you try it,
-[tell me how it went](https://github.com/atix07/BeachLife-Remaster-Installer/issues).
+[tell me how it went](https://github.com/atix07/BeachLife-Remaster/issues).
 
 The game is a 2002 Windows program; on Linux it runs through Wine. The same
 launcher window opens:
 
-1. **[Download the Linux launcher](https://github.com/atix07/BeachLife-Remaster-Installer/releases/latest)**
+1. **[Download the Linux launcher](https://github.com/atix07/BeachLife-Remaster/releases/latest)**
    (`Beach-Life-Remaster-Linux.tar.gz`), unpack it anywhere, and run
    `BeachLifeRemaster` from the unpacked folder. It is built on Ubuntu 22.04,
    so it needs a distribution with glibc 2.35 or newer and an X11 or XWayland
@@ -327,7 +327,7 @@ game. **Nothing has been changed** when you see this.
 
 The non-English editions were added without a copy of them to test on, so this
 is where a problem would show up. Please
-[open an issue](https://github.com/atix07/BeachLife-Remaster-Installer/issues)
+[open an issue](https://github.com/atix07/BeachLife-Remaster/issues)
 and paste what the installer printed.
 
 </details>
@@ -348,7 +348,7 @@ install has already put your files back.
 <br>
 
 Run it from a command prompt with a log file, and attach the log to a
-[bug report](https://github.com/atix07/BeachLife-Remaster-Installer/issues):
+[bug report](https://github.com/atix07/BeachLife-Remaster/issues):
 
 ```
 BeachLifeRemaster.exe --game-dir "C:\Program Files (x86)\Beach Life" --log-file install.log
@@ -459,7 +459,7 @@ python -m PyInstaller --clean --noconfirm BeachLifeRemaster.spec
 python tools/build_release.py                       # prints the md5 to publish
 ```
 
-`build_release.py` writes `dist/Beach-Life-Remaster-Installer.zip` on Windows
+`build_release.py` writes `dist/Beach-Life-Remaster-Windows.zip` on Windows
 and `dist/Beach-Life-Remaster-Linux.tar.gz` on Linux, each from that system's
 own PyInstaller build. Build the Linux one on an older distribution (Ubuntu
 22.04) so it runs on the newer ones.
@@ -546,7 +546,7 @@ the ISC licence, shipped with its text as `DDrawCompat-LICENSE.txt`.
 format that `installer/iscab.py` reads; no unshield code is shipped.
 
 The remaster's own code is **MIT licensed** — see `LICENSE`. Read it, build it,
-fork it, or [open an issue](https://github.com/atix07/BeachLife-Remaster-Installer/issues).
+fork it, or [open an issue](https://github.com/atix07/BeachLife-Remaster/issues).
 
 Arial is used to generate the menu fonts on Windows. It isn't distributed; the
 launcher uses the copy already on your system.

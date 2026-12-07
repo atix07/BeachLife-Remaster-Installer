@@ -55,7 +55,7 @@ REQUIRED_FILES = [
 ]
 # The text file is required too, but WHICH one depends on the edition.
 
-ISSUES_URL = "https://github.com/atix07/BeachLife-Remaster-Installer/issues"
+ISSUES_URL = "https://github.com/atix07/BeachLife-Remaster/issues"
 
 def default_patch_dir() -> Path:
     """Where the `.ble` patches are: the frozen payload, or the source tree."""
