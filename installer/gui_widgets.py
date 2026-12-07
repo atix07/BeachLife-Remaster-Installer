@@ -427,6 +427,25 @@ class Pill(_Widget):
         self.canvas.itemconfigure(self.text_id, fill=colour)
 
 
+class Area(_Widget):
+    """An invisible clickable box (a first-start tile): the hand cursor
+    and `command` when enabled. Widgets made after it inside the box (the
+    tile's own buttons) win the click. Not meant for the keyboard's focus."""
+
+    def __init__(self, canvas, box, command, enabled=True):
+        super().__init__(canvas)
+        self.command, self.enabled = command, enabled
+        self.box = tuple(round(v) for v in box)
+        self.fill = None
+
+    def invoke(self):
+        if self.enabled and self.command is not None:
+            self.command()
+
+    def _paint(self):
+        pass
+
+
 # --- rows in a panel ----------------------------------------------------------------
 
 class TickBox(_Widget):

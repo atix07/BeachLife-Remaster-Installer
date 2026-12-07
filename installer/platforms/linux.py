@@ -145,7 +145,8 @@ def can_elevate() -> bool:
     return False
 
 
-def restart_elevated(argv) -> bool:
+def restart_elevated(argv, cwd=None) -> bool:
+    """No elevation on Linux (`cwd` kept for the same signature)."""
     return False
 
 

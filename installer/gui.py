@@ -126,6 +126,10 @@ CHOOSE_OTHER_FOLDER = "Choose another folder…"
 CHOOSE_DISC = "Choose disc image…"
 OTHER_DISC = "Other image…"
 CHANGE_TARGET = "Change folder…"
+# "…or the disc drive": a link above the right tile's buttons, for a drive
+# or a folder holding the disc's files (disc.open_source takes either).
+USE_DRIVE = "Use a disc drive or folder…"
+TILE_LINK_H = 22
 
 CHECKING = "Checking the game folder…"
 CHECKING_DISC = "Checking the disc image…"
@@ -1051,10 +1055,13 @@ class LauncherWindow:
                    tags=("chip",))
 
     def _tile_inner(self, i):
-        """(left, top, inner width, body bottom) of tile `i`, base px."""
+        """(left, top, inner width, body bottom) of tile `i`, base px. The
+        disc tile's body stops above its drive link."""
         x0, y0, x1, y1 = TILES[i]
         inset = TILE_RING + TILE_PAD_X
         bottom = y1 - TILE_RING - TILE_PAD_Y - TILE_BUTTON_H - 8
+        if i == 1:
+            bottom -= TILE_LINK_H
         return x0 + inset, y0, x1 - x0 - 2 * inset, bottom
 
     def _line(self, i, n, x, text, font, fill, tag, bold=False):
@@ -1090,6 +1097,19 @@ class LauncherWindow:
         return x + w / self.s
 
     def _draw_tiles(self):
+        # The tiles themselves are clickable when they hold a choice that is
+        # not the dock's: a found game after a disc was chosen, or the other
+        # way round. Made first, so the tiles' own buttons win their clicks.
+        folder_ok = self.view is not None and self.view.kind is Kind.ORIGINAL
+        disc_ok = (self.disc_view is not None
+                   and self.disc_view.kind is Kind.DISC_READY)
+        for i, name, command, live in (
+                (0, "folder-tile", self.use_folder_tile,
+                 folder_ok and self.source != "folder"),
+                (1, "disc-tile", self.use_disc_tile,
+                 disc_ok and self.source != "disc")):
+            self._add(name, W.Area(self.canvas, self.box(TILES[i]), command,
+                                   enabled=live), focusable=False)
         for i, (title, tag) in enumerate(((FOLDER_TITLE, "tile-folder"),
                                           (DISC_TITLE, "tile-disc"))):
             left, y0, _, _ = self._tile_inner(i)
@@ -1127,11 +1147,19 @@ class LauncherWindow:
     def _disc_tile(self):
         tag, (left, _, width, _) = "tile-disc", self._tile_inner(1)
         width = self.px(width)
+        # the drive link, above the buttons, whatever the tile holds
+        size = self.px(SIZE["small_button"])
+        y = (TILES[1][3] - TILE_RING - TILE_PAD_Y - TILE_BUTTON_H - 6
+             - TILE_LINK_H / 2)
+        self._add("disc-drive", W.Button(
+            self.canvas, self.px(left), self.px(y),
+            W.text_width(self.canvas, USE_DRIVE, size), self.px(TILE_LINK_H),
+            USE_DRIVE, self.browse_drive, "link", size=size, anchor="w"))
         if self.disc_path is None:
             self._paragraph(1, 0, DISC_COPY, tag)
             self._tile_button(1, CHOOSE_DISC, self.browse_disc, "disc-choose")
             return
-        name = Path(self.disc_path).name
+        name = Path(self.disc_path).name or self.disc_path    # a drive: D:\
         v = self.disc_view
         if v is None or "disc" in self._checking:
             self._paragraph(1, 0, f"Checking {name}…", tag)
@@ -1418,6 +1446,28 @@ class LauncherWindow:
                     lambda: launcher_state.check_disc(disc, target, payload))
         self._show_state()
 
+    def browse_drive(self):
+        """"…or the disc drive": a drive, or a folder holding the disc's
+        files, checked as the disc is."""
+        chosen = filedialog.askdirectory(
+            parent=self.root, title="Choose the Beach Life disc drive or "
+                                    "a folder with the disc's files",
+            initialdir=None)
+        if chosen:
+            self.set_disc(os.path.normpath(chosen))
+
+    def use_folder_tile(self):
+        """A click on the left tile: the found game, back in the dock."""
+        if self.view is not None and self.view.kind is Kind.ORIGINAL:
+            self.source = "folder"
+            self._show_state()
+
+    def use_disc_tile(self):
+        """A click on the right tile: the checked disc, back in the dock."""
+        if self.disc_view is not None and self.disc_view.kind is Kind.DISC_READY:
+            self.source = "disc"
+            self._show_state()
+
     def browse_target(self):
         """Change folder…: where the disc is installed to."""
         chosen = filedialog.askdirectory(
@@ -1439,10 +1489,15 @@ class LauncherWindow:
         """RESTART AS ADMINISTRATOR: this launcher again, elevated, on the
         same folder; this window closes when Windows started it."""
         argv = ["--window", "--game-dir", self._game()]
+        cwd = None
         if not getattr(sys, "frozen", False):
+            # From source: `python -m installer.gui`, started in the project
+            # folder so the package imports (elevated, Windows would start
+            # it in System32).
             argv = ["-m", "installer.gui"] + argv
+            cwd = str(Path(__file__).resolve().parents[1])
         try:
-            started = platforms.current().restart_elevated(argv)
+            started = platforms.current().restart_elevated(argv, cwd=cwd)
         except Exception:                              # noqa: BLE001
             started = False
         if started:

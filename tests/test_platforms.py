@@ -257,6 +257,12 @@ def test_restart_elevated_uses_runas(monkeypatch):
                      windows.subprocess.list2cmdline(["a b", "--x"]), None, 1)]
     monkeypatch.setattr(windows.ctypes, "windll", make(5), raising=False)
     assert windows.restart_elevated([]) is False
+    # a working folder goes to ShellExecuteW as lpDirectory: from source,
+    # `python -m installer.gui` must start where the package is
+    seen.clear()
+    monkeypatch.setattr(windows.ctypes, "windll", make(42), raising=False)
+    assert windows.restart_elevated(["-m", "x"], cwd=r"E:\proj") is True
+    assert seen[0][4] == r"E:\proj"
 
 
 def test_ensure_shortcut_writes_the_start_menu_link(tmp_path, monkeypatch):
@@ -287,6 +293,7 @@ def test_ensure_shortcut_failure_is_none(tmp_path, monkeypatch):
 def test_linux_elevation_and_shortcut(tmp_path):
     assert linux.can_elevate() is False
     assert linux.restart_elevated([]) is False
+    assert linux.restart_elevated([], cwd=str(tmp_path)) is False
     assert linux.ensure_shortcut(tmp_path / "x") is None
     with pytest.raises(NotImplementedError):
         linux.start_game(tmp_path)

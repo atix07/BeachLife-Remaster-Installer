@@ -94,10 +94,11 @@ def platform(monkeypatch, tmp_path):
     fake.data = tmp_path / "data"
     fake.data_dir = lambda: fake.data
     fake.can_elevate = lambda: True
-    fake.restarts, fake.allow = [], True
+    fake.restarts, fake.cwds, fake.allow = [], [], True
 
-    def restart(argv):
+    def restart(argv, cwd=None):
         fake.restarts.append(list(argv))
+        fake.cwds.append(cwd)
         return fake.allow
     fake.restart_elevated = restart
     monkeypatch.setattr(gui.platforms, "current", lambda: fake)
@@ -180,6 +181,12 @@ def label(win, name):
     return win.named[name].label
 
 
+def click(win, x, y):
+    """A left click at canvas (x, y), through the canvas's hit map (the
+    test window is never mapped, so a generated event would not arrive)."""
+    W._HitMap.of(win.canvas)._click(types.SimpleNamespace(x=x, y=y))
+
+
 # --- one test per Kind ------------------------------------------------------------
 
 def test_no_game_greys_install_on_the_tiles(make):
@@ -252,6 +259,11 @@ def test_refused_unwritable_offers_restart_as_administrator(make, views,
     win.named["main"].invoke()
     assert platform.restarts == [["-m", "installer.gui", "--window",
                                   "--game-dir", FOUND]]
+    # from source the elevated Python starts in the project, where
+    # `installer` imports (ShellExecute would start it in System32)
+    project = Path(gui.__file__).resolve().parents[1]
+    assert platform.cwds == [str(project)]
+    assert (project / "installer" / "gui.py").is_file()
     assert not win.root.winfo_exists()
 
 
@@ -262,6 +274,7 @@ def test_restart_when_frozen_passes_only_the_window_args(make, views, platform,
     monkeypatch.setattr(gui.sys, "frozen", True, raising=False)
     win.named["main"].invoke()
     assert platform.restarts == [["--window", "--game-dir", FOUND]]
+    assert platform.cwds == [None]
 
 
 def test_restart_refused_by_windows_says_so(make, views, platform):
@@ -338,6 +351,62 @@ def test_the_right_tile_after_a_choice(make, views, monkeypatch):
     (disc, target, thread), = views.discs
     assert (disc, target) == (ISO, TARGET)
     assert thread is not threading.main_thread()
+
+
+def test_the_disc_tile_offers_a_drive_or_folder(make, views, monkeypatch,
+                                               tmp_path):
+    """"…or the disc drive": a folder or a drive goes to check_disc as the
+    disc, before a choice and after one."""
+    win = make("")
+    folder = tmp_path / "BLDISC"
+    folder.mkdir()
+    link = win.named["disc-drive"]
+    assert link.kind == "link" and link.label == gui.USE_DRIVE
+    tile = win.box(gui.TILES[1])
+    assert tile[0] <= link.box[0] and link.box[2] <= tile[2]
+    assert tile[1] <= link.box[1] and link.box[3] <= tile[3]
+    # above the tile's buttons, left-aligned with them
+    choose = win.named["disc-choose"].box
+    assert link.box[3] <= choose[1] and link.box[0] == choose[0]
+    monkeypatch.setattr(gui.filedialog, "askdirectory",
+                        lambda **k: str(folder))
+    link.invoke()
+    assert settle(win)
+    (disc, target, _), = views.discs
+    assert disc == str(folder) and target == TARGET
+    assert win.selected_tile == "disc"
+    assert "✓ BLDISC · Beach Life, English disc" in tile_text(win, "disc")
+    # still there after a choice, above "Change folder…" / "Other image…"
+    assert win.named["disc-drive"].box[3] <= win.named["disc-choose"].box[1]
+
+
+def test_clicking_the_found_game_tile_goes_back_to_it(make, views, platform,
+                                                      monkeypatch):
+    platform.found = Path(FOUND)
+    views[FOUND] = original()
+    win = make("")
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    win.named["disc-choose"].invoke()
+    assert settle(win)
+    assert win.selected_tile == "disc"
+    # a click on the left tile (not its button) picks the found game again
+    x0, y0, x1, y1 = win.box(gui.TILES[0])
+    click(win, (x0 + x1) // 2, y0 + 30)
+    assert settle(win)
+    assert win.selected_tile == "folder"
+    assert dock(win)[0] == "Not remastered yet"
+    assert main(win) == ("INSTALL REMASTER", True)
+    # and the right tile, filled, takes it back
+    x0, y0, x1, y1 = win.box(gui.TILES[1])
+    click(win, (x0 + x1) // 2, y0 + 30)
+    assert win.selected_tile == "disc" and main(win) == ("INSTALL", True)
+
+
+def test_the_tiles_are_not_buttons_without_something_to_choose(make):
+    win = make("")
+    x0, y0, x1, y1 = win.box(gui.TILES[0])
+    click(win, (x0 + x1) // 2, y0 + 30)
+    assert win.selected_tile is None and win.source == "folder"
 
 
 def test_change_folder_moves_the_disc_target(make, views, monkeypatch):
@@ -551,3 +620,10 @@ def test_no_argument_opens_the_window(monkeypatch):
     assert gui.entry(["--game-dir", FOUND, "--check"]) == 0
     assert seen == [("window", ""), ("window", FOUND), ("window", ""),
                     ["--game-dir", FOUND, "--check"]]
+
+
+def test_a_drive_is_named_by_its_letter(make, views):
+    win = make("")
+    win.set_disc("D:\\")
+    assert settle(win)
+    assert "✓ D:\ · Beach Life, English disc" in tile_text(win, "disc")

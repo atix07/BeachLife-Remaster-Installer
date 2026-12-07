@@ -190,12 +190,16 @@ def can_elevate() -> bool:
     return True
 
 
-def restart_elevated(argv) -> bool:
-    """Start this program again through the UAC prompt; True when it began."""
+def restart_elevated(argv, cwd=None) -> bool:
+    """Start this program again through the UAC prompt; True when it began.
+    `cwd` is its working folder (lpDirectory); without one an elevated
+    program starts in System32, where `python -m installer.gui` from source
+    cannot import the package."""
     try:
         params = subprocess.list2cmdline(list(argv))
         return ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", sys.executable, params, None, 1) > 32
+            None, "runas", sys.executable, params,
+            None if cwd is None else str(cwd), 1) > 32
     except Exception:                                  # noqa: BLE001
         return False
 
