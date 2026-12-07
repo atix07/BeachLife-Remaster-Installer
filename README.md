@@ -139,6 +139,7 @@ the widest zoom). Switch it off, or pick a thread count, in
 | | |
 | --- | --- |
 | 🏝️ **The game** | _Beach Life_ / _Virtual Resort: Spring Break_ **version 1.1**, installed. Any language: English, French, Italian, German, Spanish or Polish |
+| 🔖 **Version 1.1** | Beach Life v1.1 is required; a v1.0 game needs the official 1.1 patch first. |
 | 🪟 **Windows** | That's all. No Python, no extra downloads — everything is in the zip |
 | ⏱️ **Five minutes** | Most of it is a one-time backup of the game's sprite file |
 

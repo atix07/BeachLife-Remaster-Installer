@@ -128,6 +128,41 @@ def test_unknown_build_reports_md5_and_size(tmp_path):
     assert any(r.md5 in m for m in r.messages)
 
 
+def _text_ble(game, text):
+    (game / "Data" / "text_uk.ble").write_bytes(
+        bytes(b ^ 0xFF for b in text.encode("utf-16-le")))
+
+
+def _snapshot(game):
+    return {p.relative_to(game).as_posix(): p.read_bytes()
+            for p in game.rglob("*") if p.is_file()}
+
+
+def test_v10_is_named_before_the_script_check(tmp_path):
+    game = make_game_dir(tmp_path, b"a v1.0 exe" * 100)
+    _text_ble(game, '"MAINMENU_PLAY"\r\n"Play"\r\n')
+    before = _snapshot(game)
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNKNOWN_BUILD
+    assert r.messages == preflight.V10_MESSAGES
+    assert _snapshot(game) == before
+
+
+def test_an_unknown_v11_style_exe_keeps_the_old_message(tmp_path):
+    game = make_game_dir(tmp_path, b"x" * 1000)
+    _text_ble(game, '"MAINMENU_VERSION"\r\n"V %.1f"\r\n')
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNKNOWN_BUILD
+    assert r.messages != preflight.V10_MESSAGES
+    assert "not the build this remaster supports" in r.messages[0]
+
+
+def test_a_pristine_exe_is_never_v10(tmp_path, pristine_bytes):
+    game = make_game_dir(tmp_path, pristine_bytes)
+    _text_ble(game, '"MAINMENU_PLAY"\r\n')
+    assert not preflight.looks_like_v10(game, preflight.ENGLISH)
+
+
 def make_localised(game, text_name, language=None):
     """Turn a fixture into a localised edition: its text file, its INI."""
     (game / "Data" / "text_uk.ble").unlink()

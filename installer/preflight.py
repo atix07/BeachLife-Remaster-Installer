@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from installer import editions
+from installer import ble_diff, editions
 # The language table lives in editions.py; re-exported for callers here.
 from installer.editions import EDITIONS, ENGLISH, Edition  # noqa: F401
 
@@ -179,6 +179,47 @@ def detect_edition(game_dir) -> tuple[Edition, str]:
         if (data / edition.text).is_file():
             return edition, f"Data\\{edition.text} is present"
     return ENGLISH, "no language is set"
+
+
+PATCH_11_URL = "https://www.patches-scrolls.de/patch/553/7/20359"
+VERSION_KEY = "MAINMENU_VERSION"   # in v1.1's text file; v1.0 has no version badge
+
+V10_MESSAGES = [
+    "This looks like Beach Life v1.0, the original release. The remaster needs v1.1.",
+    "Install the official 1.1 patch for your edition (UK, European or Polish) first, "
+    "then run this again: " + PATCH_11_URL,
+    "Some copies sold or shared later have a changed exe that the official patch cannot "
+    "update; those need a v1.1 copy of the game.",
+    "Nothing has been changed.",
+]
+
+
+def looks_like_v10(game_dir, edition) -> bool:
+    """True when neither exe is the supported one and the edition's text file
+    (every byte XOR 0xFF, UTF-16LE) lacks the v1.1 version-badge key. False
+    when the text cannot be read or decoded."""
+    game_dir = Path(game_dir)
+    for name in (EXE_NAME, BACKUP_NAME):
+        exe = game_dir / name
+        try:
+            if exe.is_file() and md5_of(exe) == PRISTINE_EXE_MD5:
+                return False
+        except OSError:
+            return False
+    try:
+        raw = (game_dir / "Data" / edition.text).read_bytes()
+        text = ble_diff.decode(raw).encode("latin-1").decode("utf-16-le")
+    except (OSError, UnicodeError):
+        return False
+    return VERSION_KEY not in text
+
+
+def _v10(game_dir, edition) -> Report:
+    exe = Path(game_dir) / EXE_NAME
+    r = Report(State.UNKNOWN_BUILD, str(game_dir), str(exe), md5_of(exe),
+               exe.stat().st_size, edition=edition.name)
+    r.messages = list(V10_MESSAGES)
+    return r
 
 
 def _unsupported_edition(game_dir, edition, evidence, problems) -> Report:
@@ -408,6 +449,9 @@ def check(game_dir, patch_dir=None) -> Report:
             r.messages.append(
                 f"{evidence}, which selects the {edition.name} text.")
         return r
+
+    if looks_like_v10(game_dir, edition):
+        return _v10(game_dir, edition)
 
     # Every edition's script patches are dry-run, against the scripts the
     # install will really patch. English included: a folder whose scripts are

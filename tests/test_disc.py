@@ -16,6 +16,13 @@ FILES = {"BeachLife.exe": b"MZ" + b"e" * 3000, "BeachLife.ini": b"[Video]\r\n",
          "Data/text_uk.ble": b"t" * 70000, "Data/Sprites/BLSprite.dat": bytes(range(256)) * 600,
          "Web Links/Eidos.url": b"u"}
 
+V10_DISC = [
+    "This disc holds another version of Beach Life (perhaps the original v1.0), "
+    "which the remaster does not support.",
+    "Install it with the disc's own setup, apply the official 1.1 patch ("
+    + preflight.PATCH_11_URL + "), then choose the installed game folder instead.",
+]
+
 
 @pytest.fixture(autouse=True)
 def sources(monkeypatch):
@@ -171,7 +178,14 @@ def test_not_a_disc_at_all(tmp_path):
 def test_a_wrong_exe_is_refused(tmp_path):
     iso, man_path = build_disc(tmp_path, FILES); man = disc.load_manifest(man_path)
     r = disc.recognise(disc.open_source(iso), dataclasses.replace(man, exe_md5="f" * 32))
-    assert not r.ok and "not the supported v1.1 build" in r.messages[0]
+    assert not r.ok and r.messages == V10_DISC
+
+
+def test_another_version_of_the_disc_is_named(tmp_path):
+    _, man_path = build_disc(tmp_path / "a", FILES)
+    iso, _ = build_disc(tmp_path / "b", {**FILES, "BeachLife.exe": b"MZ" + b"o" * 3000})
+    r = disc.recognise(disc.open_source(iso), disc.load_manifest(man_path))
+    assert not r.ok and r.messages == V10_DISC
 
 
 def test_space_needed_counts_the_sprite_archive_twice(tmp_path):

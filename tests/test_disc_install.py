@@ -49,7 +49,7 @@ def test_an_unrecognised_disc_writes_nothing(tmp_path):
     assert runner.install_from_disc(other, tmp_path / "game", payload, steps.Options(),
                                     logged.append, lambda *a: None) is False
     assert not (tmp_path / "game").exists()
-    assert any("not the English one" in m for m in logged)
+    assert any("another version of Beach Life" in m for m in logged)
 
 
 @needs_pristine

@@ -44,7 +44,12 @@ _NOT_BEACH_LIFE = "This is not a Beach Life disc."
 _OTHER_DISC = ("This looks like a Beach Life disc, but not the English one "
                "this version supports.")
 _INCOMPLETE = "The disc is incomplete: {} is missing."
-_WRONG_EXE = "The game exe on this disc is not the supported v1.1 build."
+_OTHER_VERSION = [
+    "This disc holds another version of Beach Life (perhaps the original v1.0), "
+    "which the remaster does not support.",
+    "Install it with the disc's own setup, apply the official 1.1 patch ("
+    + preflight.PATCH_11_URL + "), then choose the installed game folder instead.",
+]
 _MAX_DIFFERENCES = 5
 
 
@@ -265,6 +270,8 @@ def _recognise(source, manifest):
     if not any(g in cab.groups for g in GAME_GROUPS):
         return DiscReport(False, [_NOT_BEACH_LIFE])
     found, entries = _game(cab)
+    if found.exe_md5 and found.exe_md5.lower() != manifest.exe_md5.lower():
+        return DiscReport(False, list(_OTHER_VERSION))
     if (found.files, found.dirs) != (manifest.files, manifest.dirs):
         return DiscReport(False, [_OTHER_DISC] + _differences(found, manifest))
     for path, _, _ in found.files:
@@ -283,12 +290,12 @@ def _recognise(source, manifest):
             return DiscReport(False, [_INCOMPLETE.format(f"data{volume}.cab")])
     exe = next((f for p, f in entries.items() if p.lower() == EXE.lower()), None)
     if exe is None:
-        return DiscReport(False, [_WRONG_EXE])
+        return DiscReport(False, list(_OTHER_VERSION))
     h = hashlib.md5()
     for piece in _pieces(source, cab, exe):
         h.update(piece)
     if h.hexdigest() != manifest.exe_md5.lower():
-        return DiscReport(False, [_WRONG_EXE])
+        return DiscReport(False, list(_OTHER_VERSION))
     return DiscReport(True, [manifest.title])
 
 
