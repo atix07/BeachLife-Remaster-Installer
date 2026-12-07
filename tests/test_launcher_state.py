@@ -24,7 +24,7 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(ls.platforms, "current", lambda: r.platform)
     monkeypatch.setattr(ls.preflight, "check", lambda g: r.report)
     monkeypatch.setattr(ls.launch, "check",
-                        lambda g: r.blocked or launch.Ready(Path(g), None, None))
+                        lambda g, **kw: r.blocked or launch.Ready(Path(g), None, None))
     monkeypatch.setattr(ls.steps, "REMASTER_VERSION", "1.2")
     r.report = preflight.Report(preflight.State.FRESH, str(r.game))
     return r
@@ -423,3 +423,121 @@ def test_another_launcher_on_a_disc_target_refuses_the_disc_install(run_rig, tmp
         r = ls.check_run("install-disc", None, target=target)
     assert r.code == "busy"
     assert not (tmp_path / "Games" / "BL").exists()
+
+
+# --- Linux: the states of stage 4, and one Wine probe per window ----------------
+
+@pytest.fixture
+def linux(rig, monkeypatch):
+    from installer.wine import Wine
+    rig.platform.NAME = "linux"
+    rig.screen = (1920, 1080)
+    rig.screen_calls = 0
+
+    def screen():
+        rig.screen_calls += 1
+        return rig.screen
+    rig.platform.screen_size = screen
+    rig.wine = Wine(("wine",), (11, 0), "downloaded")
+    rig.probe_calls = 0
+
+    def probe():
+        rig.probe_calls += 1
+        return rig.wine, ""
+    rig.probe = probe
+    rig.gamescope = None
+    monkeypatch.setattr(ls.shutil, "which", lambda n: rig.gamescope)
+    make(rig)
+    return rig
+
+
+def test_no_wine_offers_the_download(linux):
+    linux.blocked = launch.Blocked("no-wine", "Wine 10.0 or newer is needed.")
+    v = ls.classify(linux.game, linux.probe)
+    assert v.kind is ls.Kind.BLOCKED
+    assert (v.title, v.action) == ("Wine is needed to play", "get-wine")
+    assert v.detail == ("Wine 10.0 or newer is needed. The launcher can "
+                        "download it for you (about 70 MB).")
+    assert "wine" not in v.facts
+
+
+def test_small_screen_names_gamescope(linux, monkeypatch):
+    linux.screen = (1280, 800)
+    linux.blocked = launch.Blocked("small-screen", "x")
+    monkeypatch.setattr(ls.launch, "small_screen_advice",
+                        lambda *a, **k: "Install gamescope.")
+    v = ls.classify(linux.game, linux.probe)
+    assert (v.title, v.detail, v.action) == (
+        "This screen needs gamescope", "Install gamescope.", "none")
+    assert v.facts["screen"] == (1280, 800)
+    assert v.facts["gamescope"] is False
+
+
+def test_a_windows_copy_offers_install_here(linux):
+    linux.blocked = launch.Blocked("windows-copy", "x")
+    v = ls.classify(linux.game, linux.probe)
+    assert (v.title, v.action) == ("Remastered for Windows", "install-here")
+    assert v.detail == ("Install again here to play it on Linux. Windows will "
+                        "need its own install run again.")
+
+
+def test_running_keeps_its_own_words(linux):
+    linux.blocked = launch.Blocked("running", "Beach Life is already running.")
+    v = ls.classify(linux.game, linux.probe)
+    assert (v.title, v.detail, v.action) == (
+        "Beach Life is already running.", "", "none")
+
+
+def test_ready_on_linux_names_the_wine(linux, monkeypatch):
+    linux.gamescope = "/usr/bin/gamescope"
+    monkeypatch.setattr(ls.launch, "check", lambda g, **kw: launch.Ready(
+        Path(g), linux.wine, None))
+    v = ls.classify(linux.game, linux.probe)
+    assert v.kind is ls.Kind.READY
+    assert v.facts["wine"] == "11.0 (downloaded)"
+    assert v.facts["screen"] == (1920, 1080)
+    assert v.facts["gamescope"] is True
+
+
+def test_the_screen_is_read_once_per_classify(linux, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ls.launch, "check",
+                        lambda g, **kw: seen.append(kw) or
+                        launch.Ready(Path(g), linux.wine, None))
+    ls.classify(linux.game, linux.probe)
+    assert linux.screen_calls == 1 and seen[0]["screen"] == (1920, 1080)
+
+
+def test_original_carries_the_screen_on_linux(linux):
+    manifest.remove(linux.game)
+    linux.screen = (1280, 800)
+    v = ls.classify(linux.game, linux.probe)
+    assert v.kind is ls.Kind.ORIGINAL
+    assert v.facts["screen"] == (1280, 800) and v.facts["gamescope"] is False
+
+
+def test_disc_ready_carries_the_screen_on_linux(linux, discrig):
+    v = ls.check_disc("D:\\", "/games/bl", discrig)
+    assert v.kind is ls.Kind.DISC_READY
+    assert v.facts["screen"] == (1920, 1080) and v.facts["gamescope"] is False
+    assert v.facts["target"] == "/games/bl"
+
+
+def test_windows_sets_neither_screen_nor_gamescope(rig):
+    make(rig)
+    assert not {"screen", "gamescope", "wine"} & set(ls.classify(rig.game).facts)
+
+
+def test_the_probe_is_asked_once_until_forgotten(monkeypatch):
+    from installer import wine
+    calls = []
+    monkeypatch.setattr(wine, "find_wine",
+                        lambda data, **kw: calls.append(data) or (None, "none"))
+    monkeypatch.setattr(ls.platforms, "current",
+                        lambda: SimpleNamespace(data_dir=lambda: "D"))
+    probe = ls.WineProbe()
+    assert probe() == (None, "none") and probe() == (None, "none")
+    assert calls == ["D"]
+    probe.forget()
+    probe()
+    assert calls == ["D", "D"]

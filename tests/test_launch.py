@@ -81,6 +81,18 @@ def test_no_wine(rig):
     assert "Wine 10.0 or newer" in launch.check(rig.game).detail
 
 
+def test_a_given_probe_and_screen_replace_the_lookups(rig, monkeypatch):
+    rig.remaster()
+    monkeypatch.setattr(wine, "find_wine",
+                        lambda *a, **k: pytest.fail("probed again"))
+    rig.platform.screen_size = lambda: pytest.fail("read again")
+    other = Wine(("w",), (10, 0), "system")
+    r = launch.check(rig.game, lambda: (other, ""), (1920, 1080))
+    assert r.wine is other
+    b = launch.check(rig.game, lambda: (None, "none"), (1920, 1080))
+    assert b.code == "no-wine"
+
+
 def test_small_screen_without_gamescope(rig):
     rig.remaster()
     rig.screen = (1280, 800)

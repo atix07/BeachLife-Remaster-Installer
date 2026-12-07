@@ -49,20 +49,25 @@ def _is_linux() -> bool:
     return platforms.current().NAME == "linux"
 
 
-def small_screen():
-    """(w, h) when this is Linux and the screen is known and under 1920x1080."""
+_ASK = object()     # "read the screen yourself" (None means: size unknown)
+
+
+def small_screen(size=_ASK):
+    """(w, h) when this is Linux and the screen is known and under 1920x1080.
+    `size` is a screen already read (the caller's one `screen_size()`)."""
     if not _is_linux():
         return None
-    size = platforms.current().screen_size()
+    if size is _ASK:
+        size = platforms.current().screen_size()
     if size and (size[0] < MIN_SCREEN[0] or size[1] < MIN_SCREEN[1]):
         return size
     return None
 
 
-def small_screen_advice():
+def small_screen_advice(size=_ASK):
     """The install-time advice, or None (big or unknown screen, Windows, or
     gamescope already installed)."""
-    size = small_screen()
+    size = small_screen(size)
     if not size or shutil.which("gamescope"):
         return None
     return (f"This screen is {size[0]}x{size[1]}. Beach Life's menus need "
@@ -84,8 +89,10 @@ def _windows_copy(game_dir, made) -> bool:
         return False
 
 
-def check(game_dir):
-    """Blocked (and why), or Ready (and how to start)."""
+def check(game_dir, wine_probe=None, screen=_ASK):
+    """Blocked (and why), or Ready (and how to start). `wine_probe`: a
+    callable returning `(Wine | None, code)` that replaces `find_wine` (the
+    window's cached one); `screen`: a screen size already read."""
     game_dir = Path(game_dir)
     try:
         made = manifest.read(game_dir)
@@ -110,11 +117,12 @@ def check(game_dir):
                        "No display found. Start the game from your desktop "
                        "session.")
     from installer import wine      # Linux only: it pulls in urllib, ssl, lzma
-    found, code = wine.find_wine(plat.data_dir())
+    found, code = (wine_probe() if wine_probe is not None
+                   else wine.find_wine(plat.data_dir()))
     if found is None:
         return Blocked("no-wine", wine.explain(code) or
                        "Wine 10.0 or newer is needed to run the game.")
-    size = plat.screen_size()
+    size = plat.screen_size() if screen is _ASK else screen
     gamescope = None
     if size and (size[0] < MIN_SCREEN[0] or size[1] < MIN_SCREEN[1]):
         if not shutil.which("gamescope"):

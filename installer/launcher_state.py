@@ -2,6 +2,7 @@
 settings file, the disc check. No GUI here; classify never raises."""
 import json
 import os
+import shutil
 import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
@@ -120,7 +121,52 @@ def _resolution(game_dir, made) -> str:
     return found or str((made.options or {}).get("resolution") or "?")
 
 
-def _classify(game_dir) -> View:
+class WineProbe:
+    """One Wine lookup per window: `find_wine` runs on the first call and its
+    `(Wine | None, code)` is held until `forget()` (after a Wine download).
+    `wine` is imported inside the call: the Windows window never loads it."""
+
+    def __init__(self):
+        self._result = None
+
+    def __call__(self):
+        if self._result is None:
+            from installer import wine
+            self._result = wine.find_wine(platforms.current().data_dir())
+        return self._result
+
+    def forget(self) -> None:
+        self._result = None
+
+
+def _wine_text(found) -> str:
+    return f"{'.'.join(str(n) for n in found.version)} ({found.source})"
+
+
+def _blocked_view(result, made, facts) -> View:
+    """The BLOCKED View for `launch.Blocked`: its own words, but the
+    Linux states offer their way out."""
+    code = result.code
+    if code == "no-wine":
+        return View(Kind.BLOCKED, "Wine is needed to play",
+                    result.detail + " The launcher can download it for you "
+                    "(about 70 MB).", "get-wine", made=made, blocked=result,
+                    facts=facts)
+    if code == "small-screen":
+        advice = launch.small_screen_advice(facts.get("screen", launch._ASK))
+        return View(Kind.BLOCKED, "This screen needs gamescope",
+                    advice or result.detail, "none", made=made,
+                    blocked=result, facts=facts)
+    if code == "windows-copy":
+        return View(Kind.BLOCKED, "Remastered for Windows",
+                    "Install again here to play it on Linux. Windows will "
+                    "need its own install run again.", "install-here",
+                    made=made, blocked=result, facts=facts)
+    return View(Kind.BLOCKED, result.detail, "", "none", made=made,
+                blocked=result, facts=facts)
+
+
+def _classify(game_dir, probe=None, screen=launch._ASK) -> View:
     if game_dir is None or not _holds_the_game(game_dir):
         return View(Kind.NO_GAME, "Where is your Beach Life?", "", "none")
     try:
@@ -147,13 +193,27 @@ def _classify(game_dir) -> View:
                         f"Remaster {made.version} installed; this launcher "
                         f"has {steps.REMASTER_VERSION}", "", "update",
                         made=made)
-        result = launch.check(game_dir)
+        extra = {}
+        if probe is not None:
+            extra["wine_probe"] = probe
+        if screen is not launch._ASK:
+            extra["screen"] = screen
+        result = launch.check(game_dir, **extra)
+        facts = {}
+        if screen is not launch._ASK:
+            facts["screen"] = screen
         if isinstance(result, launch.Blocked):
-            return View(Kind.BLOCKED, result.detail, "", "none",
-                        made=made, blocked=result)
+            if result.code == "small-screen" and probe is not None:
+                found, _ = probe()          # held: check just asked it
+                if found is not None:
+                    facts["wine"] = _wine_text(found)
+            return _blocked_view(result, made, facts)
+        if result.wine is not None:
+            facts["wine"] = _wine_text(result.wine)
         detail = (f"Remaster {made.version} · Game v1.1 {made.edition} · "
                   f"{_resolution(game_dir, made)} · {game_dir}")
-        return View(Kind.READY, "Ready to play", detail, "play", made=made)
+        return View(Kind.READY, "Ready to play", detail, "play", made=made,
+                    facts=facts)
 
     report = preflight.check(game_dir)
     if report.ok:
@@ -180,11 +240,35 @@ def _can_restore(game_dir, view) -> bool:
         return False
 
 
-def classify(game_dir) -> View:
+def _linux_facts() -> dict:
+    """On Linux the screen (read once: `(w, h)` or None) and whether
+    gamescope is installed; on Windows nothing. Runs on the worker."""
     try:
-        view = _classify(game_dir)
+        plat = platforms.current()
+        if plat.NAME != "linux":
+            return {}
+        return {"screen": plat.screen_size(),
+                "gamescope": shutil.which("gamescope") is not None}
+    except Exception:                                  # noqa: BLE001
+        return {}
+
+
+def classify(game_dir, wine_probe=None) -> View:
+    """`wine_probe`: the window's `WineProbe`, so Wine is looked up once per
+    window; without one, `launch.check` probes for itself (Windows) or a
+    probe local to this call shares the lookup (Linux)."""
+    facts = _linux_facts()
+    try:
+        if "screen" in facts:
+            view = _classify(game_dir, wine_probe or WineProbe(),
+                             facts["screen"])
+        else:
+            view = _classify(game_dir, wine_probe)
     except Exception as exc:
-        return _refused(f"Could not check this folder: {exc}")
+        view = _refused(f"Could not check this folder: {exc}")
+        view.facts.update(facts)
+        return view
+    view.facts.update(facts)
     view.can_restore = _can_restore(game_dir, view)
     return view
 
@@ -266,6 +350,7 @@ def check_run(kind, game_dir, target=None) -> Refusal | None:
 
 def check_disc(disc_path, target_dir, payload_dir) -> View:
     """DISC_READY when the disc is the one the payload knows, else REFUSED."""
+    facts = _linux_facts()
     try:
         manifest_file = disc.manifest_path(payload_dir)
         if not Path(manifest_file).is_file():
@@ -284,5 +369,5 @@ def check_disc(disc_path, target_dir, payload_dir) -> View:
     return View(Kind.DISC_READY, "Ready to install",
                 "The game is unpacked from your disc image and checked file "
                 "by file, then remastered.", "install",
-                facts={"disc": DISC_NAME, "needs_gb": gb,
+                facts={**facts, "disc": DISC_NAME, "needs_gb": gb,
                        "target": str(target_dir)})
