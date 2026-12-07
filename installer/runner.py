@@ -17,6 +17,7 @@ twice. Some tools guard against this individually by preferring the pristine
 archive; relying on each of them to do so is not a design.
 """
 import contextlib
+import dataclasses
 import datetime
 import importlib.util
 import io
@@ -365,6 +366,10 @@ def reconfigure(game_dir, payload_dir, options, log, progress) -> bool:
     if platforms.current().game_running(game_dir):
         log(RUNNING)
         return False
+
+    # A reconfigure never changes the target; that is a reinstall.
+    options = dataclasses.replace(options, target=current.options.get(
+        "target", platforms.current().DEFAULT_TARGET))
 
     try:
         plan = steps.reconfigure_plan(

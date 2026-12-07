@@ -15,6 +15,8 @@ TOUCHED = ("BeachLife.ini", "DDrawCompat-BeachLife.ini", "ddraw.dll",
 
 X = steps.Options(resolution="1920x1080", hud_scale="1", display_filter="pixel",
                   multicore=False, target="windows")
+X2 = steps.Options(resolution="1920x1080", hud_scale="1",
+                   display_filter="smooth", multicore=False)
 Y = steps.Options(resolution="2560x1440", hud_scale="1.25",
                   display_filter="sharp", multicore=True, target="windows")
 
@@ -63,6 +65,15 @@ def test_reconfigure_equals_a_fresh_config_for_the_files_it_touches(tmp_path):
     run_plan(a, X)
     run_plan(a, Y)
     run_plan(b, Y)
+    # X2 -> Y as well: the smooth filter writes no DDrawCompat edit
+    c = make_game(tmp_path / "c", with_manifest=False)
+    run_plan(c, X2)
+    run_plan(c, Y)
+    for name in TOUCHED:
+        fc, fb = c / name, b / name
+        assert fc.exists() == fb.exists(), name
+        if fc.exists():
+            assert fc.read_bytes() == fb.read_bytes(), name
     for name in TOUCHED:
         fa, fb = a / name, b / name
         assert fa.exists() == fb.exists(), name
@@ -125,6 +136,19 @@ def test_reconfigure_failure_keeps_the_old_manifest(tmp_path, monkeypatch):
                               lambda *a: None) is False
     assert "Apply failed. Use Repair in Game files." in log
     assert manifest.read(game).options == opts_dict(X)
+
+
+def test_reconfigure_never_changes_the_target(tmp_path):
+    wine = steps.Options(target="wine")
+    game = make_game(tmp_path / "g", options=wine)
+    # the caller passes the default target ("windows") by mistake
+    assert runner.reconfigure(game, PAYLOAD, steps.Options(
+        resolution="2560x1440"), quiet, lambda *a: None)
+    for name in steps.DDRAWCOMPAT_FILES:
+        assert not (game / name).exists(), name
+    after = manifest.read(game).options
+    assert after["target"] == "wine"
+    assert after["resolution"] == "2560x1440"
 
 
 def test_apply_kind_table():
