@@ -1,0 +1,712 @@
+"""The launcher window's runs (Task 10): installing over the loading screens
+(mockup 3), the ETA, the honest failure texts, uninstall's question, the
+Details log, and what happens after a successful install.
+
+The runner is a recording stand-in (as `ready` in test_gui_window.py), and
+so are `launcher_state.classify` / `check_disc` and the platform (its data
+folder in tmp), so no test reads or writes the real settings file or the
+real game. Skipped where Tk cannot open a display.
+"""
+import inspect
+import random
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
+
+from installer import gui, gui_art, launcher_state, preflight, runner, steps
+from installer import gui_widgets as W
+from installer.launcher_state import Kind, View
+
+FOUND = r"C:\Program Files (x86)\Eidos Interactive\Beach Life"
+TARGET = r"C:\Games\Beach Life"
+ISO = r"D:\Downloads\Beachlife.iso"
+
+UPDATE_FAILED = ("The update failed. Your game is back to the original "
+                 "version; your saves are untouched. Install again to retry.")
+REPAIR_FAILED = ("The repair failed. Your game is back to the original "
+                 "version; your saves are untouched. Install again to retry.")
+UNINSTALL_ASK = ("This removes the remaster and puts the game back exactly as "
+                 "it was. The original game stays installed.\n\nContinue?")
+DISC_KEPT_LINE = ("The game itself is installed and original; only the "
+                  "remaster step failed.")
+
+
+# --- views -------------------------------------------------------------------
+
+def original(game=FOUND):
+    report = preflight.Report(state=preflight.State.FRESH, game_dir=game,
+                              messages=["Beach Life v1.1, original."])
+    return View(Kind.ORIGINAL, "Not remastered yet", "", "install-remaster",
+                report=report)
+
+
+def made(version="1.2", options=None):
+    return types.SimpleNamespace(version=version, options=options or {},
+                                 edition="English")
+
+
+def ready(game=FOUND, options=None):
+    return View(Kind.READY, "Ready to play",
+                f"Remaster 1.2 · Game v1.1 English · 1920x1080 · {game}",
+                "play", made=made("1.2", options))
+
+
+def outdated(options=None):
+    return View(Kind.OUTDATED, "Remaster 1.1 installed; this launcher has 1.2",
+                "", "update", made=made("1.1", options))
+
+
+def disc_ready(target=TARGET):
+    return View(Kind.DISC_READY, "Ready to install", "", "install",
+                facts={"disc": "Beach Life, English disc", "needs_gb": 1.2,
+                       "target": str(target)})
+
+
+# --- fixtures ------------------------------------------------------------------
+
+@pytest.fixture
+def platform(monkeypatch, tmp_path):
+    """The platform layer: no search, a tmp data folder, the default disc
+    target, and the Start-menu shortcut recorded."""
+    real = gui.platforms.current()
+    fake = types.SimpleNamespace(**{n: getattr(real, n) for n in real.INTERFACE})
+    fake.find_game = lambda: None
+    fake.default_game_dir = lambda: Path(TARGET)
+    fake.data = tmp_path / "data"
+    fake.data_dir = lambda: fake.data
+    fake.shortcuts = []
+    fake.link = tmp_path / "Beach Life Remaster.lnk"
+
+    def ensure_shortcut(target):
+        fake.shortcuts.append((target, threading.current_thread()))
+        return fake.link
+    fake.ensure_shortcut = ensure_shortcut
+    monkeypatch.setattr(gui.platforms, "current", lambda: fake)
+    return fake
+
+
+@pytest.fixture
+def views(monkeypatch):
+    """folder -> View for the stand-in classify (NO_GAME for anything else);
+    `disc` for check_disc. `calls` counts the classifications."""
+    table = {}
+    table_calls = []
+
+    def classify(game_dir):
+        table_calls.append(game_dir)
+        key = None if game_dir is None else str(game_dir)
+        return table.get(key) or View(Kind.NO_GAME, "Where is your Beach Life?",
+                                      "", "none")
+
+    monkeypatch.setattr(gui.launcher_state, "classify", classify)
+    monkeypatch.setattr(gui.launcher_state, "check_disc",
+                        lambda disc, target, payload: disc_ready(target))
+    monkeypatch.setattr(gui.backup, "exists", lambda game: False)
+    return types.SimpleNamespace(table=table, calls=table_calls)
+
+
+class Runner:
+    """The runner, recorded: each call logs `lines`, reports `steps`, waits
+    on `gate` when one is set, runs `then` and returns `result`."""
+
+    def __init__(self):
+        self.calls = []
+        self.result = True
+        self.steps = [(1, 2, "Step one")]
+        self.lines = ["did a thing"]
+        self.gate = None
+        self.then = None
+
+    def _go(self, name, args, log, progress):
+        self.calls.append((name, args, threading.current_thread()))
+        for step in self.steps:
+            progress(*step)
+        for line in self.lines:
+            log(line)
+        if self.gate is not None:
+            self.gate.wait(10)
+        if self.then is not None:
+            self.then()
+        return self.result
+
+    def install(self, game, payload, options, log, progress):
+        return self._go("install", (str(game), options), log, progress)
+
+    def install_from_disc(self, disc, target, payload, options, log, progress):
+        return self._go("install_from_disc", (str(disc), str(target), options),
+                        log, progress)
+
+    def restore(self, game, log):
+        return self._go("restore", (str(game),), log, lambda *a: None)
+
+
+@pytest.fixture
+def rec(monkeypatch):
+    r = Runner()
+    for name in ("install", "install_from_disc", "restore"):
+        monkeypatch.setattr(gui.runner, name, getattr(r, name))
+    yield r
+    if r.gate is not None:
+        r.gate.set()
+
+
+def wait(win, until, timeout=5.0):
+    """Drain the worker's messages until `until()`."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        win.process_messages()
+        if until():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def settle(win, timeout=5.0):
+    return wait(win, lambda: not win.refreshing, timeout)
+
+
+@pytest.fixture
+def make(tk_root, platform, views):
+    tops = []
+
+    def build(initial_dir=""):
+        top = tk.Toplevel(tk_root)
+        tops.append(top)
+        w = gui.LauncherWindow(top, str(initial_dir))
+        assert settle(w)
+        return w
+    yield build
+    for top in tops:
+        if top.winfo_exists():
+            top.destroy()
+
+
+def text(win, item):
+    return win.canvas.itemcget(item, "text")
+
+
+def failure(win):
+    """The failure text as the dock shows it: the red headline, then the
+    rest on the detail line."""
+    title, detail = text(win, win.dock_title_id), text(win, win.dock_detail_id)
+    return f"{title} {detail}" if detail else title
+
+
+def tagged(win, tag):
+    return win.canvas.find_withtag(tag)
+
+
+def started(win):
+    """The run is drawn: the busy dock is up."""
+    return win.screen == "installing" and win.step_id is not None
+
+
+# --- the busy screen (mockup 3) ---------------------------------------------------
+
+def test_the_busy_screen_follows_mockup_3(make, views, rec):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    assert win.tiles_shown and tagged(win, "chip")
+    rec.steps = [(41, 52, "Building the 1.25x HUD")]
+    rec.gate = threading.Event()
+    win.named["main"].invoke()
+    assert wait(win, lambda: "41" in text(win, win.step_count_id))
+    assert win.busy and win.screen == "installing"
+    # the tiles, pills, chip and logo are gone; a loading screen is behind
+    for name in ("Options", "Game files", "About", "main", "folder-choose",
+                 "disc-choose", "disc-drive", "folder-tile", "disc-tile"):
+        assert name not in win.named
+    for tag in ("chip", "tile-folder", "tile-disc"):
+        assert not tagged(win, tag)
+    assert win.backdrop_name in gui_art.LOADING
+    # the dock: the step, "step i of n", the bar, Details
+    assert text(win, win.step_id) == "Building the 1.25x HUD"
+    assert text(win, win.step_count_id).startswith("step 41 of 52")
+    assert abs(win.bar.fraction - 41 / 52) < 1e-9
+    details = win.named["details"]
+    assert details.label == "Details ▴" and details.kind == "link"
+    dock = tuple(win.px(v) for v in gui.DOCK)
+    for box in (details.box, win.canvas.bbox(win.step_id),
+                win.canvas.bbox(win.step_count_id)):
+        assert dock[0] < box[0] and box[2] < dock[2]
+        assert dock[1] < box[1] and box[3] < dock[3]
+    assert win.canvas.bbox(win.step_count_id)[2] < details.box[0]
+    # closing is refused while busy
+    win.on_close()
+    assert win.root.winfo_exists()
+    details.invoke()
+    assert win.details_open and "Copy log" in win.named
+    rec.gate.set()
+    assert wait(win, lambda: not win.busy)
+
+
+def test_backdrop_cycles_loading_screens_without_repeats(make, views, rec,
+                                                         monkeypatch):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    win.rng = random.Random(7)
+    built = []
+    frosted = gui_art.frosted
+    monkeypatch.setattr(gui.gui_art, "frosted",
+                        lambda *a, **k: built.append(1) or frosted(*a, **k))
+    rec.steps, rec.lines, rec.gate = [], [], threading.Event()
+    win.run("install")
+    assert started(win)
+    names = [win.backdrop_name]
+    for i in range(1, 25):
+        win.messages.put(("progress", (i, 24, f"step {i}")))
+        win.process_messages()
+        names.append(win.backdrop_name)
+    assert set(names) <= set(gui_art.LOADING)
+    for i in range(1, 25):
+        changed = names[i] != names[i - 1]
+        assert changed == (i % gui.BACKDROP_EVERY == 0), (i, names)
+    assert gui.BACKDROP_EVERY == 4
+    # each look composited once (its frosted dock), never once per step
+    assert len(built) == len(set(names))
+    rec.gate.set()
+    assert wait(win, lambda: not win.busy)
+
+
+def test_the_backdrop_never_repeats_whatever_the_draw(make, views, rec):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    rec.steps, rec.lines, rec.gate = [], [], threading.Event()
+    for seed in range(20):
+        win.rng = random.Random(seed)
+        win.art_index = None
+        win.show_installing("install")
+        before = win.backdrop_name
+        for i in range(1, 41):
+            win._progress(i, 40, "x")                  # noqa: SLF001
+            if i % gui.BACKDROP_EVERY == 0:
+                assert win.backdrop_name != before
+            before = win.backdrop_name
+    rec.gate.set()
+
+
+@pytest.mark.parametrize("i, n, elapsed, eta", [
+    (1, 52, 2, ""),
+    (2, 52, 4, ""),
+    (3, 52, 3, " · about a minute left"),             # 49 s
+    (41, 52, 205, " · about a minute left"),           # 55 s (mockup 3)
+    (40, 52, 80, " · less than a minute left"),        # 24 s
+    (44, 52, 220, " · less than a minute left"),       # 40 s
+    (43, 52, 430, " · about 2 minutes left"),          # 90 s
+    (3, 52, 6, " · about 2 minutes left"),             # 98 s
+    (10, 52, 100, " · about 7 minutes left"),          # 420 s
+    (52, 52, 300, " · less than a minute left"),
+])
+def test_the_eta(make, views, rec, i, n, elapsed, eta):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    now = [1000.0]
+    win.clock = lambda: now[0]
+    rec.steps, rec.lines, rec.gate = [], [], threading.Event()
+    win.run("install")
+    assert started(win)
+    now[0] += elapsed
+    win.messages.put(("progress", (i, n, "Building")))
+    win.process_messages()
+    assert text(win, win.step_count_id) == f"step {i} of {n}{eta}"
+    rec.gate.set()
+    assert wait(win, lambda: not win.busy)
+
+
+def test_eta_wording():
+    assert gui._eta(3, 3, 52) == " · about a minute left"
+    assert gui._eta(44.9, 1, 2) == " · less than a minute left"
+    assert gui._eta(45, 1, 2) == " · about a minute left"
+    assert gui._eta(89, 1, 2) == " · about a minute left"
+    assert gui._eta(90, 1, 2) == " · about 2 minutes left"
+    assert gui._eta(150, 1, 2) == " · about 3 minutes left"
+    assert gui._eta(10, 0, 2) == ""
+
+
+# --- the failures -------------------------------------------------------------
+
+def test_the_failure_texts_are_the_approved_copy():
+    assert gui.FAILED["install"] == ("Install failed. Your game was put back "
+                                     "as it was.")
+    assert gui.FAILED["update"] == UPDATE_FAILED
+    assert gui.FAILED["repair"] == REPAIR_FAILED
+    assert gui.FAILED["uninstall"] == "Uninstall failed. See Details."
+    assert gui.FAILED["install-disc"] == "Install failed. Nothing was installed."
+    assert gui.FAILED_DISC_KEPT == ("Install failed. The game is installed and "
+                                    "original; only the remaster step failed.")
+    assert set(gui.FAILED) == set(gui.RUNS)
+
+
+def test_the_disc_line_is_the_runners():
+    """The disc failure text depends on this exact line from the runner."""
+    assert gui.DISC_KEPT == DISC_KEPT_LINE
+    assert DISC_KEPT_LINE in inspect.getsource(runner.install_from_disc)
+
+
+def _fail(win, rec, kind, monkeypatch, **run):
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    rec.result = False
+    win.run(kind, **run)
+    assert wait(win, lambda: win.screen == "failed")
+
+
+def _check_failed(win, expected):
+    assert failure(win) == expected
+    assert win.canvas.itemcget(win.dock_title_id, "fill") == W.RED
+    assert win.dock_dot.colour == W.RED
+    assert win.bar is not None and win.bar.failed and win.bar.colour == W.RED
+    assert win.details_open
+    assert "did a thing" in text(win, win.log_text_id)
+    assert win.named["main"].label == "BACK" and win.named["main"].enabled
+    assert not win.busy
+    for name in ("Options", "Game files", "About"):
+        assert name not in win.named
+    # the whole text is on screen, inside the dock and left of BACK
+    dock = tuple(win.px(v) for v in gui.DOCK)
+    for item in (win.dock_title_id, win.dock_detail_id):
+        x0, y0, x1, y1 = win.canvas.bbox(item)
+        assert dock[0] < x0 and x1 < win.named["main"].box[0]
+        assert dock[1] < y0 and y1 < dock[3]
+    assert "…" not in failure(win)
+
+
+@pytest.mark.parametrize("kind, view, expected", [
+    ("install", original, "Install failed. Your game was put back as it was."),
+    ("update", outdated, UPDATE_FAILED),
+    ("repair", ready, REPAIR_FAILED),
+    ("uninstall", ready, "Uninstall failed. See Details."),
+])
+def test_a_failure_names_the_operation(make, views, rec, monkeypatch, kind,
+                                       view, expected):
+    views.table[FOUND] = view()
+    win = make(FOUND)
+    _fail(win, rec, kind, monkeypatch)
+    _check_failed(win, expected)
+    # BACK: a fresh refresh, and the folder's state again
+    before = len(views.calls)
+    win.named["main"].invoke()
+    assert win.screen == "home" and not win.details_open
+    assert len(views.calls) == before + 1
+    assert settle(win)
+    assert text(win, win.dock_title_id) == view().title
+    assert "Options" in win.named
+
+
+def test_the_bar_turns_red_where_it_stopped(make, views, rec, monkeypatch):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    rec.steps = [(5, 52, "Patching the exe"), (13, 52, "Building the HUD")]
+    _fail(win, rec, "install", monkeypatch)
+    assert abs(win.bar.fraction - 13 / 52) < 1e-9 and win.bar.failed
+    # the loading screen stays behind the failure
+    assert win.backdrop_name in gui_art.LOADING
+
+
+def test_escape_closes_details_then_goes_back(make, views, rec, monkeypatch):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    _fail(win, rec, "install", monkeypatch)
+    win.back()
+    assert not win.details_open and win.screen == "failed"
+    win.back()
+    assert win.screen == "home"
+
+
+def test_the_failed_dock_reopens_details(make, views, rec, monkeypatch):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    _fail(win, rec, "install", monkeypatch)
+    win.back()
+    assert not win.details_open
+    link = win.named["details"]
+    assert link.box[2] < win.named["main"].box[0]
+    link.invoke()
+    assert win.details_open
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_disc_failure_says_what_is_left(make, views, rec, monkeypatch,
+                                         kept):
+    win = make("")
+    win.set_disc(ISO)
+    assert settle(win)
+    rec.lines = ["did a thing"] + ([DISC_KEPT_LINE] if kept else [])
+    _fail(win, rec, "install-disc", monkeypatch)
+    _check_failed(win, gui.FAILED_DISC_KEPT if kept else
+                  gui.FAILED["install-disc"])
+    assert rec.calls[0][0] == "install_from_disc"
+    assert rec.calls[0][1][:2] == (ISO, TARGET)
+    # the original game the unpack left is the folder from now on
+    win.named["main"].invoke()
+    assert settle(win)
+    assert win._game() == (TARGET if kept else "")       # noqa: SLF001
+
+
+def test_a_running_game_is_a_failure_with_its_reason(make, views, rec,
+                                                     monkeypatch):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    rec.lines = ["did a thing", runner.RUNNING]
+    _fail(win, rec, "install", monkeypatch)
+    assert "Close the game first" in text(win, win.log_text_id)
+
+
+def test_an_unknown_run_is_refused(make):
+    win = make("")
+    with pytest.raises(ValueError):
+        win.run("format-c")
+
+
+# --- what each run hands the runner -------------------------------------------
+
+def test_install_uses_the_windows_options(make, views, rec):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    win.controls_var.set(False)
+    win.hud_scale_var.set("Up to 1.25x")
+    win.named["main"].invoke()
+    assert wait(win, lambda: not win.busy and rec.calls)
+    name, (game, options), thread = rec.calls[0]
+    assert (name, game) == ("install", FOUND)
+    assert thread is not threading.main_thread()
+    assert options == steps.Options(
+        resolution=win.res_var.get(), controls=False, cursors=True,
+        wrapper=True, hud_scale="1.25", display_filter="smooth",
+        multicore=win.multicore_var.get(),
+        target=gui.platforms.current().DEFAULT_TARGET)
+
+
+MANIFEST = {"resolution": "2560x1440", "controls": False, "cursors": True,
+            "wrapper": True, "hud_scale": "1.75", "display_filter": "sharp",
+            "multicore": False, "target": "windows", "retired_option": 3}
+
+
+@pytest.mark.parametrize("kind", ["update", "repair"])
+def test_update_and_repair_use_the_manifests_options(make, views, rec,
+                                                     platform, kind):
+    platform.DEFAULT_TARGET = "wine"
+    views.table[FOUND] = (outdated(MANIFEST) if kind == "update"
+                          else ready(options=MANIFEST))
+    win = make(FOUND)
+    win.controls_var.set(True)           # the window's choices are not used
+    if kind == "update":
+        assert win.named["main"].label == "UPDATE"
+        win.named["main"].invoke()
+    else:
+        win.run("repair")
+    assert wait(win, lambda: not win.busy and rec.calls)
+    name, (game, options), _ = rec.calls[0]
+    assert (name, game) == ("install", FOUND)
+    assert options == steps.Options(
+        resolution="2560x1440", controls=False, cursors=True, wrapper=True,
+        hud_scale="1.75", display_filter="sharp", multicore=False,
+        target="wine")
+
+
+def test_apply_reinstall_runs_the_given_options(make, views, rec,
+                                                monkeypatch):
+    views.table[FOUND] = ready()
+    win = make(FOUND)
+    opts = steps.Options(resolution="2560x1440", cursors=False)
+    win.run("apply-reinstall", opts)
+    assert wait(win, lambda: not win.busy and rec.calls)
+    assert rec.calls[0][:2] == ("install", (FOUND, opts))
+    rec.calls.clear()
+    _fail(win, rec, "apply-reinstall", monkeypatch, options=opts)
+    _check_failed(win, gui.FAILED["apply-reinstall"])
+
+
+def test_the_disc_install_goes_to_its_target(make, views, rec, platform):
+    win = make("")
+    win.set_disc(ISO)
+    assert settle(win)
+    assert win.named["main"].label == "INSTALL"
+    rec.then = lambda: views.table.__setitem__(TARGET, ready(TARGET))
+    win.named["main"].invoke()
+    assert wait(win, lambda: not win.busy and rec.calls)
+    assert settle(win)
+    name, (disc, target, options), _ = rec.calls[0]
+    assert (name, disc, target) == ("install_from_disc", ISO, TARGET)
+    assert options == win._options()                     # noqa: SLF001
+    assert win._game() == TARGET and win.disc_path is None  # noqa: SLF001
+    assert launcher_state.load_settings(platform.data).game_dir == TARGET
+    assert text(win, win.dock_title_id) == "Ready to play"
+
+
+# --- uninstall ------------------------------------------------------------------
+
+def test_uninstall_asks_first(make, views, rec, monkeypatch):
+    views.table[FOUND] = ready()
+    win = make(FOUND)
+    asked = []
+    answer = [False]
+
+    def askyesno(title, message, **k):
+        asked.append((title, message))
+        return answer[0]
+    monkeypatch.setattr(gui.messagebox, "askyesno", askyesno)
+    win.run("uninstall")
+    assert asked == [("Beach Life Remaster", UNINSTALL_ASK)]
+    assert not win.busy and rec.calls == []
+    answer[0] = True
+    win.run("uninstall")
+    assert wait(win, lambda: not win.busy and rec.calls)
+    assert rec.calls[0][:2] == ("restore", (FOUND,))
+
+
+def test_game_files_uninstall_runs_the_uninstall(make, views, rec,
+                                                 monkeypatch):
+    views.table[FOUND] = ready()
+    win = make(FOUND)
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    win.show_panel("files")
+    win.named["uninstall"].invoke()
+    assert wait(win, lambda: not win.busy and rec.calls)
+    assert rec.calls[0][0] == "restore"
+
+
+def frozen(monkeypatch, tmp_path):
+    """A frozen build (PyInstaller's sys.frozen, its unpack folder)."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "bundle"),
+                        raising=False)
+
+
+# --- after a success --------------------------------------------------------------
+
+def test_success_refreshes_to_play(make, views, rec, platform):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    rec.then = lambda: views.table.__setitem__(FOUND, ready())
+    before = len(views.calls)
+    win.named["main"].invoke()
+    assert wait(win, lambda: not win.busy)
+    assert settle(win)
+    assert len(views.calls) == before + 1
+    assert win.screen == "home"
+    assert text(win, win.dock_title_id) == "Ready to play"
+    assert (win.named["main"].label, win.named["main"].enabled) == ("PLAY", True)
+    assert platform.shortcuts == []           # not frozen: no shortcut
+
+
+def test_frozen_success_makes_the_start_menu_shortcut(make, views, rec,
+                                                      platform, monkeypatch,
+                                                      tmp_path):
+    exe = tmp_path / "Beach Life Remaster" / "BeachLifeRemaster.exe"
+    frozen(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    rec.then = lambda: views.table.__setitem__(FOUND, ready())
+    win.run("install")
+    assert wait(win, lambda: not win.busy)
+    assert settle(win)
+    assert len(platform.shortcuts) == 1
+    target, thread = platform.shortcuts[0]
+    assert target == exe and thread is not threading.main_thread()
+    s = launcher_state.load_settings(platform.data)
+    assert s.shortcut_target == str(platform.link)
+
+
+def test_no_shortcut_after_a_failure_or_an_uninstall(make, views, rec,
+                                                     platform, monkeypatch,
+                                                     tmp_path):
+    frozen(monkeypatch, tmp_path)
+    views.table[FOUND] = ready()
+    win = make(FOUND)
+    _fail(win, rec, "install", monkeypatch)
+    win.named["main"].invoke()
+    assert settle(win)
+    rec.result = True
+    win.run("uninstall")
+    assert wait(win, lambda: not win.busy)
+    assert platform.shortcuts == []
+
+
+def test_a_read_only_settings_folder_costs_a_log_line(make, views, rec,
+                                                      platform, monkeypatch,
+                                                      tmp_path):
+    frozen(monkeypatch, tmp_path)
+    views.table[FOUND] = original()
+    win = make(FOUND)
+
+    def refuse(data_dir, s):
+        raise OSError("read-only")
+    monkeypatch.setattr(gui.launcher_state, "save_settings", refuse)
+    win.run("install")
+    assert wait(win, lambda: not win.busy)
+    assert settle(win)
+    assert len(platform.shortcuts) == 1
+    assert any("Could not save the launcher settings" in line
+               for line in win.log_lines)
+    assert win.screen == "home"
+
+
+# --- Details --------------------------------------------------------------------
+
+def test_details_opened_while_busy_survives_the_refresh(make, views, rec):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    rec.gate = threading.Event()
+    rec.then = lambda: views.table.__setitem__(FOUND, ready())
+    win.run("install")
+    assert wait(win, lambda: "did a thing" in win.log_lines)
+    win.named["details"].invoke()
+    assert win.details_open and "Copy log" in win.named
+    assert "did a thing" in text(win, win.log_text_id)
+    rec.gate.set()
+    assert wait(win, lambda: not win.busy)
+    assert settle(win)
+    assert text(win, win.dock_title_id) == "Ready to play"
+    assert win.details_open and "Copy log" in win.named
+    assert "did a thing" in text(win, win.log_text_id)
+
+
+def test_details_keeps_its_glass_when_the_backdrop_changes(make, views, rec):
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    rec.steps, rec.lines, rec.gate = [], [], threading.Event()
+    win.run("install")
+    assert started(win)
+    win.toggle_details()
+    glass = [i for i in tagged(win, "details") if win.canvas.type(i) == "image"]
+    for i in range(1, 9):
+        win.messages.put(("progress", (i, 24, "x")))
+    win.process_messages()
+    order = list(win.canvas.find_all())
+    backdrop = tagged(win, "backdrop")
+    assert len(backdrop) == 1
+    assert order.index(backdrop[0]) < order.index(glass[0])
+    rec.gate.set()
+    assert wait(win, lambda: not win.busy)
+
+
+def test_details_over_a_panel_hides_the_panel_completely(make, views):
+    views.table[FOUND] = ready()
+    win = make(FOUND)
+    win.show_panel("options")
+    c = win.canvas
+    panel = [i for i in c.find_overlapping(*win.box(gui.PANEL))
+             if "backdrop" not in c.gettags(i)]
+    assert any(c.type(i) == "line" for i in panel)        # the rules
+    assert any(c.type(i) == "text" for i in panel)
+    before = [i for i in c.find_all() if i in panel]
+    win.toggle_details()
+    order = list(c.find_all())
+    art = tagged(win, "backdrop")[0]
+    for i in panel:
+        # under the art itself, not merely under the glass
+        assert order.index(i) < order.index(art), c.type(i)
+    # a widget under it still repaints (focus moves off it)
+    win.named["resolution"].focus(True)
+    win.named["resolution"].focus(False)
+    win.toggle_details()
+    order = list(c.find_all())
+    assert [i for i in order if i in panel] == before       # the same order
+    assert all(order.index(i) > order.index(art) for i in panel)

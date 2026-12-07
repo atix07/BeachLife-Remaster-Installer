@@ -285,9 +285,11 @@ def test_the_window_uses_the_bundled_font(win):
         ("Nunito", "{Nunito", win.family, "{" + win.family))
 
 
-# --- busy, done, failed (provisional until Task 10) ----------------------------
+# --- busy, done, failed (the runs themselves: tests/test_gui_install.py) -------
 
 def test_busy_hides_the_pills_and_shows_a_bar(win):
+    win.busy = True
+    win.show_installing("install")
     win.messages.put(("progress", (22, 44, "Building the 1.25x HUD")))
     win.drain()
     assert win.screen == "installing"
@@ -296,7 +298,13 @@ def test_busy_hides_the_pills_and_shows_a_bar(win):
     assert win.bar is not None and abs(win.bar.fraction - 0.5) < 1e-9
     assert "Building the 1.25x HUD" in win.canvas.itemcget(win.step_id, "text")
     assert "22" in win.canvas.itemcget(win.step_count_id, "text")
-    assert win.art_index == 3
+    win.busy = False
+
+
+def test_a_stray_progress_message_is_ignored(win):
+    win.messages.put(("progress", (22, 44, "Building the 1.25x HUD")))
+    win.drain()
+    assert win.screen == "home" and "Options" in win.named
 
 
 def test_install_passes_the_options(ready):
@@ -309,7 +317,8 @@ def test_install_passes_the_options(ready):
     assert pump(win, lambda: not win.busy and "options" in seen)
     assert seen["options"] == steps.Options(
         resolution=win.res_var.get(), controls=True, cursors=True,
-        wrapper=True, hud_scale="auto", display_filter="smooth")
+        wrapper=True, hud_scale="auto", display_filter="smooth",
+        target=gui.platforms.current().DEFAULT_TARGET)
     assert win.screen == "home"
 
 
@@ -317,7 +326,7 @@ def test_hud_and_scaling_reach_options(ready):
     win, seen = ready
     win.hud_scale_var.set("Up to 1.25x")
     win.display_filter_var.set("Sharp")
-    win.install()
+    win.run("install")
     assert pump(win, lambda: not win.busy and "options" in seen)
     assert seen["options"].hud_scale == "1.25"
     assert seen["options"].display_filter == "sharp"
@@ -327,7 +336,7 @@ def test_scaling_is_not_written_without_ddrawcompat(ready):
     win, seen = ready
     win.display_filter_var.set("Sharp")
     win.wrapper_var.set(False)
-    win.install()
+    win.run("install")
     assert pump(win, lambda: not win.busy and "options" in seen)
     assert seen["options"].display_filter == "smooth"
 
@@ -335,11 +344,13 @@ def test_scaling_is_not_written_without_ddrawcompat(ready):
 def test_failure_opens_details_and_back_works(ready):
     win, seen = ready
     seen["result"] = False
-    win.install()
+    win.run("install")
     assert pump(win, lambda: win.screen == "failed")
     assert win.details_open
     assert win.dock_dot.colour == W.RED
-    assert win.canvas.itemcget(win.dock_title_id, "text") == gui.FAILED["Install"]
+    shown = (win.canvas.itemcget(win.dock_title_id, "text") + " "
+             + win.canvas.itemcget(win.dock_detail_id, "text"))
+    assert shown == gui.FAILED["install"]
     win.back()                     # first Escape closes Details
     assert not win.details_open
     win.back()
@@ -353,7 +364,7 @@ def test_back_after_a_failure_keeps_the_hud_choice(ready):
     seen["result"] = False
     win.hud_scale_var.set("Classic (1x)")
     win.display_filter_var.set("Sharp")
-    win.install()
+    win.run("install")
     assert pump(win, lambda: win.screen == "failed")
     win.named["main"].invoke()
     assert win.screen == "home"
@@ -369,7 +380,7 @@ def test_a_failing_message_does_not_stop_the_loop(win, monkeypatch):
     monkeypatch.setattr(win, "_progress", boom)
     win.busy = True
     win.messages.put(("progress", (1, 2, "x")))
-    win.messages.put(("done", (True, "Install")))
+    win.messages.put(("done", (True, "install")))
     win.drain()
     assert not win.busy and win.screen == "home"
     assert win._after is not None

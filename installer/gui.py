@@ -33,8 +33,10 @@ classic way to hang a Windows app.
 import dataclasses
 import os
 import queue
+import random
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -158,8 +160,49 @@ PILL_PANEL = {title: name for name, title in PANELS.items()}
 
 TITLE_BAR = 40          # base px kept free above the canvas for the title bar
 
-FAILED = {"Install": "Install failed. Your game was put back as it was.",
-          "Restore": "Uninstall failed. See Details."}
+# --- the runs (mockup 3, spec "Installing" and "When a reinstall fails") ----------
+RUNS = ("install", "install-disc", "repair", "update", "uninstall",
+        "apply-reinstall")
+# The dock's first line until the runner reports a step.
+BUSY_LABELS = {"install": "Installing the remaster…",
+               "install-disc": "Installing from the disc…",
+               "repair": "Repairing the remaster…",
+               "update": "Updating the remaster…",
+               "uninstall": "Uninstalling the remaster…",
+               "apply-reinstall": "Applying your options…"}
+# What a failure leaves, per run. A reinstall (repair, update, a full Apply)
+# restores the original files first and again on a failure, so it ends on
+# the original game, never the previous remaster.
+_BACK_TO_ORIGINAL = ("Your game is back to the original version; your saves "
+                     "are untouched. Install again to retry.")
+FAILED = {"install": "Install failed. Your game was put back as it was.",
+          "update": f"The update failed. {_BACK_TO_ORIGINAL}",
+          "repair": f"The repair failed. {_BACK_TO_ORIGINAL}",
+          "uninstall": "Uninstall failed. See Details.",
+          "install-disc": "Install failed. Nothing was installed.",
+          "apply-reinstall": f"Applying your options failed. "
+                             f"{_BACK_TO_ORIGINAL}"}
+# A disc install whose unpack worked and whose remaster step failed: the
+# runner logs DISC_KEPT (runner.install_from_disc), and the text says so.
+DISC_KEPT = ("The game itself is installed and original; only the remaster "
+             "step failed.")
+FAILED_DISC_KEPT = ("Install failed. The game is installed and original; "
+                    "only the remaster step failed.")
+UNINSTALL_ASK = ("This removes the remaster and puts the game back exactly as "
+                 "it was. The original game stays installed.\n\nContinue?")
+# The backdrop while busy: one of the six loading screens, a new one (never
+# the same twice in a row) every BACKDROP_EVERY steps.
+BACKDROP_EVERY = 4
+DETAILS_LINK = "Details ▴"
+# The busy dock (mockup 3: .bar .top b 1.6cqw, small 1.15cqw on its baseline,
+# .track 1.3cqw high .9cqw below, .details 1.2cqw, .bar margin-right 2.4cqw).
+BUSY_STEP_Y, BUSY_COUNT_Y = 541, 544       # the lines' middles
+BUSY_BAR_Y, BUSY_BAR_H = 564, 15
+BUSY_LINK_GAP = 27
+# The failed dock: the red headline with the dot, the rest of the text, the
+# bar red where the run stopped.
+FAILED_TITLE_Y, FAILED_DETAIL_Y = 531, 556
+FAILED_BAR_Y, FAILED_BAR_H = 572, 12
 
 OPTIONS_NOTE = ("The menus are always 1920x1080. Some changes rebuild the "
                 "game files (about a minute).")
@@ -208,6 +251,25 @@ def _fit(font, prefix: str, path: str, width: int) -> str:
         if font.measure(text) <= width:
             return text
     return prefix + "…" + path[-12:]
+
+
+def _eta(elapsed: float, i: int, n: int) -> str:
+    """" · about a minute left" and the like: the time left at the pace so
+    far (`elapsed` seconds for `i` of `n` steps). Empty before any step."""
+    if i <= 0:
+        return ""
+    left = elapsed / i * max(0, n - i)
+    if left < 45:
+        return " · less than a minute left"
+    if left < 90:
+        return " · about a minute left"
+    return f" · about {int(left / 60 + 0.5)} minutes left"
+
+
+def _headline(text: str):
+    """(the first sentence, the rest) of a failure text."""
+    head, sep, rest = text.partition(". ")
+    return (head + "." if sep else head), rest
 
 
 def _fit_end(font, text: str, width: int) -> str:
@@ -300,7 +362,7 @@ def _overlaps(a, b):
 
 
 class LauncherWindow:
-    def __init__(self, root, initial_dir=""):
+    def __init__(self, root, initial_dir="", rng=None, clock=None):
         self.root = root
         self.family = _family()
         W.set_family(self.family)
@@ -312,13 +374,21 @@ class LauncherWindow:
         self.screen = "home"         # home, installing, failed
         self.panel = None            # None or a PANELS key
         self.logo = "big"            # gui_art.scene's logo ("none" on the tiles)
-        self.what = "Install"
+        self.kind = "install"        # the run on screen (a RUNS name)
+        self.failure = ""            # the failed screen's text
+        # The loading screens' draw and the ETA's clock (tests inject both).
+        self.rng = rng if rng is not None else random.Random()
+        self.clock = clock if clock is not None else time.monotonic
+        self._art_block = 0          # the step block the backdrop is for
+        self._step = (0, 0)          # the run's last (i, n)
+        self._run_t0 = 0.0           # the run's start, on `clock`
+        self._run_from = 0           # the run's first line in log_lines
         self.named = {}
         self.focusables = []
         self.focus_index = None
         self._focus_chosen = False   # the focus was put there by the player
         self.details_open = False
-        self.art_index = 0
+        self.art_index = None        # the loading screen while busy (0-5)
         self.backdrop = None         # the composited PIL image on screen
         self.bar = None
         self.step_id = self.step_count_id = None
@@ -341,6 +411,8 @@ class LauncherWindow:
         self._photos = {}
         self._after = None
         self._panel_box = None       # Details' box while it is open
+        self._glass_id = None        # Details' frosted pane
+        self._hidden = []            # (item, state) Details hid under it
         self.log_text_id = None
 
         area = work_area(root)
@@ -476,7 +548,8 @@ class LauncherWindow:
         self.canvas.delete("all")
         self.named, self.focusables, self.focus_index = {}, [], None
         self.details_open = False
-        self._panel_box = self.log_text_id = None
+        self._panel_box = self.log_text_id = self._glass_id = None
+        self._hidden = []
         self.step_id = self.step_count_id = None
         self.dock_dot = self.dock_title_id = self.dock_detail_id = None
 
@@ -514,7 +587,7 @@ class LauncherWindow:
         once per screen change; cached per look."""
         size = (self.width, self.height)
         tiles = self._tiles_drawn()
-        if self.screen == "installing":
+        if self.screen in ("installing", "failed"):
             key = ("loading", self.art_index)
         else:
             key = (self.logo, self.panel is not None, tiles,
@@ -665,10 +738,14 @@ class LauncherWindow:
         elif self.screen == "failed":
             self.back_home()
 
-    def back_home(self):
-        """BACK after a failure: the frame again, the folder re-checked
-        quietly (keeping what the player picked). The dock says "Checking"
-        until the answer comes, never the failure's or the old state's."""
+    def back_home(self, keep_details=False):
+        """BACK after a failure (and the end of every successful run): the
+        frame again, the folder re-checked quietly (keeping what the player
+        picked). The dock says "Checking" until the answer comes, never the
+        failure's or the old state's. BACK closes Details; a success keeps
+        it open when the player opened it."""
+        if self.details_open and not keep_details:
+            self.toggle_details()
         self.screen = "home"
         self.refresh()
         self._show_state()
@@ -679,8 +756,7 @@ class LauncherWindow:
         """The frame: art, pills, dock; the chip and the tiles on the first
         start; the panel when one is open. `keep` names the widget to keep
         the focus on, when it is still there."""
-        if self.screen != "failed":
-            self.screen = "home"
+        self.screen = "home"
         self._clear()
         self._backdrop()
         if self.logo == "none":
@@ -742,15 +818,15 @@ class LauncherWindow:
 
     # --- the dock -------------------------------------------------------------
 
-    def _draw_dock(self):
+    def _draw_dock(self, title_y=DOCK_TITLE_Y, detail_y=DOCK_DETAIL_Y):
         x = DOCK[0] + DOCK_PAD_LEFT
         dot = 10
         self.dock_dot = W.Dot(self.canvas, self.px(x + dot / 2),
-                              self.px(DOCK_TITLE_Y), self.px(dot))
+                              self.px(title_y), self.px(dot))
         self._widgets.append(self.dock_dot)
-        self.dock_title_id = self._text(x + dot + 7, DOCK_TITLE_Y, "",
+        self.dock_title_id = self._text(x + dot + 7, title_y, "",
                                         SIZE["dock_title"], weight="heavy")
-        self.dock_detail_id = self._text(x, DOCK_DETAIL_Y, "",
+        self.dock_detail_id = self._text(x, detail_y, "",
                                          SIZE["dock_detail"], fill=W.MUTED)
         self._draw_main()
         self._paint_dock()
@@ -784,9 +860,9 @@ class LauncherWindow:
 
     def detail_room(self):
         """Pixels the dock's detail line may use: up to the main button (or
-        the "Play 1.x" link left of it)."""
+        the "Play 1.x" or the failed dock's Details link left of it)."""
         left = self.px(DOCK[0] + DOCK_PAD_LEFT)
-        rights = [self.named[n].box[0] for n in ("main", "play-old")
+        rights = [self.named[n].box[0] for n in ("main", "play-old", "details")
                   if n in self.named]
         right = min(rights) if rights else self.px(DOCK[2] - DOCK_PAD_RIGHT)
         return right - left - self.px(24)
@@ -915,7 +991,8 @@ class LauncherWindow:
         x0, y0, _, _ = body
         self._small_button("Change game folder…", x0, y0 + 4, self.browse,
                            kind="secondary", name="change folder")
-        self._small_button("Uninstall remaster", x0, y0 + 48, self.restore,
+        self._small_button("Uninstall remaster", x0, y0 + 48,
+                           lambda: self.run("uninstall"),
                            kind="secondary", name="uninstall",
                            enabled=self.can_restore and not self.busy)
         self._small_button("Show log", x0, y0 + 92, self.toggle_details,
@@ -1029,7 +1106,7 @@ class LauncherWindow:
             detail = v.detail or self.disc_path or ""
             live = v.kind is Kind.DISC_READY
             return ((v.title, detail, dot),
-                    ("INSTALL", self.install_disc, live), None)
+                    ("INSTALL", lambda: self.run("install-disc"), live), None)
         detail = v.detail or (NO_GAME_DETAIL if v.kind is Kind.NO_GAME
                               else game)
         link = None
@@ -1038,8 +1115,9 @@ class LauncherWindow:
         if v.action not in MAIN_LABELS:
             label = "PLAY" if v.made is not None else "INSTALL"
             return (v.title, detail, dot), (label, None, False), link
-        run = {"install-remaster": self.install, "install": self.install_disc,
-               "play": self.play, "update": self.update,
+        run = {"install-remaster": lambda: self.run("install"),
+               "install": lambda: self.run("install-disc"),
+               "play": self.play, "update": lambda: self.run("update"),
                "choose-folder": self.browse,
                "restart-elevated": self.restart_elevated}[v.action]
         return (v.title, detail, dot), (MAIN_LABELS[v.action], run, True), link
@@ -1190,82 +1268,183 @@ class LauncherWindow:
             self._paragraph(1, 1, v.title, tag)
         self._tile_button(1, OTHER_DISC, self.browse_disc, "disc-choose")
 
-    # --- installing (provisional: Task 10 restyles it) ----------------------------
+    # --- installing (mockup 3) and failing ------------------------------------------
 
-    def show_installing(self, what):
+    @property
+    def backdrop_name(self):
+        """The loading screen behind a run (a gui_art.LOADING name), else
+        None."""
+        if self.screen not in ("installing", "failed") or self.art_index is None:
+            return None
+        return gui_art.LOADING[self.art_index]
+
+    def _next_backdrop(self):
+        """A loading screen picked at random, never the one on screen."""
+        others = [k for k in range(len(gui_art.LOADING)) if k != self.art_index]
+        self.art_index = self.rng.choice(others)
+
+    def show_installing(self, kind):
+        """The busy screen: no pills, tiles, chip or logo; a loading screen
+        behind; the dock is the step, "step i of n", the bar and Details."""
         self.screen = "installing"
         self.panel = None
-        self.what = what
-        self.art_index = 0
+        self.kind = kind
+        self._art_block = 0
+        self._step = (0, 0)
+        self._next_backdrop()
         self._draw_installing()
 
+    def _busy_link_x(self):
+        """Canvas x of the busy dock's Details link (its right end at the
+        dock's padding)."""
+        w = W.text_width(self.canvas, DETAILS_LINK,
+                         self.px(SIZE["small_button"]))
+        return self.px(DOCK[2] - DOCK_PAD_RIGHT) - w, w
+
     def _draw_installing(self):
+        details = self.details_open
         self._clear()
         self._backdrop()
-        x0, y0, x1, y1 = DOCK
-        left, right = x0 + DOCK_PAD_LEFT, x1 - DOCK_PAD_LEFT
-        details = W.text_width(self.canvas, "Details ▴",
-                               self.px(SIZE["small_button"]))
-        link_x = self.px(right) - details
-        bar_right = link_x - self.px(27)
-        self.step_id = self._text(left, 537, "Installing the remaster…"
-                                  if self.what == "Install"
-                                  else "Uninstalling the remaster…",
-                                  SIZE["step"], weight="heavy")
-        self.step_count_id = W.text(self.canvas, bar_right, self.px(537), "",
+        left = DOCK[0] + DOCK_PAD_LEFT
+        link_x, link_w = self._busy_link_x()
+        bar_right = link_x - self.px(BUSY_LINK_GAP)
+        self.step_id = self._text(left, BUSY_STEP_Y, BUSY_LABELS[self.kind],
+                                  SIZE["step"], weight="bold")
+        self.step_count_id = W.text(self.canvas, bar_right,
+                                    self.px(BUSY_COUNT_Y), "",
                                     self.px(SIZE["dock_detail"]),
                                     fill=W.MUTED, anchor="e")
-        self.bar = W.Bar(self.canvas, self.px(left), self.px(558),
-                         bar_right - self.px(left), self.px(15))
+        self.bar = W.Bar(self.canvas, self.px(left), self.px(BUSY_BAR_Y),
+                         bar_right - self.px(left), self.px(BUSY_BAR_H))
         self._widgets.append(self.bar)
+        mid = (DOCK[1] + DOCK[3]) / 2
         self._add("details", W.Button(
-            self.canvas, link_x, self.px(555), details, self.px(24),
-            "Details ▴", self.toggle_details, "link",
+            self.canvas, link_x, self.px(mid), link_w, self.px(24),
+            DETAILS_LINK, self.toggle_details, "link",
             size=self.px(SIZE["small_button"]), anchor="w"))
+        if details:
+            self.toggle_details()
 
     def _progress(self, i, n, label):
+        """A step from the runner: the label, the count with the time left,
+        the bar, and every BACKDROP_EVERY steps another loading screen."""
         if self.screen != "installing":
-            self.show_installing(self.what)
-        k = min(len(gui_art.LOADING) - 1, (i * len(gui_art.LOADING)) // max(n, 1))
-        if k != self.art_index:
-            self.art_index = k
-            self.canvas.delete("backdrop")
-            self.canvas.tag_lower(self._backdrop())
+            return                       # not a run (or a late message)
+        self._step = (i, n)
+        block = i // BACKDROP_EVERY
+        if block != self._art_block:
+            self._art_block = block
+            self._next_backdrop()
+            self._swap_backdrop()
         self.bar.set(i, n)
         self.canvas.itemconfigure(self.step_id, text=label)
-        self.canvas.itemconfigure(self.step_count_id, text=f"step {i} of {n}")
+        count = f"step {i} of {n}"
+        if i >= 3:
+            count += _eta(self.clock() - self._run_t0, i, n)
+        self.canvas.itemconfigure(self.step_count_id, text=count)
 
-    def show_failed(self, what):
-        self.what = what
+    def _swap_backdrop(self):
+        """The art under everything replaced (composited once per look and
+        cached); Details' glass follows it."""
+        self.canvas.delete("backdrop")
+        self.canvas.tag_lower(self._backdrop())
+        self._bury()
+        if self._glass_id is not None:
+            self.canvas.itemconfigure(self._glass_id, image=self._glass())
+
+    def show_failed(self, kind):
+        """The failed screen: the loading screen stays, the dock says in red
+        what failed and what is left, the bar turns red where it stopped,
+        BACK, and Details open."""
+        text = FAILED[kind]
+        if kind == "install-disc" and any(
+                DISC_KEPT in line for line in self.log_lines[self._run_from:]):
+            text = FAILED_DISC_KEPT
+        self.kind, self.failure = kind, text
         self.screen = "failed"
         self.panel = None
-        self.show_home()
-        self.set_dock(FAILED.get(what, f"{what} failed."), "", "red")
-        self.set_main("BACK", self.back_home)
-        self.toggle_details()
+        self._draw_failed()
+        if not self.details_open:
+            self.toggle_details()
 
-    # --- the log (Details; Task 10 restyles it) -------------------------------
+    def _draw_failed(self):
+        details = self.details_open
+        self._clear()
+        self._backdrop()
+        head, rest = _headline(self.failure)
+        self.main_spec, self.link_spec = ("BACK", self.back_home, True), None
+        self.dock_state = (head, rest, "red")
+        self._draw_dock(FAILED_TITLE_Y, FAILED_DETAIL_Y)
+        main = self.named["main"]
+        mid = (DOCK[1] + DOCK[3]) / 2
+        size = self.px(SIZE["small_button"])
+        w = W.text_width(self.canvas, DETAILS_LINK, size)
+        link = self._add("details", W.Button(
+            self.canvas, main.box[0] - self.px(22), self.px(mid), w,
+            self.px(24), DETAILS_LINK, self.toggle_details, "link",
+            size=size, anchor="e"))
+        left = self.px(DOCK[0] + DOCK_PAD_LEFT)
+        self.bar = W.Bar(self.canvas, left, self.px(FAILED_BAR_Y),
+                         link.box[0] - self.px(BUSY_LINK_GAP) - left,
+                         self.px(FAILED_BAR_H))
+        self._widgets.append(self.bar)
+        self.bar.set(*self._step)
+        self.bar.set_failed(True)
+        self._paint_dock()
+        self._focus_first("main")
+        if details:
+            self.toggle_details()
+
+    # --- the log (Details) -------------------------------------------------------
+
+    def _glass(self):
+        """Details' frosted pane over the art on screen, as a PhotoImage."""
+        art = self.backdrop if self.backdrop is not None else gui_art.gradient(
+            (self.width, self.height))
+        glass = gui_art.frosted(art, self.box(PANEL), self.px(PANEL_RADIUS),
+                                blur=self.px(FROST_BLUR), white=0.94)
+        self._photos["details"] = ImageTk.PhotoImage(glass, master=self.root)
+        return self._photos["details"]
+
+    def _bury(self):
+        """What Details covers, under the art (bottom of the stack)."""
+        for item in reversed(self._hidden):
+            self.canvas.tag_lower(item)
 
     def toggle_details(self):
+        """Details: the log slid over the art (the panel's place), with Copy
+        log. What it covers is hidden outright (an open panel's text and
+        rules, a tile) and out of reach until it closes."""
         if self.details_open:
             self.canvas.delete("details")
+            art = self.canvas.find_withtag("backdrop")
+            for item in reversed(self._hidden):      # back in their order
+                if art:
+                    self.canvas.tag_raise(item, art[0])
+                else:
+                    self.canvas.tag_raise(item)
+            self._hidden = []
             for w in self._widgets:
                 if hasattr(w, "covered"):
                     w.covered = False
-            self._panel_box = self.log_text_id = None
+            self._panel_box = self.log_text_id = self._glass_id = None
             self._drop("Copy log")
             self.details_open = False
             return
         x0, y0, x1, y1 = b = self.box(PANEL)
         self._panel_box = b
-        art = self.backdrop if self.backdrop is not None else gui_art.gradient(
-            (self.width, self.height))
-        glass = gui_art.frosted(art, b, self.px(PANEL_RADIUS),
-                                blur=self.px(FROST_BLUR), white=0.94)
-        self._photos["details"] = ImageTk.PhotoImage(glass, master=self.root)
-        self.canvas.create_image(x0, y0, anchor="nw",
-                                 image=self._photos["details"],
-                                 tags=("details",))
+        # What lies wholly under the pane (an open panel's text, rules and
+        # buttons) goes under the art, so nothing of it can show, whatever
+        # is redrawn while Details is open; the widgets keep working (a
+        # hidden item would have no bbox to paint by). A tile's line that
+        # runs out from under the pane stays, under the opaque glass.
+        c = self.canvas
+        self._hidden = [i for i in c.find_enclosed(x0 - 1, y0 - 1, x1 + 1, y1 + 1)
+                        if "backdrop" not in c.gettags(i)]
+        self._bury()
+        self._glass_id = c.create_image(x0, y0, anchor="nw",
+                                        image=self._glass(),
+                                        tags=("details",))
         pad_x, pad_y = self.px(PANEL_PAD_X), self.px(PANEL_PAD_Y)
         W.text(self.canvas, x0 + pad_x, y0 + pad_y + self.px(14), "Details",
                self.px(SIZE["panel_title"]), weight="heavy", tags=("details",))
@@ -1371,18 +1550,22 @@ class LauncherWindow:
                 self.log_scroll += 1     # reading back: keep the same lines
             self._render_log()
 
-    def finish(self, ok, what):
+    def finish(self, ok, kind):
+        """A run is over: a success re-checks the folder (the dock then says
+        what it is now, PLAY after an install); a failure says so."""
         target, self._installed_to = self._installed_to, None
+        kept = any(DISC_KEPT in line for line in self.log_lines[self._run_from:])
+        if target and (ok or kept):
+            # The disc install made a game there (remastered, or original
+            # when only the remaster step failed): that is the folder now.
+            self.disc_path = self.disc_view = None
+            self.source = "folder"
+            self.dir_var.set(target)
+            self._save_folder(target)
         if ok:
-            if target:
-                # The disc install made a game there: that is the folder now.
-                self.disc_path = self.disc_view = None
-                self.source = "folder"
-                self.dir_var.set(target)
-                self._save_folder(target)
-            self.back_home()
+            self.back_home(keep_details=True)
         else:
-            self.show_failed(what)
+            self.show_failed(kind)
 
     # --- choosing: the game folder, the disc image, the disc's target -----------
 
@@ -1505,23 +1688,121 @@ class LauncherWindow:
         else:
             self.set_dock(detail=ELEVATION_REFUSED, dot="red")
 
-    def _start(self, work, what):
+    # --- the runs ---------------------------------------------------------------
+
+    def run(self, kind, options=None):
+        """Run `kind` (one of RUNS) through the runner on the worker thread,
+        with the busy screen up until it is done:
+
+        - "install": `runner.install` with the window's options;
+        - "install-disc": `runner.install_from_disc` from the chosen disc
+          image into its target folder, with the window's options;
+        - "repair", "update": `runner.install` with the options the
+          installed remaster was made with (its manifest);
+        - "apply-reinstall": `runner.install` with `options` (Options'
+          Apply when the change needs a full reinstall);
+        - "uninstall": `runner.restore`, after asking.
+        """
+        if kind not in RUNS:
+            raise ValueError(f"no run {kind!r}; one of {RUNS}")
+        if self.busy:
+            return
+        game, payload = self._game(), cli.default_payload_dir()
+        if kind == "install-disc":
+            v = self.disc_view
+            if v is None or v.kind is not Kind.DISC_READY:
+                return
+            disc = self.disc_path
+            target = str(v.facts.get("target") or self.disc_target)
+            opts = options if options is not None else self._options()
+
+            def work():
+                return runner.install_from_disc(disc, target, payload, opts,
+                                                self.log, self._progress_post)
+            self._installed_to = target
+            self._start(work, kind)
+            return
+        if not game:
+            return
+        if kind == "uninstall":
+            if not self.can_restore or not messagebox.askyesno(
+                    TITLE, UNINSTALL_ASK, parent=self.root):
+                return
+
+            def work():
+                return runner.restore(game, self.log)
+            self._start(work, kind)
+            return
+        if kind in ("repair", "update"):
+            made = self.view.made if self.view is not None else None
+            if made is None:
+                return
+            opts = self._made_options(made)
+        elif kind == "apply-reinstall" and options is not None:
+            opts = options
+        else:
+            opts = self._options()
+
+        def work():
+            return runner.install(game, payload, opts, self.log,
+                                  self._progress_post)
+        self._start(work, kind)
+
+    def _start(self, work, kind):
+        """`work` on the worker thread; the busy screen meanwhile. The worker
+        only posts to the queue: the log, the progress, then ("done", ...)."""
         if self.busy:
             return
         self.busy = True
-        self.show_installing(what)
+        self._run_t0 = self.clock()
+        self._run_from = len(self.log_lines)
+        self.show_installing(kind)
+        frozen = bool(getattr(sys, "frozen", False))
 
         def wrapped():
             try:
-                ok = work()
+                ok = bool(work())
             except Exception as exc:                       # noqa: BLE001
                 self.log(f"Unexpected error: {exc}")
                 ok = False
-            self.messages.put(("done", (ok, what)))
+            if ok and frozen and kind != "uninstall":
+                self._shortcut()
+            self.messages.put(("done", (ok, kind)))
 
         threading.Thread(target=wrapped, daemon=True).start()
 
+    def _shortcut(self):
+        """Worker thread, after a successful install of the frozen build: the
+        Start-menu shortcut to this launcher, remembered in the settings.
+        Never fatal: a failure costs a line in the log."""
+        try:
+            link = platforms.current().ensure_shortcut(Path(sys.executable))
+        except Exception:                              # noqa: BLE001
+            link = None
+        if link is None:
+            self.log("Could not make the Start-menu shortcut.")
+            return
+        if self.data_dir is None:
+            return
+        try:
+            s = launcher_state.load_settings(self.data_dir)
+            s.shortcut_target = str(link)
+            launcher_state.save_settings(self.data_dir, s)
+        except Exception as exc:                       # noqa: BLE001
+            self.log(f"Could not save the launcher settings: {exc}")
+
+    @staticmethod
+    def _made_options(made):
+        """The options the installed remaster was made with (its manifest's,
+        the keys this version still knows), for this system's target."""
+        known = {f.name for f in dataclasses.fields(steps.Options)}
+        options = steps.Options(**{k: v for k, v in (made.options or {}).items()
+                                   if k in known})
+        return dataclasses.replace(
+            options, target=platforms.current().DEFAULT_TARGET)
+
     def _options(self):
+        """The Options from the window's choices, for this system's target."""
         hud = {v: k for k, v in steps.HUD_SCALES.items()}
         scaling = {v: k for k, v in steps.FILTER_LABELS.items()}
         return steps.Options(
@@ -1534,63 +1815,11 @@ class LauncherWindow:
             # Greyed without DDrawCompat: its setting does not apply, and the
             # copied ini keeps the shipped value.
             display_filter=(scaling.get(self.display_filter_var.get(), "smooth")
-                            if self.wrapper_var.get() else "smooth"))
+                            if self.wrapper_var.get() else "smooth"),
+            target=platforms.current().DEFAULT_TARGET)
 
     def _progress_post(self, i, n, label):
         self.messages.put(("progress", (i, n, label)))
-
-    def install(self):
-        """INSTALL REMASTER (provisional busy screen: Task 10's run)."""
-        v = self.view
-        if self.busy or v is None or v.action not in ("install-remaster",
-                                                      "update"):
-            return
-        options, game = self._options(), self._game()
-        payload = cli.default_payload_dir()
-
-        def work():
-            return runner.install(game, payload, options, self.log,
-                                  self._progress_post)
-
-        self._start(work, "Install")
-
-    def update(self):
-        """UPDATE. Provisional: a reinstall with the window's options; Task
-        10's run("update") uses the manifest's."""
-        self.install()
-
-    def install_disc(self):
-        """INSTALL from the chosen disc image into its target folder
-        (provisional: Task 10's run("install-disc") replaces it)."""
-        v = self.disc_view
-        if self.busy or v is None or v.kind is not Kind.DISC_READY:
-            return
-        disc = self.disc_path
-        target = str(v.facts.get("target") or self.disc_target)
-        options, payload = self._options(), cli.default_payload_dir()
-
-        def work():
-            return runner.install_from_disc(disc, target, payload, options,
-                                            self.log, self._progress_post)
-
-        self._installed_to = target
-        self._start(work, "Install")
-
-    def restore(self):
-        if self.busy or not self.can_restore:
-            return
-        game = self._game()
-        if not messagebox.askyesno(
-                TITLE,
-                "This removes the remaster and puts the game back exactly "
-                "as it was. The original game stays installed.\n\n"
-                "Continue?", parent=self.root):
-            return
-
-        def work():
-            return runner.restore(game, self.log)
-
-        self._start(work, "Restore")
 
     def play(self):
         game = Path(self._game())
