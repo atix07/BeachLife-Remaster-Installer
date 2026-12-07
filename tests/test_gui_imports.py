@@ -69,7 +69,10 @@ def test_every_option_is_exposed(source):
     from installer.steps import Options
 
     for field in Options.__dataclass_fields__:
-        assert f"{field}_var" in source or field == "resolution", (
+        # `target` is a command-line choice (the Wine target); the window
+        # always installs for the system it runs on.
+        assert (f"{field}_var" in source
+                or field in ("resolution", "target")), (
             f"steps.Options.{field} has no control in the GUI")
     assert "res_var" in source
 

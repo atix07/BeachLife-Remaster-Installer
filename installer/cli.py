@@ -12,7 +12,7 @@ import os
 import sys
 from pathlib import Path
 
-from installer import disc, preflight, runner, steps
+from installer import disc, platforms, preflight, runner, steps
 
 # What --from-disc accepts; README.md and docs/reference/installer.md use the
 # same words.
@@ -57,6 +57,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="how DDrawCompat scales the picture to your screen: "
                          "smooth (default), sharp or pixel (integer, with "
                          "black borders)")
+    ap.add_argument("--target", default=platforms.current().DEFAULT_TARGET,
+                    choices=steps.TARGETS,
+                    help="windows (with DDrawCompat) or wine (without it: "
+                         "DDrawCompat crashes the game under Wine). Default "
+                         "by system")
     ap.add_argument("--no-multicore", action="store_true",
                     help="do not install the multi-core renderer; the game "
                          "runs single-core as before")
@@ -163,7 +168,8 @@ def _run(args, payload, log) -> int:
         wrapper=not args.no_wrapper,
         hud_scale=args.hud_scale,
         display_filter=args.scaling,
-        multicore=not args.no_multicore)
+        multicore=not args.no_multicore,
+        target=args.target)
 
     def progress(i, total, label):
         if args.quiet:

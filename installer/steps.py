@@ -77,6 +77,14 @@ class Options:
     # `CpuAffinity = app`. Off is exactly the single-core setup the remaster
     # shipped before.
     multicore: bool = True
+    # "wine" installs no DDrawCompat (it crashes under Wine, whose own
+    # DirectDraw works); `wrapper` and `display_filter` are ignored then.
+    target: str = "windows"
+
+
+TARGETS = ("windows", "wine")
+DDRAWCOMPAT_FILES = ("ddraw.dll", "DDrawCompat-LICENSE.txt",
+                     "DDrawCompat-BeachLife.ini")
 
 
 # HudScale is a CEILING on the tier the resolution picks (1x below 1920x1080,
@@ -407,9 +415,14 @@ def _config_writer(game_dir, payload_dir, options, edition=ENGLISH):
     def run():
         game_dir_p, payload = Path(game_dir), Path(payload_dir)
         config = payload / "config"
-        shutil.copy2(config / "DDrawCompat-BeachLife.ini",
-                     game_dir_p / "DDrawCompat-BeachLife.ini")
-        if options.wrapper:
+        wine = options.target == "wine"
+        if wine:
+            for name in DDRAWCOMPAT_FILES:
+                (game_dir_p / name).unlink(missing_ok=True)
+        else:
+            shutil.copy2(config / "DDrawCompat-BeachLife.ini",
+                         game_dir_p / "DDrawCompat-BeachLife.ini")
+        if options.wrapper and not wine:
             wrapper = payload / "wrapper"
             shutil.copy2(wrapper / "ddraw.dll", game_dir_p / "ddraw.dll")
             licence = wrapper / "LICENSE.txt"
@@ -425,11 +438,12 @@ def _config_writer(game_dir, payload_dir, options, edition=ENGLISH):
             set_language(ini, edition.index)
         set_resolution(ini, options.resolution)
         set_hud_scale(ini, options.hud_scale)
-        if options.display_filter != "smooth":
-            set_display_filter(game_dir_p / "DDrawCompat-BeachLife.ini",
-                               options.display_filter)
-        set_cpu_affinity(game_dir_p / "DDrawCompat-BeachLife.ini",
-                         options.multicore)
+        if not wine:
+            if options.display_filter != "smooth":
+                set_display_filter(game_dir_p / "DDrawCompat-BeachLife.ini",
+                                   options.display_filter)
+            set_cpu_affinity(game_dir_p / "DDrawCompat-BeachLife.ini",
+                             options.multicore)
     return run
 
 
