@@ -434,6 +434,26 @@ def test_apply_keeps_the_installed_target(make, game, rec, platform):
     assert rec.calls[0][1][1].target == "windows"
 
 
+def test_apply_on_a_windows_copy_takes_this_systems_target(make, game, rec,
+                                                           platform):
+    """M9: a "Remastered for Windows" folder on Linux kept target
+    "windows" through Apply; Apply there is the install for this system."""
+    from installer import launch
+    platform.NAME, platform.DEFAULT_TARGET = "linux", "wine"
+    platform.screen_size = lambda: None
+    b = launch.Blocked("windows-copy", "Remastered for Windows.")
+    view = dataclasses.replace(ready(game), kind=Kind.BLOCKED,
+                               title="Remastered for Windows",
+                               action="install-here", blocked=b)
+    win = make(game, view)
+    win.show_panel("options")
+    win.named["resolution"].invoke()
+    win.named["Apply"].invoke()
+    assert wait(win, lambda: not win.busy and rec.calls)
+    name, (where, options) = rec.calls[0]
+    assert name == "install" and options.target == "wine"
+
+
 def test_a_failed_apply_says_so(make, game, rec):
     rec.result = False
     win = make(game, ready(game))

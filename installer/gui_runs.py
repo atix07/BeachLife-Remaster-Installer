@@ -515,7 +515,8 @@ class RunsMixin:
         """Options' Apply: the least the change needs (`runner.apply_kind`
         against the manifest): nothing (the panel closes), a reconfigure
         (seconds), or a full reinstall. The target stays the one the game
-        was made for. A folder this launcher cannot write (the run's
+        was made for (on Linux a "Remastered for Windows" folder takes this
+        system's). A folder this launcher cannot write (the run's
         pre-check) gets the reason and, where there is one, Restart as
         administrator instead."""
         if self.busy or self.prechecking or not self._can_apply():
@@ -528,6 +529,10 @@ class RunsMixin:
         if live:
             old["resolution"] = live
         target = old.get("target") or platforms.current().DEFAULT_TARGET
+        if v.blocked is not None and v.blocked.code == "windows-copy":
+            # remastered for Windows, here on Linux: Apply makes it this
+            # system's (as INSTALL HERE does)
+            target = platforms.current().DEFAULT_TARGET
         new = dataclasses.replace(self._options(), target=target)
         what = runner.apply_kind(old, new)
         if what == "reconfigure" and v.kind is Kind.OUTDATED:
