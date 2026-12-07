@@ -161,6 +161,7 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
         self._tokens = {"folder": 0, "disc": 0}
         self._checking = set()       # the kinds whose latest check is out
         self._advice_logged = {}     # kind -> the gamescope advice in Details
+        self._logged_once = set()    # the facts' lines already in Details
         self._pending = 0            # worker checks not yet drained
         self._installed_to = None    # a disc install's folder, until done
         self._shortcut_checked = False   # the start's Start-menu check ran

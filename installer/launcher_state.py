@@ -246,15 +246,17 @@ def _can_restore(game_dir, view) -> bool:
 
 def _linux_facts() -> dict:
     """On Linux the screen (read once: `(w, h)` or None) and whether
-    gamescope is installed; on Windows nothing. Runs on the worker."""
+    gamescope is installed; on Windows nothing. Runs on the worker. When
+    they cannot be read, only why ("facts_error", for the window's log)."""
     try:
         plat = platforms.current()
         if plat.NAME != "linux":
             return {}
         return {"screen": plat.screen_size(),
                 "gamescope": shutil.which("gamescope") is not None}
-    except Exception:                                  # noqa: BLE001
-        return {}
+    except Exception as exc:                           # noqa: BLE001
+        return {"facts_error": "Could not read the screen size or look for "
+                               f"gamescope: {exc}"}
 
 
 def classify(game_dir, wine_probe=None) -> View:

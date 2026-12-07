@@ -544,3 +544,15 @@ def test_the_probe_is_asked_once_until_forgotten(monkeypatch):
     probe.forget()
     probe()
     assert calls == ["D", "D"]
+
+
+def test_failed_linux_facts_say_why(linux):
+    """M2: a failed read of the screen or gamescope dropped the facts
+    without a word; the reason rides in the facts for the window's log."""
+    def boom():
+        raise RuntimeError("no X")
+    linux.platform.screen_size = boom
+    v = ls.classify(linux.game, linux.probe)
+    assert "screen" not in v.facts
+    assert v.facts["facts_error"] == (
+        "Could not read the screen size or look for gamescope: no X")

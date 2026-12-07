@@ -1164,3 +1164,36 @@ def test_windows_dialogs_start_where_they_did(make, views, monkeypatch):
     win.browse_disc()
     assert [k["initialdir"] for k in folders] == [None, None]
     assert files[-1]["initialdir"] is None
+
+
+# M2: an unknown screen, or facts that could not be read, are logged once
+
+UNKNOWN = "Screen size unknown; the game starts normally."
+
+
+def test_an_unknown_screen_is_logged_once(make, real_linux):
+    from installer import wine
+    real_linux.screen = None
+    real_linux.found = (wine.Wine(("wine",), (11, 0), "system"), None)
+    win = make(real_linux.game)
+    assert win.view.kind is Kind.READY             # PLAY is allowed
+    win.refresh()
+    assert settle(win)
+    assert win.log_lines.count(UNKNOWN) == 1
+
+
+def test_facts_that_could_not_be_read_are_logged_once(make, real_linux):
+    def boom():
+        raise RuntimeError("no X")
+    real_linux.screen_size = boom
+    win = make(real_linux.game)
+    win.refresh()
+    assert settle(win)
+    line = "Could not read the screen size or look for gamescope: no X"
+    assert win.log_lines.count(line) == 1
+
+
+def test_windows_logs_no_screen_line(make, views):
+    views[TARGET] = ready()
+    win = make(TARGET)
+    assert UNKNOWN not in win.log_lines

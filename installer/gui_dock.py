@@ -14,8 +14,8 @@ from installer.gui_layout import (CHECKING, CHECKING_DISC, DOCK, DOCK_DETAIL_Y,
     CHECK_AGAIN, DOCK_PAD_LEFT, DOCK_PAD_RIGHT, DOCK_TITLE_Y, DOTS,
     HOW_TO_INSTALL, MAIN_H, MAIN_LABELS, MAIN_MIN_W, MAIN_PAD_X, MAIN_RADIUS,
     NEEDS_GAMESCOPE, NO_GAME_DETAIL, PILLS, PILL_PANEL, STARTING_BAR_H,
-    RECHECK_EVERY, REMASTERED, SIZE, STARTING_BAR_Y, _fit, _fit_clause,
-    _fit_end)
+    RECHECK_EVERY, REMASTERED, SCREEN_UNKNOWN, SIZE, STARTING_BAR_Y, _fit,
+    _fit_clause, _fit_end)
 
 
 class DockMixin:
@@ -216,6 +216,7 @@ class DockMixin:
         if token != self._tokens[kind]:
             return                       # an older check, overtaken
         self._checking.discard(kind)
+        self._log_facts(view)
         if kind == "folder":
             self.view, self.report = view, view.report
             self.can_restore = view.can_restore
@@ -299,6 +300,19 @@ class DockMixin:
         """Open Details (the advice links): never closes them."""
         if not self.details_open:
             self.toggle_details()
+
+    def _log_facts(self, view):
+        """Linux: an unknown screen (PLAY is allowed), or facts that could
+        not be read, once per window in Details."""
+        lines = []
+        if self._linux() and "screen" in view.facts and not view.facts["screen"]:
+            lines.append(SCREEN_UNKNOWN)
+        if view.facts.get("facts_error"):
+            lines.append(view.facts["facts_error"])
+        for line in lines:
+            if line not in self._logged_once:
+                self._logged_once.add(line)
+                self._append_log(line)
 
     def _log_advice(self, kind, view):
         """The gamescope advice into Details once per change of the
