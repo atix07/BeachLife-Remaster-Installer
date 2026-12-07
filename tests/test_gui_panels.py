@@ -597,10 +597,14 @@ def test_show_log_opens_details(make, game):
 
 # --- About -----------------------------------------------------------------------
 
-def test_about_shows_versions_link_and_licences(make, game, monkeypatch):
+def test_about_shows_versions_link_and_licences(make, game, monkeypatch,
+                                               platform):
+    """The link opens through the platform (I4: on Linux `xdg-open` with
+    the clean environment; on Windows the browser, as before)."""
     opened = []
+    platform.open_url = lambda url: opened.append(url)
     monkeypatch.setattr(webbrowser, "open",
-                        lambda url, *a, **k: opened.append(url))
+                        lambda *a, **k: pytest.fail("not through the platform"))
     win = make(game, ready(game))
     win.show_panel("about")
     shown = texts(win)

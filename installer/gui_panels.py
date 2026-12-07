@@ -1,7 +1,6 @@
 """The frosted panels, for `gui.LauncherWindow`: Options (and its
 pre-selection from the manifest or the live INI), Game files and About.
 """
-import webbrowser
 from pathlib import Path
 
 from installer import platforms, steps
@@ -265,7 +264,7 @@ class PanelsMixin:
         """The website, in the player's browser: the only network the
         window ever causes, and only on this click."""
         try:
-            webbrowser.open(SITE_URL)
+            platforms.current().open_url(SITE_URL)
         except Exception as exc:                       # noqa: BLE001
             self.log(f"Could not open the website: {exc}")
 

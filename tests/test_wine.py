@@ -805,3 +805,18 @@ def test_ensure_prefix_words_its_error_apart_from_its_progress(tmp_path):
     assert str(exc.value) == "could not create the Wine prefix (exit 1):\nx\ny"
     assert lines == ["Wine: create the Wine prefix (the first time can take "
                      "a few minutes)"]
+
+
+def test_the_version_call_runs_with_the_clean_environment(tmp_path, monkeypatch):
+    """I4: `wine --version` inherited the bundle's LD_LIBRARY_PATH."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/bundle")
+    monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+    seen = []
+
+    def run(argv, **kw):
+        seen.append(kw)
+        return subprocess.CompletedProcess(argv, 0, "wine-11.0\n", "")
+    found, _ = _find(tmp_path, which=lambda n: "/usr/bin/wine", run=run)
+    assert found is not None
+    assert "LD_LIBRARY_PATH" not in seen[0]["env"]

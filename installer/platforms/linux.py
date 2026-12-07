@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 NAME = "linux"
@@ -14,7 +15,7 @@ INTERFACE = ("NAME", "DEFAULT_TARGET", "default_game_dir", "find_game",
              "live_ini", "unwritable_advice", "is_elevated",
              "can_elevate", "restart_elevated", "start_game",
              "ensure_shortcut", "remove_shortcut", "shortcut_failure",
-             "open_folder")
+             "open_folder", "open_url")
 
 _OUTPUT = re.compile(r"^(\S+) connected( primary)?[ \t]*(\d+)x(\d+)\+-?\d+\+-?\d+",
                      re.MULTILINE)
@@ -65,9 +66,25 @@ def config_dir(env=None, home=None) -> Path:
     return _xdg("XDG_CONFIG_HOME", (".config",), env, home) / "beachlife-remaster"
 
 
+def child_env(base=None) -> dict:
+    """The environment for a program this launcher starts (xrandr, xdg-open,
+    Wine): a copy of `base` (the process's own by default). In the frozen
+    build the bootloader's LD_LIBRARY_PATH points at the bundle's libraries,
+    which are for the launcher only: the player's own comes back
+    (LD_LIBRARY_PATH_ORIG), or none when there was none."""
+    env = dict(os.environ if base is None else base)
+    if getattr(sys, "frozen", False):
+        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if orig is None:
+            env.pop("LD_LIBRARY_PATH", None)
+        else:
+            env["LD_LIBRARY_PATH"] = orig
+    return env
+
+
 def _xrandr():
     out = subprocess.run(["xrandr", "--current"], capture_output=True,
-                         text=True, timeout=10, check=True)
+                         text=True, timeout=10, check=True, env=child_env())
     return out.stdout
 
 
@@ -168,13 +185,23 @@ def start_game(game_dir, popen=None):
     raise NotImplementedError("the Linux start is launch.start")
 
 
-def open_folder(path, popen=None):
-    """Show `path` in the desktop's file manager, detached from this process
-    (its chatter stays off our terminal, and closing us does not close it)."""
+def _xdg_open(what, popen=None):
+    """`xdg-open what`, detached from this process (its chatter stays off
+    our terminal, and closing us does not close it), with `child_env`."""
     (popen or subprocess.Popen)(
-        ["xdg-open", str(path)], stdin=subprocess.DEVNULL,
+        ["xdg-open", str(what)], stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True)
+        start_new_session=True, env=child_env())
+
+
+def open_folder(path, popen=None):
+    """Show `path` in the desktop's file manager."""
+    _xdg_open(path, popen)
+
+
+def open_url(url, popen=None):
+    """Open `url` in the desktop's browser (About's website link)."""
+    _xdg_open(url, popen)
 
 
 # --- the applications-menu entry ---------------------------------------------

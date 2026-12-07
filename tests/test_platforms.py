@@ -577,3 +577,73 @@ def test_open_folder_per_platform(monkeypatch):
         monkeypatch.setattr(windows.os, "startfile", seen.append)
         windows.open_folder(r"C:\Games\BL")
         assert seen[-1] == r"C:\Games\BL"
+
+
+# --- I4: every program the frozen build starts gets a clean environment ----------
+
+BUNDLE = {"LD_LIBRARY_PATH": "/tmp/_MEI/_internal", "PATH": "/usr/bin"}
+
+
+def test_child_env_unfrozen_is_the_environment(monkeypatch):
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    env = linux.child_env({**BUNDLE, "LD_LIBRARY_PATH_ORIG": "/x"})
+    assert env == {**BUNDLE, "LD_LIBRARY_PATH_ORIG": "/x"}
+
+
+def test_child_env_frozen_restores_or_drops_the_library_path(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    env = linux.child_env({**BUNDLE, "LD_LIBRARY_PATH_ORIG": "/usr/lib/mine"})
+    assert env == {"LD_LIBRARY_PATH": "/usr/lib/mine", "PATH": "/usr/bin"}
+    assert linux.child_env(dict(BUNDLE)) == {"PATH": "/usr/bin"}
+    base = dict(BUNDLE)
+    linux.child_env(base)
+    assert base == BUNDLE                       # the caller's copy is kept
+
+
+def test_child_env_defaults_to_os_environ(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/bundle")
+    monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/orig")
+    assert linux.child_env()["LD_LIBRARY_PATH"] == "/orig"
+    assert os.environ["LD_LIBRARY_PATH"] == "/bundle"
+
+
+@pytest.fixture
+def frozen_bundle(monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/bundle")
+    monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/orig")
+
+
+def test_xrandr_runs_with_the_clean_environment(monkeypatch, frozen_bundle):
+    seen = []
+
+    def run(argv, **kw):
+        seen.append((argv, kw))
+        return linux.subprocess.CompletedProcess(argv, 0, XRANDR_PRIMARY, "")
+    monkeypatch.setattr(linux.subprocess, "run", run)
+    assert linux.screen_size() == (2560, 1440)
+    assert seen[0][0] == ["xrandr", "--current"]
+    assert seen[0][1]["env"]["LD_LIBRARY_PATH"] == "/orig"
+
+
+def test_open_folder_and_open_url_run_xdg_open_cleanly(frozen_bundle):
+    seen = []
+    popen = lambda args, **kw: seen.append((args, kw))       # noqa: E731
+    linux.open_folder("/games/bl", popen=popen)
+    linux.open_url("https://example.org", popen=popen)
+    assert [a for a, _ in seen] == [["xdg-open", "/games/bl"],
+                                    ["xdg-open", "https://example.org"]]
+    for _, kw in seen:
+        assert kw["env"]["LD_LIBRARY_PATH"] == "/orig"
+        assert "LD_LIBRARY_PATH_ORIG" not in kw["env"]
+        assert kw["start_new_session"] is True
+        assert kw["stdout"] is linux.subprocess.DEVNULL
+
+
+def test_windows_open_url_is_the_browser(monkeypatch):
+    import webbrowser
+    opened = []
+    monkeypatch.setattr(webbrowser, "open", lambda url, *a, **k: opened.append(url))
+    windows.open_url("https://example.org")
+    assert opened == ["https://example.org"]

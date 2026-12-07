@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from installer import lock
+from installer.platforms.linux import child_env
 
 MIN_VERSION = (10, 0)
 CHUNK = 1 << 20
@@ -127,7 +128,8 @@ def find_wine(data_dir, which=shutil.which, run=None, pinned=None):
         return None, "none"
     run = run or subprocess.run
     try:
-        out = run([path, "--version"], capture_output=True, text=True, timeout=60)
+        out = run([path, "--version"], capture_output=True, text=True,
+                  timeout=60, env=child_env())
     except (OSError, subprocess.SubprocessError):
         return None, f"unrunnable:{path}"
     version = parse_version(out.stdout) if out.returncode == 0 else None
@@ -304,16 +306,9 @@ def download(data_dir, pinned, log, progress=None, opener=None):
 
 
 def wine_env(wine, data_dir, base=None):
-    env = dict(os.environ if base is None else base)
+    env = child_env(base)       # the bundle's libraries are not for Wine
     for name in ("WINDIR", "WINEARCH", "WINESERVER", "WINELOADER", "WINEDLLPATH"):
         env.pop(name, None)
-    if getattr(sys, "frozen", False):
-        # the bundle's libraries are for the launcher, not for Wine
-        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
-        if orig is None:
-            env.pop("LD_LIBRARY_PATH", None)
-        else:
-            env["LD_LIBRARY_PATH"] = orig
     env["WINEPREFIX"] = str(Path(data_dir) / "prefix")
     env["WINEDLLOVERRIDES"] = "mscoree=;mshtml=;winemenubuilder.exe=d"
     # fixme-all keeps Wine's err: lines for wine.log; the player's own wins

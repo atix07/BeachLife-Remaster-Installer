@@ -17,7 +17,7 @@ INTERFACE = ("NAME", "DEFAULT_TARGET", "default_game_dir", "find_game",
              "live_ini", "unwritable_advice", "is_elevated",
              "can_elevate", "restart_elevated", "start_game",
              "ensure_shortcut", "remove_shortcut", "shortcut_failure",
-             "open_folder")
+             "open_folder", "open_url")
 
 # The folders Windows virtualises for a legacy (manifest-less) 32-bit program
 # run unelevated: its writes there go to, and its reads come first from,
@@ -274,6 +274,12 @@ def start_game(game_dir, popen=None, dll=None):
 def open_folder(path, popen=None):
     """Show `path` in Explorer."""
     os.startfile(str(path))                            # noqa: S606
+
+
+def open_url(url, popen=None):
+    """Open `url` in the player's browser (About's website link)."""
+    import webbrowser
+    webbrowser.open(url)
 
 
 _failure = None
