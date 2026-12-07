@@ -453,7 +453,7 @@ def test_scaling_preselects_from_the_ddraw_ini(win, tmp_path):
     assert win.display_filter_var.get() == "Pixel-perfect"
 
 
-# --- the provisional Options panel (Task 11 owns its rows) ---------------------
+# --- the Options panel (its rows and Apply: tests/test_gui_panels.py) -----------
 
 def test_options_panel_changes_the_vars(win):
     win.show_panel("options")
@@ -480,6 +480,7 @@ def test_scaling_greyed_without_wrapper(win):
 
 def test_options_rows_fit_inside_the_panel(win):
     win.show_panel("options")
+    win.named["advanced"].invoke()          # DDrawCompat, under the fold
     panel = scaled(win, gui.PANEL)
     close = win.named["Close"].box
     for name in ("resolution", "hud", "scaling", "controls", "cursors",

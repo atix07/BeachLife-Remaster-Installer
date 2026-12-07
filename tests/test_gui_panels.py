@@ -1,0 +1,547 @@
+"""The launcher window's panels (Task 11): Options with Apply and the
+Advanced fold (mockup 4), Game files, About.
+
+The runner is a recording stand-in, and so are `launcher_state.classify`
+and the platform (its data folder in tmp), so no test reads or writes the
+real settings file or the real game. The game folder is a tmp folder, so
+the Options' starting values can be read from real files. Skipped where Tk
+cannot open a display.
+"""
+import threading
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
+
+from installer import gui, preflight, steps
+from installer.launcher_state import Kind, View
+
+LICENCES = ["DDrawCompat: ISC", "Nunito: OFL", "Liberation Sans: OFL",
+            "Wine (Linux): LGPL", "unshield (disc reader): MIT"]
+SITE = "https://beachlife-remaster.netlify.app"
+NOTE = ("The menus are always 1920x1080. Some changes rebuild the game files "
+        "(about a minute).")
+MADE = {"resolution": "2560x1440", "controls": False, "cursors": True,
+        "wrapper": True, "multicore": False, "hud_scale": "1.25",
+        "display_filter": "sharp", "target": "windows"}
+
+
+# --- views -------------------------------------------------------------------
+
+def original(game):
+    report = preflight.Report(state=preflight.State.FRESH, game_dir=str(game),
+                              edition="English",
+                              messages=["Beach Life v1.1, original."])
+    return View(Kind.ORIGINAL, "Not remastered yet", "", "install-remaster",
+                report=report)
+
+
+def made(version="1.2", options=None):
+    return types.SimpleNamespace(version=version, edition="English",
+                                 options=dict(MADE if options is None
+                                              else options))
+
+
+def ready(game, options=None):
+    return View(Kind.READY, "Ready to play",
+                f"Remaster 1.2 · Game v1.1 English · 2560x1440 · {game}",
+                "play", made=made("1.2", options))
+
+
+# --- fixtures ------------------------------------------------------------------
+
+@pytest.fixture
+def platform(monkeypatch, tmp_path):
+    """The platform layer: no search, a tmp data folder, elevation
+    recorded."""
+    real = gui.platforms.current()
+    fake = types.SimpleNamespace(**{n: getattr(real, n) for n in real.INTERFACE})
+    fake.NAME = "windows"
+    fake.DEFAULT_TARGET = "windows"
+    fake.find_game = lambda: None
+    fake.data_dir = lambda: tmp_path / "data"
+    fake.can_elevate = lambda: True
+    fake.restarts = []
+
+    def restart_elevated(argv, cwd=None):
+        fake.restarts.append(list(argv))
+        return False                      # so the window stays open
+    fake.restart_elevated = restart_elevated
+    monkeypatch.setattr(gui.platforms, "current", lambda: fake)
+    return fake
+
+
+@pytest.fixture
+def views(monkeypatch):
+    """folder -> View for the stand-in classify (NO_GAME for anything
+    else); `backup[folder]` for backup.exists."""
+    table, backups = {}, {}
+
+    def classify(game_dir):
+        key = None if game_dir is None else str(game_dir)
+        return table.get(key) or View(Kind.NO_GAME, "Where is your Beach Life?",
+                                      "", "none")
+
+    monkeypatch.setattr(gui.launcher_state, "classify", classify)
+    monkeypatch.setattr(gui.backup, "exists",
+                        lambda game: backups.get(str(game), False))
+    return types.SimpleNamespace(table=table, backups=backups)
+
+
+class Runner:
+    """The runner, recorded: each call reports `steps`, waits on `gate` when
+    one is set, and returns `result`."""
+
+    def __init__(self):
+        self.calls = []
+        self.result = True
+        self.gate = None
+
+    def _go(self, name, args, log, progress):
+        self.calls.append((name, args))
+        progress(1, 2, "Step one")
+        log("did a thing")
+        if self.gate is not None:
+            self.gate.wait(10)
+        return self.result
+
+    def install(self, game, payload, options, log, progress):
+        return self._go("install", (str(game), options), log, progress)
+
+    def reconfigure(self, game, payload, options, log, progress):
+        return self._go("reconfigure", (str(game), options), log, progress)
+
+    def restore(self, game, log):
+        return self._go("restore", (str(game),), log, lambda *a: None)
+
+
+@pytest.fixture
+def rec(monkeypatch):
+    r = Runner()
+    for name in ("install", "reconfigure", "restore"):
+        monkeypatch.setattr(gui.runner, name, getattr(r, name))
+    yield r
+    if r.gate is not None:
+        r.gate.set()
+
+
+def wait(win, until, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        win.process_messages()
+        if until():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def settle(win, timeout=5.0):
+    return wait(win, lambda: not win.refreshing, timeout)
+
+
+@pytest.fixture
+def make(tk_root, platform, views, rec):
+    tops = []
+
+    def build(game, view=None, backup=False):
+        if view is not None:
+            views.table[str(game)] = view
+        views.backups[str(game)] = backup
+        top = tk.Toplevel(tk_root)
+        tops.append(top)
+        w = gui.LauncherWindow(top, str(game))
+        assert settle(w)
+        return w
+    yield build
+    for top in tops:
+        if top.winfo_exists():
+            top.destroy()
+
+
+@pytest.fixture
+def game(tmp_path):
+    folder = tmp_path / "Beach Life"
+    folder.mkdir()
+    return folder
+
+
+def text(win, item):
+    return win.canvas.itemcget(item, "text")
+
+
+def texts(win):
+    return [text(win, i) for i in win.canvas.find_all()
+            if win.canvas.type(i) == "text"]
+
+
+def label(win, name):
+    return text(win, win.named[name].text_id)
+
+
+def top(win, name):
+    return win.named[name].box[1]
+
+
+# --- Options: the rows, the note, the buttons (mockup 4) ---------------------------
+
+ROWS = ["resolution", "hud", "scaling", "controls", "cursors", "multicore"]
+LABELS = ["Resolution", "HUD size", "Picture scaling",
+          "Modern controls (WASD, Q/E, 1/2/3)", "48 px colour cursors",
+          "Use multiple CPU cores (faster)"]
+
+
+def test_options_rows_are_in_mockup_order(make, game):
+    win = make(game, ready(game))
+    win.show_panel("options")
+    assert [label(win, n) for n in ROWS] == LABELS
+    tops = [top(win, n) for n in ROWS]
+    assert tops == sorted(tops) and len(set(tops)) == len(tops)
+    assert win.named["resolution"].values == steps.SLOTS
+    assert win.named["hud"].values == list(steps.HUD_SCALES.values())
+    assert win.named["scaling"].values == list(steps.FILTER_LABELS.values())
+
+
+def test_ddrawcompat_is_under_an_advanced_fold(make, game):
+    win = make(game, ready(game))
+    win.show_panel("options")
+    assert "wrapper" not in win.named
+    assert label(win, "advanced").startswith("Advanced")
+    win.named["advanced"].invoke()
+    assert label(win, "wrapper") == "Install DDrawCompat (untick for dgVoodoo2)"
+    assert top(win, "wrapper") > top(win, "multicore")
+    win.named["wrapper"].invoke()
+    assert win.wrapper_var.get() is False
+    win.named["advanced"].invoke()
+    assert "wrapper" not in win.named
+
+
+def test_the_fold_opens_by_itself_when_ddrawcompat_is_off(make, game):
+    win = make(game, ready(game, {**MADE, "wrapper": False}))
+    win.show_panel("options")
+    assert "wrapper" in win.named
+
+
+def test_the_open_fold_still_fits_above_the_buttons(make, game):
+    win = make(game, ready(game))
+    win.show_panel("options")
+    win.named["advanced"].invoke()
+    panel = tuple(win.px(v) for v in gui.PANEL)
+    buttons = min(win.named[n].box[1] for n in ("Apply", "Close"))
+    for name in ROWS + ["wrapper"]:
+        x0, y0, x1, y1 = win.named[name].box
+        assert panel[0] <= x0 and x1 <= panel[2] and panel[1] <= y0
+        assert y1 <= buttons
+    note = next(i for i in win.canvas.find_all()
+                if win.canvas.type(i) == "text" and text(win, i) == NOTE)
+    assert win.canvas.bbox(note)[3] <= buttons
+
+
+def test_linux_has_no_picture_scaling_and_no_fold(make, game, platform):
+    platform.NAME = "linux"
+    win = make(game, ready(game))
+    win.show_panel("options")
+    for name in ("scaling", "advanced", "wrapper"):
+        assert name not in win.named
+    assert [label(win, n) for n in ROWS if n != "scaling"] == [
+        lab for lab in LABELS if lab != "Picture scaling"]
+
+
+def test_the_note_and_the_buttons(make, game):
+    win = make(game, ready(game))
+    win.show_panel("options")
+    assert NOTE in texts(win)
+    assert label(win, "Apply") == "Apply" and label(win, "Close") == "Close"
+    apply, close = win.named["Apply"].box, win.named["Close"].box
+    assert apply[2] < close[0] and apply[1] == close[1]
+    assert win.named["Options"].active          # the open panel's pill
+    assert win.named["main"].label == "PLAY"    # the dock stays
+
+
+# --- Options: the starting values ------------------------------------------------
+
+def test_starting_values_come_from_the_manifest(make, game):
+    (game / "BeachLife.ini").write_bytes(b"[Video]\r\nHudScale=1\r\n")
+    win = make(game, ready(game))
+    assert win.res_var.get() == "2560x1440"
+    assert win.controls_var.get() is False
+    assert win.cursors_var.get() is True
+    assert win.multicore_var.get() is False
+    assert win.hud_scale_var.get() == "Up to 1.25x"
+    assert win.display_filter_var.get() == "Sharp"
+
+
+def test_starting_values_come_from_the_folder(make, game):
+    (game / "BeachLife.ini").write_bytes(
+        b"[Video]\r\nResWidth=1366\r\nResHeight=768\r\nHudScale=1\r\n")
+    (game / "DDrawCompat-BeachLife.ini").write_bytes(
+        b"DisplayFilter = integer\r\n")
+    win = make(game, original(game))
+    assert win.res_var.get() == "1366x768"
+    assert win.hud_scale_var.get() == "Classic (1x)"
+    assert win.display_filter_var.get() == "Pixel-perfect"
+    assert win.multicore_var.get() is True
+
+
+def test_starting_values_else_the_defaults(make, game):
+    (game / "BeachLife.ini").write_bytes(
+        b"[Video]\r\nResWidth=800\r\nResHeight=600\r\n")
+    win = make(game, original(game))
+    d = steps.Options()
+    assert win.res_var.get() == d.resolution        # 800x600 is no slot
+    assert win.hud_scale_var.get() == "Auto"
+    assert win.display_filter_var.get() == "Smooth"
+    assert (win.controls_var.get(), win.cursors_var.get(),
+            win.wrapper_var.get(), win.multicore_var.get()) == (
+        d.controls, d.cursors, d.wrapper, d.multicore)
+
+
+def test_another_folder_starts_from_its_own_values(make, game, tmp_path, views):
+    win = make(game, ready(game))
+    assert win.controls_var.get() is False
+    other = tmp_path / "Other"
+    other.mkdir()
+    views.table[str(other)] = original(other)
+    win.set_folder(other)
+    assert settle(win)
+    assert win.controls_var.get() is True
+    assert win.res_var.get() == "1920x1080"
+
+
+# --- Options: Apply --------------------------------------------------------------
+
+def test_before_any_install_apply_is_hidden_and_the_choices_kept(make, game, rec):
+    win = make(game, original(game))
+    win.show_panel("options")
+    assert "Apply" not in win.named
+    assert label(win, "Close") == "Close"
+    win.named["resolution"].invoke()             # 1920x1080 -> 2560x1440
+    win.named["cursors"].invoke()
+    win.close_panel()
+    win.run("install")
+    assert wait(win, lambda: not win.busy and rec.calls)
+    options = rec.calls[0][1][1]
+    assert options.resolution == "2560x1440" and options.cursors is False
+
+
+def test_apply_with_nothing_changed_closes_the_panel(make, game, rec):
+    win = make(game, ready(game))
+    win.show_panel("options")
+    win.named["Apply"].invoke()
+    assert win.panel is None and not win.busy
+    assert rec.calls == []
+
+
+def test_apply_reconfigures_with_the_busy_dock(make, game, rec):
+    win = make(game, ready(game))
+    win.show_panel("options")
+    win.named["resolution"].invoke()             # 2560x1440 -> 1280x720
+    win.named["hud"].invoke()
+    rec.gate = threading.Event()
+    win.named["Apply"].invoke()
+    assert win.busy and win.screen == "installing" and win.kind == "apply"
+    assert text(win, win.step_id) == gui.BUSY_LABELS["apply"]
+    assert wait(win, lambda: rec.calls)
+    name, (where, options) = rec.calls[0]
+    assert name == "reconfigure" and where == str(game)
+    assert options == steps.Options(
+        resolution="1280x720", controls=False, cursors=True, wrapper=True,
+        multicore=False, hud_scale="1", display_filter="sharp",
+        target="windows")
+    rec.gate.set()
+    assert wait(win, lambda: not win.busy and win.screen == "home")
+
+
+def test_apply_keeps_the_installed_target(make, game, rec, platform):
+    platform.DEFAULT_TARGET = "wine"
+    win = make(game, ready(game))
+    win.show_panel("options")
+    win.named["resolution"].invoke()
+    win.named["Apply"].invoke()
+    assert wait(win, lambda: not win.busy and rec.calls)
+    assert rec.calls[0][1][1].target == "windows"
+
+
+def test_a_failed_apply_says_so(make, game, rec):
+    rec.result = False
+    win = make(game, ready(game))
+    win.show_panel("options")
+    win.named["multicore"].invoke()
+    win.named["Apply"].invoke()
+    assert wait(win, lambda: win.screen == "failed")
+    shown = f"{text(win, win.dock_title_id)} {text(win, win.dock_detail_id)}"
+    assert shown == gui.FAILED["apply"] == ("Apply failed. Use Repair in Game "
+                                            "files.")
+    assert win.details_open
+
+
+def test_apply_reinstalls_when_controls_change(make, game, rec):
+    win = make(game, ready(game))
+    win.show_panel("options")
+    win.named["controls"].invoke()
+    win.named["Apply"].invoke()
+    assert win.kind == "apply-reinstall"
+    assert wait(win, lambda: not win.busy and rec.calls)
+    name, (where, options) = rec.calls[0]
+    assert name == "install" and where == str(game)
+    assert options.controls is True and options.resolution == "2560x1440"
+    assert options.target == "windows"
+
+
+def test_apply_on_an_older_remaster_reinstalls(make, game, rec):
+    """A reconfigure would put this payload's renderer beside an older
+    remaster's exe; the older remaster is rebuilt instead."""
+    old = View(Kind.OUTDATED, "Remaster 1.1 installed; this launcher has 1.2",
+               "", "update", made=made("1.1"))
+    win = make(game, old)
+    win.show_panel("options")
+    win.named["resolution"].invoke()
+    win.named["Apply"].invoke()
+    assert win.kind == "apply-reinstall"
+    assert wait(win, lambda: not win.busy and rec.calls)
+    assert rec.calls[0][0] == "install"
+
+
+def test_apply_on_an_unwritable_folder_offers_restart(make, game, rec,
+                                                      platform, monkeypatch):
+    monkeypatch.setattr(gui, "_writable", lambda folder: False)
+    win = make(game, ready(game))
+    win.show_panel("options")
+    win.named["resolution"].invoke()
+    win.named["Apply"].invoke()
+    assert not win.busy and rec.calls == []
+    assert "Apply" not in win.named
+    restart = win.named["restart"]
+    assert restart.label == "Restart as administrator"
+    assert any(t.startswith("This folder cannot be written to.")
+               for t in texts(win))
+    restart.invoke()
+    assert platform.restarts and platform.restarts[0][-2:] == [
+        "--game-dir", str(game)]
+
+
+def test_apply_on_an_unwritable_folder_without_elevation(make, game, rec,
+                                                         platform, monkeypatch):
+    platform.can_elevate = lambda: False
+    monkeypatch.setattr(gui, "_writable", lambda folder: False)
+    win = make(game, ready(game))
+    win.show_panel("options")
+    win.named["resolution"].invoke()
+    win.named["Apply"].invoke()
+    assert not win.busy and rec.calls == []
+    assert "restart" not in win.named
+    assert any(t.startswith("This folder cannot be written to.")
+               for t in texts(win))
+
+
+def test_writable_probes_the_folder(game, tmp_path):
+    assert gui._writable(game)
+    assert list(game.iterdir()) == []           # the probe is gone again
+    assert not gui._writable(tmp_path / "missing")
+
+
+# --- Game files ------------------------------------------------------------------
+
+FILES = ["repair", "uninstall", "change folder", "open folder", "show log"]
+FILE_LABELS = ["Repair", "Uninstall remaster", "Change game folder",
+               "Open game folder", "Show log"]
+
+
+def test_game_files_rows(make, game):
+    win = make(game, ready(game), backup=True)
+    win.show_panel("files")
+    assert [label(win, n) for n in FILES] == FILE_LABELS
+    tops = [top(win, n) for n in FILES]
+    assert tops == sorted(tops)
+    assert all(win.named[n].enabled for n in FILES)
+    assert win.named["Game files"].active
+
+
+def test_repair_reinstalls_with_the_saved_options(make, game, rec):
+    win = make(game, ready(game), backup=True)
+    win.show_panel("files")
+    win.named["repair"].invoke()
+    assert win.kind == "repair"
+    assert wait(win, lambda: not win.busy and rec.calls)
+    name, (_, options) = rec.calls[0]
+    assert name == "install" and options.resolution == "2560x1440"
+
+
+def test_uninstall_asks_then_restores(make, game, rec, monkeypatch):
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    win = make(game, ready(game), backup=True)
+    win.show_panel("files")
+    win.named["uninstall"].invoke()
+    assert wait(win, lambda: not win.busy and rec.calls)
+    assert rec.calls[0] == ("restore", (str(game),))
+
+
+def test_repair_and_uninstall_greyed_when_not_remastered(make, game):
+    win = make(game, original(game))
+    win.show_panel("files")
+    assert not win.named["repair"].enabled
+    assert not win.named["uninstall"].enabled
+    assert win.named["change folder"].enabled
+
+
+def test_change_game_folder_opens_the_chooser(make, game, tmp_path, monkeypatch):
+    other = tmp_path / "Elsewhere"
+    other.mkdir()
+    asked = []
+    monkeypatch.setattr(gui.filedialog, "askdirectory",
+                        lambda **k: asked.append(k) or str(other))
+    win = make(game, ready(game))
+    win.show_panel("files")
+    win.named["change folder"].invoke()
+    assert asked and win._game() == str(other)
+
+
+def test_open_game_folder(make, game, monkeypatch):
+    opened = []
+    monkeypatch.setattr(gui.os, "startfile", opened.append, raising=False)
+    win = make(game, ready(game))
+    win.show_panel("files")
+    win.named["open folder"].invoke()
+    assert opened == [str(game)]
+
+
+def test_show_log_opens_details(make, game):
+    win = make(game, ready(game))
+    win.show_panel("files")
+    win.named["show log"].invoke()
+    assert win.details_open
+
+
+# --- About -----------------------------------------------------------------------
+
+def test_about_shows_versions_link_and_licences(make, game, monkeypatch):
+    opened = []
+    monkeypatch.setattr(gui.webbrowser, "open",
+                        lambda url, *a, **k: opened.append(url))
+    win = make(game, ready(game))
+    win.show_panel("about")
+    shown = texts(win)
+    assert f"Beach Life Remaster {steps.REMASTER_VERSION}" in shown
+    assert "Game v1.1 English" in shown
+    for line in LICENCES:
+        assert line in shown
+    assert opened == []                          # no network until a click
+    win.named["website"].invoke()
+    assert opened == [SITE]
+    assert win.named["About"].active
+
+
+def test_about_without_a_game_leaves_the_game_out(make, game):
+    win = make(game)                             # NO_GAME
+    win.show_panel("about")
+    shown = texts(win)
+    assert f"Beach Life Remaster {steps.REMASTER_VERSION}" in shown
+    assert not any(t.startswith("Game v") for t in shown)
+
+
+def test_about_names_an_original_games_edition(make, game):
+    win = make(game, original(game))
+    win.show_panel("about")
+    assert "Game v1.1 English" in texts(win)

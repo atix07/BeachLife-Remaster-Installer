@@ -58,7 +58,8 @@ def test_gui_does_not_build_the_step_list(name):
 
 
 def test_gui_delegates_to_the_runner(source):
-    for expected in ("runner.install", "runner.restore"):
+    for expected in ("runner.install", "runner.restore", "runner.reconfigure",
+                     "runner.apply_kind"):
         assert expected in source, f"the GUI should go through {expected}"
 
 

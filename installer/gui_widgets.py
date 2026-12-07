@@ -508,6 +508,51 @@ class TickBox(_Widget):
         super().destroy()
 
 
+class ActionRow(_Widget):
+    """`label ............ hint ›`: a panel row that runs `command` (Game
+    files' Repair, Uninstall, ...), drawn as the Options rows are. The label
+    at x, the chevron right-aligned at x + width, an optional muted `hint`
+    left of it; the whole row is the hit box."""
+
+    def __init__(self, canvas, x, y, label, command, size=14, *, width=300,
+                 hint="", enabled=True):
+        super().__init__(canvas)
+        self.command, self.enabled = command, enabled
+        x1 = x + width
+        self.text_id = canvas.create_text(
+            x, y, text=label, anchor="w", font=font(size, "normal"),
+            tags=(self.tag,))
+        self.chevron_id = canvas.create_text(
+            x1, y, text="›", anchor="e", font=font(size, "bold"),
+            tags=(self.tag,))
+        cx0 = canvas.bbox(self.chevron_id)[0]
+        self.hint_id = canvas.create_text(
+            cx0 - round(size * 0.56), y, text=hint, anchor="e",
+            font=font(round(size * 0.93), "normal"), tags=(self.tag,))
+        half = line_height(canvas, size, "normal") / 2 + 4
+        self.box = (x, round(y - half), x1, round(y + half))
+        self.fill = None
+        self._paint()
+
+    @property
+    def label(self):
+        return self.canvas.itemcget(self.text_id, "text")
+
+    def invoke(self):
+        if self.enabled and self.command is not None:
+            self.command()
+
+    def _paint(self):
+        if not self.enabled:
+            self.fill = chevron = hint = GREY
+        else:
+            self.fill = LINK if self.lit else INK
+            chevron, hint = LINK, MUTED
+        self.canvas.itemconfigure(self.text_id, fill=self.fill)
+        self.canvas.itemconfigure(self.chevron_id, fill=chevron)
+        self.canvas.itemconfigure(self.hint_id, fill=hint)
+
+
 class Cycler(_Widget):
     """`label .......... ‹ value ›`: steps a StringVar through a list,
     wrapping. The label at x, the value group right-aligned at x + width,

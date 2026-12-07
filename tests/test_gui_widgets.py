@@ -180,6 +180,25 @@ def test_cycler_value_sits_at_the_right_end(root, canvas):
     assert var.get() == "1920x1080"
 
 
+def test_action_row_runs_its_command_and_greys(canvas):
+    """`label ...... hint ›`: Game files' rows; the whole row is the hit
+    box, the chevron at the right end."""
+    ran = []
+    row = W.ActionRow(canvas, 20, 100, "Repair", lambda: ran.append(1),
+                      width=400, hint="C:\\Games\\Beach Life")
+    assert row.label == "Repair"
+    assert row.box[0] == 20 and row.box[2] == 420
+    chevron, hint = canvas.bbox(row.chevron_id), canvas.bbox(row.hint_id)
+    assert abs(chevron[2] - 420) <= 2 and hint[2] <= chevron[0]
+    row.invoke()
+    assert ran == [1] and row.fill == W.INK
+    row.hover(True)
+    assert row.fill == W.LINK
+    row.set_enabled(False)
+    row.invoke()
+    assert ran == [1] and row.fill == W.GREY
+
+
 # --- Bar, Dot -----------------------------------------------------------------
 
 def test_bar_fill_width(canvas):

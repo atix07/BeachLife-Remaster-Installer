@@ -34,10 +34,12 @@ import dataclasses
 import os
 import queue
 import random
+import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox
 from tkinter import font as tkfont
@@ -162,13 +164,14 @@ TITLE_BAR = 40          # base px kept free above the canvas for the title bar
 
 # --- the runs (mockup 3, spec "Installing" and "When a reinstall fails") ----------
 RUNS = ("install", "install-disc", "repair", "update", "uninstall",
-        "apply-reinstall")
+        "apply", "apply-reinstall")
 # The dock's first line until the runner reports a step.
 BUSY_LABELS = {"install": "Installing the remaster…",
                "install-disc": "Installing from the disc…",
                "repair": "Repairing the remaster…",
                "update": "Updating the remaster…",
                "uninstall": "Uninstalling the remaster…",
+               "apply": "Applying your options…",
                "apply-reinstall": "Applying your options…"}
 # What a failure leaves, per run. A reinstall (repair, update, a full Apply)
 # restores the original files first and again on a failure, so it ends on
@@ -180,6 +183,9 @@ FAILED = {"install": "Install failed. Your game was put back as it was.",
           "repair": f"The repair failed. {_BACK_TO_ORIGINAL}",
           "uninstall": "Uninstall failed. See Details.",
           "install-disc": "Install failed. Nothing was installed.",
+          # Apply's reconfigure (runner.reconfigure logs the same line): a
+          # failure part way leaves the remaster half changed.
+          "apply": "Apply failed. Use Repair in Game files.",
           "apply-reinstall": f"Applying your options failed. "
                              f"{_BACK_TO_ORIGINAL}"}
 # A disc install whose unpack worked and whose remaster step failed: the
@@ -210,6 +216,27 @@ CONTROLS_LABEL = "Modern controls (WASD, Q/E, 1/2/3)"
 CURSORS_LABEL = "48 px colour cursors"
 MULTICORE_LABEL = "Use multiple CPU cores (faster)"
 WRAPPER_LABEL = "Install DDrawCompat (untick for dgVoodoo2)"
+# The Advanced fold (Windows): a link at the right of the panel's buttons;
+# open, DDrawCompat's row slides in under the multi-core row.
+ADVANCED = {False: "Advanced ▸", True: "Advanced ▾"}
+ACTS_GAP = 9                   # .panel .acts { gap: .8cqw }
+# Apply on a folder this launcher cannot write: preflight's words, then the
+# platform's advice ("Use Restart as administrator, …" on Windows).
+APPLY_UNWRITABLE = "This folder cannot be written to."
+RESTART_LABEL = "Restart as administrator"
+
+# Game files: (name, label), top to bottom.
+FILE_ROWS = (("repair", "Repair"), ("uninstall", "Uninstall remaster"),
+             ("change folder", "Change game folder"),
+             ("open folder", "Open game folder"), ("show log", "Show log"))
+
+# About.
+SITE_URL = "https://beachlife-remaster.netlify.app"
+SITE_LABEL = "beachlife-remaster.netlify.app"
+LICENCES_TITLE = "Licences"
+LICENCES = ("DDrawCompat: ISC", "Nunito: OFL", "Liberation Sans: OFL",
+            "Wine (Linux): LGPL", "unshield (disc reader): MIT")
+ABOUT_LINE = 20                # the licence lines' spacing, base px
 
 
 def work_area(root):
@@ -345,6 +372,22 @@ def _is_dir(path) -> bool:
         return False
 
 
+def _writable(folder) -> bool:
+    """Whether this process can write in `folder`, by trying: os.access()
+    lies on Windows (preflight probes the same way). The probe file is
+    removed again."""
+    probe = Path(folder) / f".remaster-write-test-{os.getpid()}"
+    try:
+        probe.write_bytes(b"")
+    except (OSError, ValueError):
+        return False
+    try:
+        probe.unlink()
+    except OSError:
+        pass
+    return True
+
+
 _registered = None
 
 
@@ -376,6 +419,8 @@ class LauncherWindow:
         self.logo = "big"            # gui_art.scene's logo ("none" on the tiles)
         self.kind = "install"        # the run on screen (a RUNS name)
         self.failure = ""            # the failed screen's text
+        self.advanced_open = False   # Options' Advanced fold
+        self.apply_refused = False   # Apply found the folder unwritable
         # The loading screens' draw and the ETA's clock (tests inject both).
         self.rng = rng if rng is not None else random.Random()
         self.clock = clock if clock is not None else time.monotonic
@@ -795,10 +840,16 @@ class LauncherWindow:
         if name not in PANELS:
             raise ValueError(f"no panel {name!r}; one of {sorted(PANELS)}")
         self.panel = name
+        self.apply_refused = False
+        if name == "options":
+            # DDrawCompat off is shown, not hidden under the fold (it is
+            # also why Picture scaling is grey).
+            self.advanced_open = not self.wrapper_var.get()
         self.show_home()
 
     def close_panel(self):
         self.panel = None
+        self.apply_refused = False
         self.show_home()
 
     def _pill(self, title):
@@ -924,9 +975,26 @@ class LauncherWindow:
                 x1 - PANEL_PAD_X, y1 - PANEL_PAD_Y - SMALL_BUTTON_H - 12)
         {"options": self._options_body, "files": self._files_body,
          "about": self._about_body}[self.panel](body)
-        self._small_button("Close", x0 + PANEL_PAD_X,
-                           y1 - PANEL_PAD_Y - SMALL_BUTTON_H, self.close_panel,
-                           kind="secondary")
+        # The buttons along the bottom (.panel .acts): Apply (once the game
+        # is remastered; Restart as administrator when Apply found the
+        # folder unwritable), Close; Options' Advanced fold at the right.
+        x, y = x0 + PANEL_PAD_X, y1 - PANEL_PAD_Y - SMALL_BUTTON_H
+        if self.panel == "options" and self._can_apply():
+            if self.apply_refused and self._can_elevate():
+                b = self._small_button(RESTART_LABEL, x, y,
+                                       self.restart_elevated, name="restart")
+            else:
+                b = self._small_button("Apply", x, y, self.apply)
+            x = b.box[2] / self.s + ACTS_GAP
+        self._small_button("Close", x, y, self.close_panel, kind="secondary")
+        if self.panel == "options" and self._windows():
+            size = self.px(SIZE["small_button"])
+            label = ADVANCED[self.advanced_open]
+            self._add("advanced", W.Button(
+                self.canvas, self.px(x1 - PANEL_PAD_X),
+                self.px(y + SMALL_BUTTON_H / 2),
+                W.text_width(self.canvas, label, size), self.px(24), label,
+                self.toggle_advanced, "link", size=size, anchor="e"))
 
     def _panel_focus_order(self):
         """The panel's controls, first to last, for its first focus."""
@@ -952,16 +1020,47 @@ class LauncherWindow:
         self.canvas.create_line(self.px(body[0]), y, self.px(body[2]), y,
                                 fill=W.RULE, width=max(1, self.px(1.3)))
 
+    @staticmethod
+    def _windows():
+        """Picture scaling and DDrawCompat are Windows choices (Wine gets
+        no DDrawCompat)."""
+        try:
+            return platforms.current().NAME == "windows"
+        except Exception:                              # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _can_elevate():
+        try:
+            return bool(platforms.current().can_elevate())
+        except Exception:                              # noqa: BLE001
+            return False
+
+    def _remastered(self):
+        """The folder holds a remaster this launcher may change (not one
+        made by a newer launcher)."""
+        v = self.view
+        return v is not None and v.made is not None and v.kind in REMASTERED
+
+    def _can_apply(self):
+        """Apply is offered once the game is remastered; before that the
+        choices are simply what the install will use."""
+        return self._remastered() and not self.busy
+
     def _options_body(self, body):
-        """Provisional: Task 11 owns the Options rows, Apply and its note."""
+        """Mockup 4: Resolution, HUD size, Picture scaling (Windows), the
+        three tick boxes, DDrawCompat when the Advanced fold is open, the
+        note (or why Apply could not run)."""
         x0, _, x1, _ = body
         width = self.px(x1 - x0)
         size = self.px(SIZE["row"])
+        windows = self._windows()
         rows = [("resolution", "Resolution", self.res_var, steps.SLOTS),
                 ("hud", "HUD size", self.hud_scale_var,
-                 list(steps.HUD_SCALES.values())),
-                ("scaling", "Picture scaling", self.display_filter_var,
-                 list(steps.FILTER_LABELS.values()))]
+                 list(steps.HUD_SCALES.values()))]
+        if windows:
+            rows.append(("scaling", "Picture scaling", self.display_filter_var,
+                         list(steps.FILTER_LABELS.values())))
         for i, (name, label, var, values) in enumerate(rows):
             self._add(name, W.Cycler(self.canvas, self.px(x0),
                                      self.px(self.row_y(body, i)), label, var,
@@ -969,17 +1068,35 @@ class LauncherWindow:
             self._rule(body, i)
         ticks = [("controls", CONTROLS_LABEL, self.controls_var),
                  ("cursors", CURSORS_LABEL, self.cursors_var),
-                 ("multicore", MULTICORE_LABEL, self.multicore_var),
-                 ("wrapper", WRAPPER_LABEL, self.wrapper_var)]
+                 ("multicore", MULTICORE_LABEL, self.multicore_var)]
+        if windows and self.advanced_open:
+            ticks.append(("wrapper", WRAPPER_LABEL, self.wrapper_var))
         for j, (name, label, var) in enumerate(ticks, start=len(rows)):
             self._add(name, W.TickBox(self.canvas, self.px(x0),
                                       self.px(self.row_y(body, j)), label,
                                       var, size=size, width=width))
             self._rule(body, j)
         n = len(rows) + len(ticks)
-        self._text(x0, body[1] + ROW_H * n + 8, OPTIONS_NOTE, SIZE["note"],
-                   fill=W.NOTE, anchor="nw", width=width)
+        if self.apply_refused:
+            note = f"{APPLY_UNWRITABLE} {self._unwritable_advice()}".strip()
+            fill = W.RED
+        else:
+            note, fill = OPTIONS_NOTE, W.NOTE
+        self._text(x0, body[1] + ROW_H * n + 8, note, SIZE["note"],
+                   fill=fill, anchor="nw", width=width)
         self._sync_scaling()
+
+    @staticmethod
+    def _unwritable_advice():
+        try:
+            return platforms.current().unwritable_advice()
+        except Exception:                              # noqa: BLE001
+            return ""
+
+    def toggle_advanced(self):
+        """Options' Advanced fold: DDrawCompat's row in or out."""
+        self.advanced_open = not self.advanced_open
+        self._redraw()
 
     def _sync_scaling(self):
         w = self.named.get("scaling") if self.panel == "options" else None
@@ -987,24 +1104,95 @@ class LauncherWindow:
             w.set_enabled(self.wrapper_var.get())
 
     def _files_body(self, body):
-        """Provisional: Task 11 owns Repair, Uninstall, the folder and log."""
-        x0, y0, _, _ = body
-        self._small_button("Change game folder…", x0, y0 + 4, self.browse,
-                           kind="secondary", name="change folder")
-        self._small_button("Uninstall remaster", x0, y0 + 48,
-                           lambda: self.run("uninstall"),
-                           kind="secondary", name="uninstall",
-                           enabled=self.can_restore and not self.busy)
-        self._small_button("Show log", x0, y0 + 92, self.toggle_details,
-                           kind="secondary", name="show log")
+        """Game files: Repair, Uninstall remaster, Change game folder (the
+        folder in use beside it), Open game folder, Show log; rows as the
+        Options rows. Repair and Uninstall are grey until the game is
+        remastered."""
+        x0, _, x1, _ = body
+        width = self.px(x1 - x0)
+        size = self.px(SIZE["row"])
+        game = self._game()
+        live = {"repair": self._remastered() and not self.busy,
+                "uninstall": self.can_restore and not self.busy,
+                "open folder": bool(game) and _is_dir(game)}
+        commands = {"repair": lambda: self.run("repair"),
+                    "uninstall": lambda: self.run("uninstall"),
+                    "change folder": self.browse,
+                    "open folder": self.open_folder,
+                    "show log": self.toggle_details}
+        for i, (name, label) in enumerate(FILE_ROWS):
+            hint = ""
+            if name == "change folder" and game:
+                room = (width - W.text_width(self.canvas, label, size, "normal")
+                        - self.px(48))
+                hint = _fit(self.dock_font, "", game, room)
+            self._add(name, W.ActionRow(
+                self.canvas, self.px(x0), self.px(self.row_y(body, i)), label,
+                commands[name], size=size, width=width, hint=hint,
+                enabled=live.get(name, True)))
+            self._rule(body, i)
+
+    def _game_line(self):
+        """"Game v1.1 English" when the game is known: a remaster's manifest,
+        else preflight's edition of a game it accepts (only v1.1 is)."""
+        v = self.view
+        if v is None:
+            return ""
+        if v.made is not None and getattr(v.made, "edition", None):
+            return f"Game v1.1 {v.made.edition}"
+        r = v.report
+        if r is not None and r.ok and r.edition:
+            return f"Game v1.1 {r.edition}"
+        return ""
 
     def _about_body(self, body):
-        """Provisional: Task 11 owns the versions, the link and licences."""
+        """About: the launcher's version, the game's, the website (opened
+        only on a click), the licences."""
         x0, y0, x1, _ = body
-        self._text(x0, y0 + 12, f"Beach Life Remaster {steps.REMASTER_VERSION}",
-                   SIZE["row"], weight="bold")
-        self._text(x0, y0 + 40, "beachlife-remaster.netlify.app", SIZE["row"],
-                   fill=W.MUTED)
+        self._text(x0, y0 + 14, f"Beach Life Remaster {steps.REMASTER_VERSION}",
+                   SIZE["row"] + 2, weight="bold")
+        y = y0 + 14
+        line = self._game_line()
+        if line:
+            y += 24
+            self._text(x0, y, line, SIZE["dock_detail"], fill=W.MUTED)
+        y += 26
+        size = self.px(SIZE["dock_detail"])
+        self._add("website", W.Button(
+            self.canvas, self.px(x0), self.px(y),
+            W.text_width(self.canvas, SITE_LABEL, size), self.px(22),
+            SITE_LABEL, self.open_site, "link", size=size, anchor="w"))
+        y += 22
+        rule = self.px(y)
+        self.canvas.create_line(self.px(x0), rule, self.px(x1), rule,
+                                fill=W.RULE, width=max(1, self.px(1.3)))
+        y += 22
+        self._text(x0, y, LICENCES_TITLE, SIZE["dock_detail"], weight="bold")
+        for k, text in enumerate(LICENCES, start=1):
+            self._text(x0, y + ABOUT_LINE * k, text, SIZE["dock_detail"],
+                       fill=W.MUTED)
+
+    def open_site(self):
+        """The website, in the player's browser: the only network the
+        window ever causes, and only on this click."""
+        try:
+            webbrowser.open(SITE_URL)
+        except Exception as exc:                       # noqa: BLE001
+            self.log(f"Could not open the website: {exc}")
+
+    def open_folder(self):
+        """Open game folder: Explorer on Windows, the desktop's file
+        manager elsewhere."""
+        game = self._game()
+        if not game:
+            return
+        try:
+            if self._windows():
+                os.startfile(game)                     # noqa: S606
+            else:
+                subprocess.Popen(["xdg-open", game])   # noqa: S603,S607
+        except (OSError, AttributeError) as exc:
+            self.log(f"Could not open the game folder: {exc}")
 
     # --- the state: classify on the worker, then the dock and the tiles ------
 
@@ -1055,6 +1243,10 @@ class LauncherWindow:
         if kind == "folder":
             self.view, self.report = view, view.report
             self.can_restore = can_restore or view.made is not None
+            if view.made is not None:
+                # A remastered game: Options start from what it was made
+                # with (after an Apply, that is what was applied).
+                self._preselect_made(view.made)
             if log and view.report is not None:
                 for message in view.report.messages:
                     self._append_log(message)
@@ -1592,10 +1784,18 @@ class LauncherWindow:
         self._show_state()
 
     def _preselect(self, game):
-        """The folder's current choices, shown when it is chosen. Not on a
-        quiet re-check (after an install, an uninstall, BACK): that would
-        undo what the player just picked."""
+        """The folder's current choices, shown when it is chosen: what its
+        INIs and files say, else the defaults (a remaster's manifest then
+        overrides them, `_preselect_made`). Not on a quiet re-check (after
+        an install, an uninstall, BACK): that would undo what the player
+        just picked."""
+        d = steps.Options()
+        self._set_choices(d)
         try:
+            live = platforms.current().live_ini(game)[0]
+            res = steps.read_resolution(live)
+            if res in steps.SLOTS:
+                self.res_var.set(res)
             hud = steps.read_hud_scale(Path(game) / "BeachLife.ini") or "auto"
             self.hud_scale_var.set(steps.HUD_SCALES[hud])
             scaling = steps.read_display_filter(
@@ -1604,6 +1804,28 @@ class LauncherWindow:
             self.multicore_var.set(steps.read_multicore(game))
         except Exception as exc:                       # noqa: BLE001
             self.log(f"Could not read this folder's settings: {exc}")
+
+    def _preselect_made(self, made):
+        """The choices a remaster was made with (its manifest's options;
+        keys an older manifest lacks keep the defaults)."""
+        try:
+            self._set_choices(self._made_options(made))
+        except Exception as exc:                       # noqa: BLE001
+            self.log(f"Could not read the remaster's options: {exc}")
+
+    def _set_choices(self, o):
+        """The Options panel's variables from steps.Options `o`."""
+        d = steps.Options()
+        self.res_var.set(o.resolution if o.resolution in steps.SLOTS
+                         else d.resolution)
+        self.controls_var.set(bool(o.controls))
+        self.cursors_var.set(bool(o.cursors))
+        self.wrapper_var.set(bool(o.wrapper))
+        self.multicore_var.set(bool(o.multicore))
+        self.hud_scale_var.set(steps.HUD_SCALES.get(o.hud_scale or "auto",
+                                                    steps.HUD_SCALES["auto"]))
+        self.display_filter_var.set(steps.FILTER_LABELS.get(
+            o.display_filter, steps.FILTER_LABELS["smooth"]))
 
     def browse_disc(self):
         """The disc image chooser (the right tile)."""
@@ -1699,6 +1921,8 @@ class LauncherWindow:
           image into its target folder, with the window's options;
         - "repair", "update": `runner.install` with the options the
           installed remaster was made with (its manifest);
+        - "apply": `runner.reconfigure` with `options` (Options' Apply
+          when the change needs no rebuild);
         - "apply-reinstall": `runner.install` with `options` (Options'
           Apply when the change needs a full reinstall);
         - "uninstall": `runner.restore`, after asking.
@@ -1733,6 +1957,16 @@ class LauncherWindow:
                 return runner.restore(game, self.log)
             self._start(work, kind)
             return
+        if kind == "apply":
+            if options is None:
+                return
+            opts = options
+
+            def work():
+                return runner.reconfigure(game, payload, opts, self.log,
+                                          self._progress_post)
+            self._start(work, kind)
+            return
         if kind in ("repair", "update"):
             made = self.view.made if self.view is not None else None
             if made is None:
@@ -1747,6 +1981,34 @@ class LauncherWindow:
             return runner.install(game, payload, opts, self.log,
                                   self._progress_post)
         self._start(work, kind)
+
+    def apply(self):
+        """Options' Apply: the least the change needs (`runner.apply_kind`
+        against the manifest): nothing (the panel closes), a reconfigure
+        (seconds), or a full reinstall. The target stays the one the game
+        was made for. A folder this launcher cannot write gets the reason
+        and, where there is one, Restart as administrator instead."""
+        if self.busy or not self._can_apply():
+            return
+        v = self.view
+        old = dict(v.made.options or {})
+        target = old.get("target") or platforms.current().DEFAULT_TARGET
+        new = dataclasses.replace(self._options(), target=target)
+        what = runner.apply_kind(old, new)
+        if what == "reconfigure" and v.kind is Kind.OUTDATED:
+            # An older remaster takes this launcher's files in one go: a
+            # reconfigure would mix this payload's renderer with its exe.
+            what = "reinstall"
+        if what == "none":
+            self.close_panel()
+            return
+        if not _writable(self._game()):
+            self.apply_refused = True
+            self._redraw()
+            self._focus_first("restart", "Apply")
+            return
+        self.apply_refused = False
+        self.run("apply" if what == "reconfigure" else "apply-reinstall", new)
 
     def _start(self, work, kind):
         """`work` on the worker thread; the busy screen meanwhile. The worker
