@@ -125,27 +125,6 @@ class FolderSource:
         return data
 
 
-class _ImageSource(IsoImage):
-    """An `IsoImage` that holds the image open only while it reads.
-
-    A recognised disc may sit in the window for a long time: holding no
-    handle keeps the player free to move or unmount the image meanwhile, and
-    a source that is never closed leaks nothing.
-    """
-
-    def __init__(self, path):
-        self._path = os.fspath(path)
-        super().__init__(path)
-        self._f.close()
-
-    def _at(self, offset, n):
-        if not self._f.closed:          # while the constructor reads the tree
-            return super()._at(offset, n)
-        with open(self._path, "rb") as fh:
-            fh.seek(offset)
-            return fh.read(n)
-
-
 def open_source(path):
     """A `FolderSource` for a folder or drive, an `IsoImage` for a file."""
     p = Path(path)
@@ -154,7 +133,7 @@ def open_source(path):
     if not p.exists():
         raise DiscError(f"{p} does not exist.")
     try:
-        return _ImageSource(p)
+        return IsoImage(p)
     except IsoError as e:
         raise DiscError(str(e)) from None
     except OSError as e:

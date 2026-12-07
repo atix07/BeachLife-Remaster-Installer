@@ -16,6 +16,27 @@ FILES = {"BeachLife.exe": b"MZ" + b"e" * 3000, "BeachLife.ini": b"[Video]\r\n",
          "Web Links/Eidos.url": b"u"}
 
 
+@pytest.fixture(autouse=True)
+def sources(monkeypatch):
+    """Every source a test opens, closed when the test ends.
+
+    The tests open sources inline (`disc.open_source(iso)`) and never close
+    them; this records each one through the real `open_source` and closes it
+    at teardown, so no image is left open (and no ResourceWarning fires).
+    """
+    opened, real = [], disc.open_source
+
+    def recording(path):
+        src = real(path)
+        opened.append(src)
+        return src
+
+    monkeypatch.setattr(disc, "open_source", recording)
+    yield opened
+    for src in opened:
+        src.close()
+
+
 def made(tmp_path):
     iso, man = build_disc(tmp_path, FILES)
     return disc.open_source(iso), disc.load_manifest(man)
@@ -185,7 +206,7 @@ def test_missing_parent_folders_are_made_and_unmade(tmp_path):
         bytes(len(real(name, offset, length))) if name.lower().endswith(".cab") and offset > 0
         else real(name, offset, length))
     with pytest.raises(disc.DiscError, match="damaged"):
-        disc.unpack(src, tmp_path / "other" / "game", man, lambda m: None, lambda *a: None)
+        disc.unpack(src, tmp_path / "other" / "deeper" / "game", man, lambda m: None, lambda *a: None)
     assert not (tmp_path / "other").exists()
 
 
