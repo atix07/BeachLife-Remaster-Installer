@@ -17,6 +17,8 @@
 
 # Binary assets.
 *.png       binary
+*.jpg       binary
+*.ttf       binary
 *.tga       binary
 *.tiff      binary
 *.cur       binary

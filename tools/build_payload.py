@@ -18,6 +18,7 @@ Run from the installer root (the folder this repo's `.git` lives in):
     wrapper/        ddraw.dll and DDrawCompat's ISC licence
     config/         both .ini files
     render/         BeachLifeRender.dll and its ini (refused when stale)
+    launcher/       the launcher's art and its font (assets/launcher, whole)
 
 Everything comes from `assets/` and `installer/data/`, both committed, so
 this repo builds a release **without a copy of the game present**. That is
@@ -68,6 +69,14 @@ FONT_STAND_INS = {
     "tahomabd.ttf": "tahomabd.ttf",
 }
 FONT_EXTRAS = ["LICENSE-Liberation.txt", "COPYING.LIB-Wine.txt", "README.md"]
+
+LAUNCHER_SRC = os.path.join(ASSETS, "launcher")
+# What the launcher window draws with; the folder ships whole (licences and
+# READMEs included), these are the files a build refuses to go without.
+LAUNCHER_FILES = ["sky.jpg", "figure.png", "logo.png", "logomark.png",
+                  *(f"loading_{i}.jpg" for i in range(1, 7)),
+                  "fonts/Nunito-Regular.ttf", "fonts/Nunito-Bold.ttf",
+                  "fonts/Nunito-ExtraBold.ttf", "fonts/OFL.txt"]
 
 ISLAND_ART = ["scenarioscreen_lit.png", "scenarioscreen_faded.png"]
 CONFIG_FILES = ["DDrawCompat-BeachLife.ini", "BeachLife.ini"]
@@ -162,6 +171,19 @@ def copy_fonts(payload_dir):
     return len(FONT_STAND_INS)
 
 
+def copy_launcher(payload_dir):
+    """payload/launcher: assets/launcher as it is, replacing any old copy.
+
+    Built by tools/make_launcher_art.py; installer/gui_art.py and
+    installer/gui_fonts.py read it. The number of files copied.
+    """
+    out = os.path.join(payload_dir, "launcher")
+    if os.path.isdir(out):
+        shutil.rmtree(out)
+    shutil.copytree(os.path.join(ROOT, LAUNCHER_SRC), out)
+    return sum(len(files) for _, _, files in os.walk(out))
+
+
 def require_fresh_render():
     """Refuse to bundle a BeachLifeRender.dll that no longer matches
     native/render (build_render_dll.py --check, hashes only)."""
@@ -240,6 +262,8 @@ def main():
                 if not os.path.isfile(os.path.join(FONT_SRC, n))]
     missing += [os.path.join(RENDER_SRC, n) for n in RENDER_FILES
                 if not os.path.isfile(os.path.join(RENDER_SRC, n))]
+    missing += [os.path.join(LAUNCHER_SRC, n) for n in LAUNCHER_FILES
+                if not os.path.isfile(os.path.join(LAUNCHER_SRC, n))]
     if missing:
         die("missing inputs:\n  " + "\n  ".join(missing))
     require_fresh_render()
@@ -302,6 +326,9 @@ def main():
 
     n = copy_fonts(PAYLOAD)
     print(f"  fonts     {n} stand-ins + licences")
+
+    n = copy_launcher(PAYLOAD)
+    print(f"  launcher  {n} files (art + Nunito)")
 
     total = sum(os.path.getsize(os.path.join(root, f))
                 for root, _, files in os.walk(PAYLOAD) for f in files)
