@@ -76,8 +76,21 @@ def save_settings(data_dir, s: Settings) -> None:
         raise
 
 
-def _version(text) -> tuple:
-    return tuple(int(p) for p in str(text).strip().split("."))
+VERSION_PARTS = 4
+# The way out for a remaster this launcher cannot read: Uninstall puts the
+# original back from the backup, then an install starts clean.
+WAY_OUT = "In Game files, use Uninstall remaster, then install again."
+
+
+def _version(text) -> tuple | None:
+    """A version as numbers, padded with zeros ("1.2" == "1.2.0"), or None
+    when it is not plain digits and dots ("1.3-rc1")."""
+    parts = str(text).strip().split(".")
+    if not 1 <= len(parts) <= VERSION_PARTS or not all(
+            p.isascii() and p.isdigit() for p in parts):
+        return None
+    numbers = [int(p) for p in parts]
+    return tuple(numbers + [0] * (VERSION_PARTS - len(numbers)))
 
 
 def _holds_the_game(game_dir) -> bool:
@@ -111,6 +124,11 @@ def _classify(game_dir) -> View:
 
     if made is not None:
         have, mine = _version(made.version), _version(steps.REMASTER_VERSION)
+        if have is None or mine is None:
+            return View(Kind.REFUSED,
+                        f"Cannot compare this game's remaster ({made.version}) "
+                        f"with this launcher's ({steps.REMASTER_VERSION}).",
+                        WAY_OUT, "none", made=made)
         if have > mine:
             return View(Kind.REFUSED,
                         "This game was remastered by a newer launcher "

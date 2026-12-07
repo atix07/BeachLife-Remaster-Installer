@@ -96,6 +96,39 @@ def test_version_compare_is_numeric(rig):
     assert ls.classify(rig.game).kind is ls.Kind.REFUSED
 
 
+@pytest.mark.parametrize("have, mine", [("1.2.0", "1.2"), ("1.2", "1.2.0"),
+                                        ("1.2", "1.2")])
+def test_versions_of_unequal_length_compare_padded(rig, monkeypatch, have,
+                                                   mine):
+    monkeypatch.setattr(ls.steps, "REMASTER_VERSION", mine)
+    make(rig, have)
+    assert ls.classify(rig.game).kind is ls.Kind.READY
+
+
+def test_version_parts_compare_as_numbers():
+    assert ls._version("1.10") > ls._version("1.2")
+    assert ls._version("1.2") == ls._version("1.2.0")
+    assert ls._version(" 1.3 ") == ls._version("1.3")
+
+
+@pytest.mark.parametrize("bad", ["1.3-rc1", "", "one", "1..2", "1.²"])
+def test_a_version_that_is_not_digits_is_a_clear_refusal(bad):
+    assert ls._version(bad) is None
+
+
+@pytest.mark.parametrize("have, mine", [("1.3-rc1", "1.2"), ("1.2", "1.3-rc1")])
+def test_a_non_numeric_version_refuses_with_its_reason(rig, monkeypatch,
+                                                       have, mine):
+    monkeypatch.setattr(ls.steps, "REMASTER_VERSION", mine)
+    make(rig, have)
+    v = ls.classify(rig.game)
+    assert v.kind is ls.Kind.REFUSED
+    assert "invalid literal" not in v.title
+    assert "1.3-rc1" in v.title
+    assert v.made is not None                   # Uninstall stays possible
+    assert "Uninstall remaster" in v.detail
+
+
 def test_newer(rig):
     make(rig, "1.9")
     v = ls.classify(rig.game)
