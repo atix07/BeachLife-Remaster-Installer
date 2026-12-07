@@ -158,19 +158,29 @@ def _clear_radar_cache(payload_dir, log):
 
 
 def _carry_save(game_dir):
-    """Copy the player's INIs into CARRY_DIR, unless a failed run left them
-    there already (those are the player's; the folder's are the original)."""
-    carry = game_dir / CARRY_DIR
-    if carry.is_dir() and any(carry.iterdir()):
-        return
+    """Keep the player's INIs in CARRY_DIR across the restore.
+
+    The manifest says which source is current. With one, the folder is a
+    complete remaster and the live files are the player's: the carry is
+    refreshed from them, file by file and atomically (a copy beside it, then
+    os.replace), and a carry file whose live source is gone is deleted -- so
+    a stale or partial carry never wins. Without one, the carry came from a
+    failed run (the live INI is then the original's) and is left alone.
+    """
     if not manifest.path_for(game_dir).is_file():
         return
+    carry = game_dir / CARRY_DIR
     carry.mkdir(parents=True, exist_ok=True)
     live = platforms.current().live_ini(game_dir)[0]
     for name in CARRIED:
-        src = live if name == "BeachLife.ini" else game_dir / name
-        if Path(src).is_file():
-            shutil.copy2(src, carry / name)
+        src = Path(live) if name == "BeachLife.ini" else game_dir / name
+        dst = carry / name
+        if src.is_file():
+            tmp = carry / (name + ".tmp")
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+        else:
+            dst.unlink(missing_ok=True)
 
 
 def _carry_back(game_dir):
@@ -189,6 +199,25 @@ def _write_owned_keys(game_dir, options) -> None:
     if copy is not None and Path(copy).is_file():
         steps.set_resolution(copy, options.resolution)
         steps.set_hud_scale(copy, options.hud_scale)
+
+
+_UNFINISHED = ("The game folder may be partly restored; run the install "
+               "again to finish.")
+
+
+def _roll_back(game_dir, payload_dir, log) -> None:
+    """Put the original back. The manifest goes first: a restore that raises
+    must not leave a manifest on a half-restored folder. CARRY_DIR stays."""
+    log("Rolling back; your game is being restored...")
+    try:
+        manifest.remove(game_dir)
+        backup.restore(game_dir, log)
+        log("Rolled back. Your game is as it was.")
+    except Exception as rollback_error:                # noqa: BLE001
+        log(f"ROLLBACK FAILED: {rollback_error}")
+        log(f"Restore by hand from {backup.backup_root(game_dir)}, "
+            f"or reinstall the game.")
+    _clear_radar_cache(payload_dir, log)
 
 
 def install(game_dir, payload_dir, options, log, progress) -> bool:
@@ -221,13 +250,16 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
     # read-only folder raises WinError 5 -- and an exception here used to
     # escape as a bare "Unexpected error" after preflight had already
     # explained the problem.
+    touched = False
     try:
         if backup.exists(game_dir):
             # Start from a known state; see the module docstring.
             log("Found a previous install; restoring the original files first...")
             _carry_save(game_dir)
+            # No manifest on a folder that is only partly restored.
+            manifest.remove(game_dir)
+            touched = True
             backup.restore(game_dir, log)
-            _carry_back(game_dir)
         else:
             log("Backing up the files this will change...")
             backup.create(game_dir, log)
@@ -238,16 +270,24 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
             log(f"  saved your original exe as {PRISTINE_EXE}")
     except PermissionError as exc:
         log(f"Could not write to the game folder: {exc}")
-        log("Nothing has been changed. "
+        log(_UNFINISHED if touched else "Nothing has been changed. "
             + platforms.current().unwritable_advice())
         return False
     except OSError as exc:
         log(f"Could not prepare the backup: {exc}")
-        log("Nothing has been changed.")
+        log(_UNFINISHED if touched else "Nothing has been changed.")
         return False
 
-    plan = steps.build(game_dir, payload_dir, options, log=log,
-                       edition=editions.by_name(report.edition))
+    # From here on the folder may differ from the original, so any failure
+    # rolls back the same way.
+    try:
+        _carry_back(game_dir)
+        plan = steps.build(game_dir, payload_dir, options, log=log,
+                           edition=editions.by_name(report.edition))
+    except Exception as exc:                           # noqa: BLE001
+        log(f"FAILED before the first step: {exc}")
+        _roll_back(game_dir, payload_dir, log)
+        return False
     total = len(plan)
     for i, step in enumerate(plan, 1):
         progress(i, total, step.label)
@@ -257,16 +297,7 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
         except Exception as exc:                       # noqa: BLE001
             log(f"FAILED at step {i}: {step.label}")
             log(f"  {exc}")
-            log("Rolling back; your game is being restored...")
-            try:
-                backup.restore(game_dir, log)
-                manifest.remove(game_dir)
-                log("Rolled back. Your game is as it was.")
-            except Exception as rollback_error:        # noqa: BLE001
-                log(f"ROLLBACK FAILED: {rollback_error}")
-                log(f"Restore by hand from {backup.backup_root(game_dir)}, "
-                    f"or reinstall the game.")
-            _clear_radar_cache(payload_dir, log)
+            _roll_back(game_dir, payload_dir, log)
             return False
 
     _clear_radar_cache(payload_dir, log)
@@ -275,7 +306,6 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
         _write_owned_keys(game_dir, options)
     except OSError as exc:
         log(f"Could not update the game's saved settings copy: {exc}")
-    shutil.rmtree(game_dir / CARRY_DIR, ignore_errors=True)
 
     manifest.write(game_dir, manifest.Manifest(
         version=REMASTER_VERSION,
@@ -292,6 +322,9 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
                  "target": options.target},
         dat_appended=True,
         files=list(backup.BACKED_UP)))
+    # After the manifest, and harmless if it stays: with a manifest, the
+    # next run refreshes the carry from the live files.
+    shutil.rmtree(game_dir / CARRY_DIR, ignore_errors=True)
     log("Done.")
     return True
 

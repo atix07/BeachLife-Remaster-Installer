@@ -358,9 +358,10 @@ RENDERER_FILES = ("BeachLifeRender.dll", "BeachLifeRender.ini")
 
 def _renderer_installer(game_dir, payload_dir):
     """BeachLifeRender.dll always; its INI only when absent. The step itself
-    never overwrites an INI already in the folder, but a full (re)install
-    restores the backup first, which removes the INI, so after an install it
-    is always the shipped default."""
+    never overwrites an INI already in the folder. A full (re)install
+    restores the backup first, which removes the INI, and then puts back the
+    one the player had (runner._carry_back); the shipped default is written
+    only when there was none."""
     def run():
         src = Path(payload_dir) / "render"
         dst = Path(game_dir)

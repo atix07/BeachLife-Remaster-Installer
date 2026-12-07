@@ -146,3 +146,88 @@ def test_manifest_remove(tmp_path):
     manifest.write(tmp_path, manifest.Manifest("v", "t", "m"))
     manifest.remove(tmp_path)
     assert manifest.read(tmp_path) is None
+
+
+# --- fix round 1 ------------------------------------------------------------
+
+def test_a_partial_carry_with_a_manifest_is_refreshed(world):
+    first_install(world)
+    (world.game / "BeachLifeRender.ini").write_bytes(b"[Render]\r\nThreads=5\r\n")
+    carry = world.game / runner.CARRY_DIR
+    carry.mkdir(parents=True)
+    (carry / "BeachLife.ini").write_bytes(b"stale")
+
+    assert go(world, resolution="2560x1440")
+
+    assert b"Music=3" in (world.game / "BeachLife.ini").read_bytes()
+    assert (world.game / "BeachLifeRender.ini").read_bytes() == \
+        b"[Render]\r\nThreads=5\r\n"
+
+
+def test_a_leftover_carry_never_beats_later_edits(world, monkeypatch):
+    first_install(world)
+    monkeypatch.setattr(runner.shutil, "rmtree", lambda *a, **k: None)
+    assert go(world)                       # the carry folder is left behind
+    assert (world.game / runner.CARRY_DIR / "BeachLife.ini").is_file()
+    (world.game / "BeachLife.ini").write_bytes(
+        PLAYERS.replace(b"Music=3", b"Music=9"))
+
+    assert go(world)                       # Repair
+
+    assert b"Music=9" in (world.game / "BeachLife.ini").read_bytes()
+
+
+def test_a_carry_file_whose_live_source_is_gone_is_dropped(world):
+    first_install(world)
+    carry = world.game / runner.CARRY_DIR
+    carry.mkdir(parents=True)
+    (carry / "BeachLifeRender.ini").write_bytes(b"old")
+    assert go(world)
+    assert not (world.game / "BeachLifeRender.ini").exists()
+
+
+def test_rollback_whose_restore_raises_leaves_no_manifest(world, monkeypatch):
+    first_install(world)
+
+    def bad():
+        raise RuntimeError("step exploded")
+    monkeypatch.setattr(steps, "build", lambda *a, **k: [steps.Step("b", bad)])
+    real = backup.restore
+    calls = []
+
+    def restore(game_dir, log):
+        calls.append(1)
+        if len(calls) > 1:                 # the rollback's, not the first's
+            raise OSError("locked")
+        real(game_dir, log)
+    monkeypatch.setattr(runner.backup, "restore", restore)
+    logged = []
+
+    assert runner.install(world.game, world.payload, steps.Options(),
+                          logged.append, lambda *a: None) is False
+    assert manifest.read(world.game) is None
+    assert any("ROLLBACK FAILED" in m for m in logged)
+
+
+def test_build_raising_after_the_carry_back_rolls_back(world, monkeypatch):
+    first_install(world)
+
+    def boom(*a, **k):
+        raise RuntimeError("no plan")
+    monkeypatch.setattr(steps, "build", boom)
+
+    assert go(world) is False
+    assert manifest.read(world.game) is None
+    assert (world.game / "BeachLife.ini").read_bytes() == ORIGINAL
+    assert (world.game / runner.CARRY_DIR / "BeachLife.ini").read_bytes() == PLAYERS
+
+
+def test_multicore_off_keeps_a_carried_render_ini(world):
+    """The renderer step is not built (fake plan here), and the player's
+    BeachLifeRender.ini is put back regardless; with no DLL it is inert."""
+    first_install(world)
+    (world.game / "BeachLifeRender.ini").write_bytes(b"[Render]\r\nThreads=2\r\n")
+    assert go(world, multicore=False)
+    assert (world.game / "BeachLifeRender.ini").read_bytes() == \
+        b"[Render]\r\nThreads=2\r\n"
+    assert manifest.read(world.game).options["multicore"] is False
