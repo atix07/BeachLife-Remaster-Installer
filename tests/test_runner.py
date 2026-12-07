@@ -41,7 +41,8 @@ def add_fonts(payload):
     """The stand-in fonts every real payload carries (build_payload.copy_fonts).
     The runner refuses a Linux install without them; Windows never reads them."""
     (payload / "fonts" / "Fonts").mkdir(parents=True)
-    (payload / "fonts" / "Fonts" / "arial.ttf").write_bytes(b"stand-in")
+    for name in ("arial.ttf", "arialbd.ttf", "tahomabd.ttf"):
+        (payload / "fonts" / "Fonts" / name).write_bytes(b"stand-in")
 
 
 # --- options and the plan --------------------------------------------------
@@ -669,3 +670,19 @@ def test_read_display_filter(tmp_path, line, want):
 
 def test_read_display_filter_absent(tmp_path):
     assert steps.read_display_filter(tmp_path / "nope.ini") is None
+
+
+@needs_pristine
+def test_a_missing_tahoma_font_stops_the_linux_install(tmp_path, monkeypatch):
+    from installer import platforms
+    from installer.platforms import linux
+    game = make_installable(tmp_path)
+    payload = make_payload(tmp_path)
+    (payload / "fonts" / "Fonts" / "tahomabd.ttf").unlink()
+    monkeypatch.setattr(platforms, "current", lambda: linux)
+    logged = []
+    ok = runner.install(game, payload, steps.Options(), logged.append,
+                        lambda *a: None)
+    assert ok is False
+    assert any("tahomabd.ttf" in m for m in logged)
+    assert not backup.exists(game)

@@ -52,7 +52,18 @@ def test_linux_find_game(tmp_path):
     game = tmp_path / "Games" / "beach-life"
     game.mkdir(parents=True)
     assert linux.find_game(home=tmp_path) is None
+    (game / "BeachLife.exe").write_bytes(b"x")
+    assert linux.find_game(home=tmp_path) == game
+
+
+def test_linux_find_game_needs_the_exact_name(tmp_path):
+    """One rule, preflight's: the exe is called BeachLife.exe."""
+    game = tmp_path / "Games" / "beach-life"
+    game.mkdir(parents=True)
     (game / "beachlife.exe").write_bytes(b"x")
+    assert linux.find_game(home=tmp_path) is None
+    (game / "beachlife.exe").unlink()          # a case-folding disk keeps the old name
+    (game / "BeachLife.exe").write_bytes(b"x")
     assert linux.find_game(home=tmp_path) == game
 
 
@@ -90,7 +101,8 @@ def test_runner_points_the_tools_at_the_fonts_on_linux(tmp_path, monkeypatch):
     payload = make_payload(tmp_path, with_fonts=False)
     fonts = payload / "fonts"
     (fonts / "Fonts").mkdir(parents=True)
-    (fonts / "Fonts" / "arial.ttf").write_bytes(b"x")
+    for name in ("arial.ttf", "arialbd.ttf", "tahomabd.ttf"):
+        (fonts / "Fonts" / name).write_bytes(b"x")
     monkeypatch.setattr(platforms, "current", lambda: linux)
     monkeypatch.setattr(steps, "build", lambda *a, **k: [])
     monkeypatch.setenv("WINDIR", "untouched")          # restored afterwards
@@ -119,3 +131,67 @@ def test_runner_refuses_without_the_fonts_on_linux(tmp_path, monkeypatch):
     assert not backup.exists(game)
     assert sorted(p.relative_to(game).as_posix() for p in game.rglob("*")) == before
     assert os.environ["WINDIR"] == "untouched"
+
+
+# --- the interface, the running check, the INI the game reads ---------------
+
+def test_both_platforms_offer_the_same_names():
+    assert windows.INTERFACE == linux.INTERFACE
+    for name in windows.INTERFACE:
+        assert hasattr(windows, name), name
+        assert hasattr(linux, name), name
+    for name in ("NAME", "DEFAULT_TARGET", "game_running", "live_ini",
+                 "unwritable_advice"):
+        assert name in windows.INTERFACE
+
+
+def test_windows_game_running_matches_the_exe_path():
+    procs = lambda: [r"C:\Other\x.exe", r"c:\games\beach life\BEACHLIFE.EXE"]
+    assert windows.game_running(r"C:\Games\Beach Life", processes=procs) is True
+    assert windows.game_running(r"C:\Games\Other", processes=procs) is False
+
+
+def test_linux_game_running_by_cwd_or_cmdline(tmp_path):
+    game = tmp_path / "game"
+    game.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    assert linux.game_running(game, processes=lambda: [(str(game), "")]) is True
+    cmd = f"wine\0{game.as_posix()}/BeachLife.exe\0"
+    assert linux.game_running(game, processes=lambda: [(str(other), cmd)]) is True
+    assert linux.game_running(game, processes=lambda: [(str(other), "wine\0x.exe")]) is False
+    assert linux.game_running(game, processes=lambda: [(None, "")]) is False
+
+
+def test_windows_live_ini_follows_virtualstore(tmp_path):
+    local = tmp_path / "Local"
+    env = {"ProgramFiles(x86)": r"C:\Program Files (x86)", "LOCALAPPDATA": str(local)}
+    game = r"C:\Program Files (x86)\Beach Life"
+    copy = local / "VirtualStore" / "Program Files (x86)" / "Beach Life" / "BeachLife.ini"
+    ini = Path(game) / "BeachLife.ini"
+    got = windows.live_ini(game, env=env)
+    assert got == (ini, copy)
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(b"x")
+    assert windows.live_ini(game, env=env) == (copy, copy)
+    outside = windows.live_ini(r"C:\Games\Beach Life", env=env)
+    assert outside == (Path(r"C:\Games\Beach Life") / "BeachLife.ini", None)
+
+
+def test_linux_live_ini_is_the_folder_ini(tmp_path):
+    assert linux.live_ini(tmp_path) == (tmp_path / "BeachLife.ini", None)
+
+
+def test_windows_find_game_and_data_dir(tmp_path, monkeypatch):
+    from installer import finder
+    monkeypatch.setattr(finder, "find_game_dirs", lambda: [])
+    assert windows.find_game() is None
+    monkeypatch.setattr(finder, "find_game_dirs", lambda: [Path("A"), Path("B")])
+    assert windows.find_game() == Path("A")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert windows.data_dir() == tmp_path / "BeachLifeRemaster"
+
+
+def test_unwritable_advice_per_platform():
+    assert "administrator" in windows.unwritable_advice()
+    assert "administrator" not in linux.unwritable_advice().lower()

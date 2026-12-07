@@ -165,9 +165,11 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
     # the first tool runs, and before anything is backed up.
     fonts = platforms.current().tool_fonts_dir(payload_dir)
     if fonts is not None:
-        if not (fonts / "Fonts" / "arial.ttf").is_file():
-            log(f"The installer's fonts are missing from {fonts}.")
-            return False
+        for name in ("arial.ttf", "arialbd.ttf", "tahomabd.ttf"):
+            if not (fonts / "Fonts" / name).is_file():
+                log(f"The installer's fonts are missing from {fonts}.")
+                log(f"  not found: {name}")
+                return False
         os.environ["WINDIR"] = str(fonts)
 
     # Everything before the step loop can fail too -- creating .remaster in a
@@ -189,8 +191,8 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
             log(f"  saved your original exe as {PRISTINE_EXE}")
     except PermissionError as exc:
         log(f"Could not write to the game folder: {exc}")
-        log("Nothing has been changed. Start the installer again with "
-            "'Run as administrator', or move the game out of Program Files.")
+        log("Nothing has been changed. "
+            + platforms.current().unwritable_advice())
         return False
     except OSError as exc:
         log(f"Could not prepare the backup: {exc}")

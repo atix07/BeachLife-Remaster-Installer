@@ -125,3 +125,10 @@ def test_cli_target_defaults_by_system():
     assert args.target == "wine"
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["--game-dir", "x", "--target", "mac"])
+
+
+def test_build_rejects_an_unknown_target(tmp_path):
+    game = tmp_path / "game"
+    game.mkdir()
+    with pytest.raises(ValueError, match="TARGETS"):
+        steps.build(game, tmp_path / "payload", steps.Options(target="wndows"))

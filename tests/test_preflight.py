@@ -387,6 +387,25 @@ def test_an_unwritable_folder_blocks_the_install(tmp_path, pristine_bytes, monke
         "it should still say the build was recognised")
 
 
+def test_linux_unwritable_advice_and_no_virtualstore(tmp_path, pristine_bytes,
+                                                     monkeypatch):
+    from installer import platforms
+    from installer.platforms import linux
+    monkeypatch.setattr(platforms, "current", lambda: linux)
+    game = make_game_dir(tmp_path, pristine_bytes)
+
+    def deny(*args, **kwargs):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(preflight.Path, "write_bytes", deny)
+    r = preflight.check(game)
+    assert r.state is preflight.State.NOT_WRITABLE
+    msg = [m for m in r.messages if "cannot be written" in m][0]
+    assert msg.endswith(linux.unwritable_advice())
+    assert "administrator" not in " ".join(r.messages).lower()
+    assert not preflight._under_program_files(Path("/mnt/c/Program Files (x86)/x"))
+
+
 # --- the in-game HUD script (m2) --------------------------------------------
 # make_hud_tier rebuilds GUI15 / GUI20 (and GUI_Polish15 / 20) from the
 # folder's own stock HUD scripts at step 41 of 44. A script the generator or

@@ -122,6 +122,9 @@ def build(game_dir, payload_dir, options, log=None,
     """
     from installer.runner import run_tool
 
+    if options.target not in TARGETS:
+        raise ValueError(
+            f"unknown target {options.target!r}; expected one of TARGETS {TARGETS}")
     game_dir, payload_dir = Path(game_dir), Path(payload_dir)
     scripts_dir = payload_dir / "scripts"
     plan: list[Step] = []

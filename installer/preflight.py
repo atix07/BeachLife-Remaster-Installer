@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from installer import ble_diff, editions
+from installer import ble_diff, editions, platforms
 # The language table lives in editions.py; re-exported for callers here.
 from installer.editions import EDITIONS, ENGLISH, Edition  # noqa: F401
 
@@ -371,6 +371,8 @@ def free_space(path) -> int:
 
 
 def _under_program_files(game_dir: Path) -> bool:
+    if platforms.current().NAME != "windows":
+        return False
     low = str(game_dir).replace("/", "\\").lower()
     return "\\program files" in low or low.startswith("program files")
 
@@ -401,9 +403,8 @@ def _advisories(game_dir: Path, r: Report) -> None:
         r.state = State.NOT_WRITABLE
         r.messages.append(
             "This folder cannot be written to, so the install would fail "
-            "part way through. Close the game if it is running, then start "
-            "the installer again with 'Run as administrator' -- or move the "
-            "game somewhere outside Program Files.")
+            "part way through. Close the game if it is running. "
+            + platforms.current().unwritable_advice())
     else:
         try:
             probe.unlink()

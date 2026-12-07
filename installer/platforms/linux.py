@@ -7,6 +7,10 @@ from pathlib import Path
 NAME = "linux"
 DEFAULT_TARGET = "wine"
 
+INTERFACE = ("NAME", "DEFAULT_TARGET", "default_game_dir", "find_game",
+             "tool_fonts_dir", "data_dir", "screen_size", "game_running",
+             "live_ini", "unwritable_advice")
+
 _OUTPUT = re.compile(r"^(\S+) connected( primary)?\s*(\d+)x(\d+)\+-?\d+\+-?\d+",
                      re.MULTILINE)
 _SCREEN = re.compile(r"^Screen \d+:.*?\bcurrent (\d+) x (\d+)", re.MULTILINE)
@@ -21,11 +25,12 @@ def default_game_dir(home=None) -> Path:
 
 
 def find_game(home=None):
-    """The default folder, when it holds a BeachLife.exe (any case)."""
+    """The default folder, when it holds BeachLife.exe: the exact name, the
+    one rule preflight applies."""
     folder = default_game_dir(home)
     try:
         for entry in folder.iterdir():
-            if entry.name.lower() == "beachlife.exe" and entry.is_file():
+            if entry.name == "BeachLife.exe" and entry.is_file():
                 return folder
     except OSError:
         pass
@@ -67,3 +72,57 @@ def screen_size(run=None):
     except Exception:                                  # noqa: BLE001
         pass
     return None
+
+
+def _proc_pairs():
+    """(cwd, cmdline) of every process we may read; cmdline's NULs kept."""
+    out = []
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = None
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().decode("utf-8", "replace")
+        except OSError:
+            cmd = ""
+        out.append((cwd, cmd))
+    return out
+
+
+def game_running(game_dir, processes=None) -> bool:
+    """True when a process has the game folder as its working directory or
+    names its BeachLife.exe on its command line (Wine's own cwd/cmdline)."""
+    given = Path(game_dir)
+    game = given
+    try:
+        game = given.resolve()
+    except OSError:
+        pass
+    exes = set()
+    for g in (given, game):
+        exes |= {str(g / "BeachLife.exe"), g.as_posix() + "/BeachLife.exe"}
+    for cwd, cmd in (processes or _proc_pairs)():
+        if cwd:
+            try:
+                if Path(cwd).resolve() == game:
+                    return True
+            except OSError:
+                pass
+        if cmd and any(e in cmd for e in exes):
+            return True
+    return False
+
+
+def live_ini(game_dir, env=None):
+    """(the BeachLife.ini the game reads, None): no VirtualStore here."""
+    return Path(game_dir) / "BeachLife.ini", None
+
+
+def unwritable_advice() -> str:
+    return "Check that the folder is yours and not on a read-only drive."
