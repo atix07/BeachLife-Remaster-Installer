@@ -44,9 +44,12 @@ FONTS = GAME_ROOT / "Data" / "Fonts"
 SOURCE_FONT = "GuiFont8"
 EMIT_AS = "TestFont12"
 
-pytestmark = pytest.mark.skipif(
-    not (FONTS / f"{SOURCE_FONT}.tiff").is_file(),
-    reason=f"no {SOURCE_FONT}.tiff to generate from")
+pytestmark = [
+    pytest.mark.skipif(
+        not (FONTS / f"{SOURCE_FONT}.tiff").is_file(),
+        reason=f"no {SOURCE_FONT}.tiff to generate from"),
+    pytest.mark.windows_only,       # gen_fonts renders Arial from %WINDIR%\Fonts
+]
 
 
 def generate(outdir):

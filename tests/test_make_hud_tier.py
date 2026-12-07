@@ -22,6 +22,9 @@ import sim_text
 
 needs_game = pytest.mark.skipif(not have_game(), reason="no development Beach Life install")
 pytestmark = needs_game
+# Building a tier renders its fonts from Windows' Arial and Tahoma Bold
+# (%WINDIR%\Fonts): every test that builds one needs Windows.
+builds_tiers = pytest.mark.windows_only
 
 SCRIPTS = GAME_ROOT / "installer" / "scripts"
 STOCK_BAK = GAME_ROOT / "modding" / "backup" / "Script" / "GUI"
@@ -105,6 +108,7 @@ def tree(root):
     return out
 
 
+@builds_tiers
 def test_tier_files_written(built):
     gui, fonts = built / "Data" / "Script" / "GUI", built / "Data" / "Fonts"
     for t in T.TIERS:
@@ -115,6 +119,7 @@ def test_tier_files_written(built):
         assert not (fonts / f"Photo16x{t}.tiff").exists()
 
 
+@builds_tiers
 def test_scaled_sprites_added_with_stock_untouched(base, built):
     stock = B.Archive(str(base / "Data" / "Sprites" / "BLSprite.hdr"),
                       str(base / "Data" / "Sprites" / "BLSprite.dat"))
@@ -130,11 +135,13 @@ def test_scaled_sprites_added_with_stock_untouched(base, built):
         assert str(now.by_name[sp.name.lower()].streams[0]) == str(sp.streams[0])
 
 
+@builds_tiers
 def test_stock_script_untouched(base, built):
     p = "Data/Script/GUI/GUI.ble"
     assert sha(base / p) == sha(built / p) == sha(GAME_ROOT / p)
 
 
+@builds_tiers
 def test_second_run_changes_nothing(game_copy):
     before = tree(game_copy)
     n = len(B.Archive(str(game_copy / "Data/Sprites/BLSprite.hdr"),
@@ -146,6 +153,7 @@ def test_second_run_changes_nothing(game_copy):
                          str(game_copy / "Data/Sprites/BLSprite.dat")).sprites) == n
 
 
+@builds_tiers
 def test_polish_only_when_present(game_copy, built):
     assert not (game_copy / "Data/Script/GUI/GUI_Polish15.ble").exists()
     # a Polish script whose Font() lines name the GuiFontPol* set
@@ -161,6 +169,7 @@ def test_polish_only_when_present(game_copy, built):
     assert not (game_copy / "Data/Script/GUI/GUI_Polish20.ble").exists()
 
 
+@builds_tiers
 def test_restore_leaves_stock(base, game_copy):
     pristine = tree(base)
     assert M.main(["--restore", "--game-dir", str(game_copy)]) == 0
@@ -181,6 +190,7 @@ def FeFont_untouched(root):
                for f in os.listdir(GAME_ROOT / "modding/backup/Fonts"))
 
 
+@builds_tiers
 def test_check(base, game_copy):
     assert M.main(["--check", "--game-dir", str(game_copy)]) == 0
     os.remove(game_copy / "Data/Script/GUI/GUI15.ble")
@@ -205,6 +215,7 @@ def _plant_old_towerinfo(game_copy):
     p.write_bytes(bytes(x ^ 0xFF for x in text.encode("latin-1")))
 
 
+@builds_tiers
 def test_check_runs_the_parser_model(game_copy, capsys):
     _plant_old_towerinfo(game_copy)
     assert M.main(["--check", "--game-dir", str(game_copy)]) == 1
@@ -213,6 +224,7 @@ def test_check_runs_the_parser_model(game_copy, capsys):
     assert "the game exits" in out
 
 
+@builds_tiers
 def test_check_gui_rejects_the_old_towerinfo_line(game_copy):
     _plant_old_towerinfo(game_copy)
     r = subprocess.run([sys.executable, str(SCRIPTS / "check_gui.py")],
@@ -221,6 +233,7 @@ def test_check_gui_rejects_the_old_towerinfo_line(game_copy):
     assert "GUI15.ble at 1920x1080: line 925" in r.stdout
 
 
+@builds_tiers
 def test_check_gui_rejects_a_negative_number(game_copy):
     p = game_copy / "Data/Script/GUI/GUI20.ble"
     text = bytes(x ^ 0xFF for x in p.read_bytes()).decode("latin-1")
@@ -245,6 +258,7 @@ def _hdr_dat(d):
     return (str(d / "Data/Sprites/BLSprite.hdr"), str(d / "Data/Sprites/BLSprite.dat"))
 
 
+@builds_tiers
 def test_stale_sprite_detected_and_repaired(game_copy, capsys):
     ar = B.Archive(*_hdr_dat(game_copy))
     name = next(n for n in sorted(ar.by_name) if n.startswith("u15_")
@@ -265,6 +279,7 @@ def test_stale_sprite_detected_and_repaired(game_copy, capsys):
     assert M.main(["--check", "--game-dir", str(game_copy)]) == 0
 
 
+@builds_tiers
 def test_stale_font_detected_and_repaired(game_copy, capsys):
     f = game_copy / "Data/Fonts/GuiFont8bx15.tiff"
     f.write_bytes(f.read_bytes()[:-1] + b"")
@@ -281,6 +296,7 @@ def test_dry_run_writes_nothing(base, tmp_path):
     assert tree(tmp_path) == before
 
 
+@builds_tiers
 def test_check_gui_accepts_tiers(game_copy):
     r = subprocess.run([sys.executable, str(SCRIPTS / "check_gui.py")],
                        cwd=game_copy, capture_output=True, text=True)
@@ -346,6 +362,7 @@ def ink_height(f):
     return best
 
 
+@builds_tiers
 @pytest.mark.parametrize("t", sorted(T.TIERS))
 def test_fonts_fit_their_boxes(built, t):
     script = (built / "Data/Script/GUI" / f"GUI{t}.ble").read_bytes()
@@ -416,7 +433,7 @@ def text_boxes(script_bytes, w, h):
     return out
 
 
-@pytest.mark.parametrize("src", ["built", "installed"])
+@pytest.mark.parametrize("src", [pytest.param("built", marks=builds_tiers), "installed"])
 @pytest.mark.parametrize("t", sorted(T.TIERS))
 def test_fonts_sit_in_their_boxes(request, src, t):
     """Where the ink sits, not just how tall it is (Task 12 fix 1).
@@ -466,6 +483,7 @@ def test_fonts_sit_in_their_boxes(request, src, t):
     assert not bad, f"{len(bad)} problems: " + "; ".join(map(str, bad[:8]))
 
 
+@builds_tiers
 def test_word_spacing_ratio(built):
     """Space width and a HUD line's width scale with the factor (recorded)."""
     line = "Screen Resolution"

@@ -1,8 +1,8 @@
 """gui_widgets: the canvas-drawn controls (menu rows, tick boxes, the cycler,
 the progress bar). Needs a display; skipped where Tk cannot open one."""
-import tkinter as tk
-
 import pytest
+
+tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
 from installer import gui_widgets as W
 

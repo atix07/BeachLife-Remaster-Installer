@@ -5,6 +5,7 @@
 they cross-import each other (`loading_frame` -> `patch_beachlife`) because
 the interpreter puts a script's own directory first.
 """
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -77,6 +78,21 @@ def render_lib(tmp_path_factory):
     without MSVC."""
     from render_lib import build_render_lib
     return build_render_lib(tmp_path_factory.mktemp("render_test_lib"))
+
+
+@pytest.fixture(autouse=True)
+def _restore_windir():
+    """On Linux `runner.install` points WINDIR at the payload's stand-in
+    fonts for the rest of the process, as it must for the tools. In a test
+    run that payload is a temp folder: put WINDIR back after each test so no
+    later test, or the font tools it starts, reads fonts from it. On Windows
+    the runner never sets WINDIR and this changes nothing."""
+    before = os.environ.get("WINDIR")
+    yield
+    if before is None:
+        os.environ.pop("WINDIR", None)
+    else:
+        os.environ["WINDIR"] = before
 
 
 def pytest_collection_modifyitems(config, items):

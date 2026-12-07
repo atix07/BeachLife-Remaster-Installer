@@ -13,6 +13,7 @@ docs/superpowers/specs/2026-12-06-background-cache-design.md, "The cache",
 the counters".
 """
 import ctypes
+import sys
 from ctypes import wintypes
 
 import numpy as np
@@ -29,22 +30,27 @@ MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE = 0x1000, 0x2000, 0x8000, 0
 FILE_MAP_ALL_ACCESS = 0xF001F
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1)
 
-_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD,
-                              wintypes.DWORD]
-_k32.VirtualAlloc.restype = ctypes.c_void_p
-_k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
-_k32.VirtualFree.restype = wintypes.BOOL
-_k32.CreateFileMappingW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
-                                    wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR]
-_k32.CreateFileMappingW.restype = ctypes.c_void_p
-_k32.MapViewOfFileEx.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
-                                 wintypes.DWORD, ctypes.c_size_t, ctypes.c_void_p]
-_k32.MapViewOfFileEx.restype = ctypes.c_void_p
-_k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
-_k32.UnmapViewOfFile.restype = wintypes.BOOL
-_k32.CloseHandle.argtypes = [ctypes.c_void_p]
-_k32.CloseHandle.restype = wintypes.BOOL
+# kernel32's file mappings: the cache serves only mapped views, as the
+# game's tiles are. The library under test is x64 Windows only too.
+pytestmark = pytest.mark.windows_only
+
+if sys.platform == "win32":
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD,
+                                  wintypes.DWORD]
+    _k32.VirtualAlloc.restype = ctypes.c_void_p
+    _k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+    _k32.VirtualFree.restype = wintypes.BOOL
+    _k32.CreateFileMappingW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
+                                        wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR]
+    _k32.CreateFileMappingW.restype = ctypes.c_void_p
+    _k32.MapViewOfFileEx.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                     wintypes.DWORD, ctypes.c_size_t, ctypes.c_void_p]
+    _k32.MapViewOfFileEx.restype = ctypes.c_void_p
+    _k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+    _k32.UnmapViewOfFile.restype = wintypes.BOOL
+    _k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _k32.CloseHandle.restype = wintypes.BOOL
 
 # Any non-NULL table makes a call tinted; assign never reads it.
 _TABLE = (ctypes.c_uint8 * 16)()

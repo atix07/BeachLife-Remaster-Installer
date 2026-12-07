@@ -25,6 +25,7 @@ def tree(source):
 
 
 def test_gui_module_imports():
+    pytest.importorskip("tkinter")      # no tkinter in the Linux test Python
     import installer.gui                                    # noqa: F401
 
 

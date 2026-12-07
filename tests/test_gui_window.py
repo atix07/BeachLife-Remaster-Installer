@@ -6,9 +6,10 @@ Skipped where Tk cannot open a display.
 """
 import sys
 import time
-import tkinter as tk
 
 import pytest
+
+tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
 from installer import gui, preflight, steps
 from installer import gui_widgets as W

@@ -12,3 +12,4 @@ pytest
 pyinstaller
 capstone          # disassembly checks in scripts/ and tests/
 unicorn==2.1.4    # tests/emu.py: runs the patched exe's code on crafted inputs
+pefile            # the tests' PE checks (PyInstaller brings it on Windows only)

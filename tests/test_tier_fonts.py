@@ -36,6 +36,9 @@ import sim_text
 
 needs_game = pytest.mark.skipif(not have_game(), reason="no development Beach Life install")
 pytestmark = needs_game
+# make_font and gen_fonts render from Windows' Arial and Tahoma Bold
+# (%WINDIR%\Fonts): every test that generates a font needs Windows.
+renders_fonts = pytest.mark.windows_only
 
 STOCK = GAME_ROOT / "modding" / "backup" / "Fonts"
 LIVE = GAME_ROOT / "Data" / "Fonts"
@@ -63,7 +66,7 @@ def generated(tmp_path_factory):
     return d
 
 
-@pytest.fixture(params=["generated", "installed"])
+@pytest.fixture(params=[pytest.param("generated", marks=renders_fonts), "installed"])
 def where(request):
     if request.param == "generated":
         return request.getfixturevalue("generated")
@@ -214,6 +217,7 @@ def references(tmp_path_factory):
     return d
 
 
+@renders_fonts
 @pytest.mark.parametrize("t,name", CASES)
 def test_letters_do_not_fuse(where, references, t, name):
     """No more fused letter pairs than the old 2x font, nor the plain render."""
@@ -269,6 +273,7 @@ def test_bold_and_regular_share_a_baseline(where, t):
     assert tier[0] == tier[1], (t, tier)
 
 
+@renders_fonts
 @pytest.mark.parametrize("t,name", [("15", "GuiFont8"), ("20", "GuiFont8b"),
                                     ("20", "GuiFont7")])
 def test_match_weight_is_deterministic(tmp_path, t, name):
@@ -282,6 +287,7 @@ def test_match_weight_is_deterministic(tmp_path, t, name):
     assert len(runs[0]) == 3 and runs[0] == runs[1]
 
 
+@renders_fonts
 @pytest.mark.parametrize("src,emit", [("GuiFont8", "FeFont16"), ("GuiFont8b", "FeFont16b")])
 def test_default_output_is_unchanged(tmp_path, src, emit):
     """gen_fonts without --match-weight makes what it made before Task 12.

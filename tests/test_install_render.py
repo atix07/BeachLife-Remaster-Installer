@@ -15,6 +15,7 @@ import pytest
 from installer import backup, cli, steps
 
 from paths import ROOT
+from test_runner import add_fonts
 
 RENDER_ASSETS = ROOT / "assets" / "render"
 INI = "BeachLifeRender.ini"
@@ -36,6 +37,7 @@ def make_payload(tmp_path):
         b"[Video]\r\nResWidth=1\r\nResHeight=1\r\n[Language]\r\nLanguage=0\r\n")
     (payload / "wrapper" / "ddraw.dll").write_bytes(b"wrapper")
     (payload / "ble" / "MainMenu.ble.diff").write_text("")
+    add_fonts(payload)
     return payload
 
 

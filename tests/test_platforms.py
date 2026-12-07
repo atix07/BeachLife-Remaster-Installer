@@ -85,7 +85,7 @@ def test_linux_tool_fonts_dir(tmp_path):
 @needs_pristine
 def test_runner_points_the_tools_at_the_fonts_on_linux(tmp_path, monkeypatch):
     game = make_installable(tmp_path)
-    payload = make_payload(tmp_path)
+    payload = make_payload(tmp_path, with_fonts=False)
     fonts = payload / "fonts"
     (fonts / "Fonts").mkdir(parents=True)
     (fonts / "Fonts" / "arial.ttf").write_bytes(b"x")
@@ -102,7 +102,7 @@ def test_runner_points_the_tools_at_the_fonts_on_linux(tmp_path, monkeypatch):
 @needs_pristine
 def test_runner_refuses_without_the_fonts_on_linux(tmp_path, monkeypatch):
     game = make_installable(tmp_path)
-    payload = make_payload(tmp_path)
+    payload = make_payload(tmp_path, with_fonts=False)
     monkeypatch.setattr(platforms, "current", lambda: linux)
     monkeypatch.setattr(steps, "build", lambda *a, **k: [])
     monkeypatch.setenv("WINDIR", "untouched")

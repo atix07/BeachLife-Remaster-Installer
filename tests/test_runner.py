@@ -21,7 +21,7 @@ def quiet(_msg):
     pass
 
 
-def make_payload(tmp_path, with_ble=True):
+def make_payload(tmp_path, with_ble=True, with_fonts=True):
     payload = tmp_path / "payload"
     (payload / "scripts").mkdir(parents=True)
     (payload / "screens").mkdir()
@@ -32,7 +32,16 @@ def make_payload(tmp_path, with_ble=True):
         (payload / "ble").mkdir()
         for name in ("MainMenu.ble", "Intro.ble", "gamewon.ble"):
             (payload / "ble" / f"{name}.diff").write_text("", encoding="latin-1")
+    if with_fonts:
+        add_fonts(payload)
     return payload
+
+
+def add_fonts(payload):
+    """The stand-in fonts every real payload carries (build_payload.copy_fonts).
+    The runner refuses a Linux install without them; Windows never reads them."""
+    (payload / "fonts" / "Fonts").mkdir(parents=True)
+    (payload / "fonts" / "Fonts" / "arial.ttf").write_bytes(b"stand-in")
 
 
 # --- options and the plan --------------------------------------------------
