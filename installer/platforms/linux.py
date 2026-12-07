@@ -11,7 +11,7 @@ INTERFACE = ("NAME", "DEFAULT_TARGET", "default_game_dir", "find_game",
              "tool_fonts_dir", "data_dir", "screen_size", "game_running",
              "live_ini", "unwritable_advice", "is_elevated",
              "can_elevate", "restart_elevated", "start_game",
-             "ensure_shortcut")
+             "ensure_shortcut", "open_folder")
 
 _OUTPUT = re.compile(r"^(\S+) connected( primary)?\s*(\d+)x(\d+)\+-?\d+\+-?\d+",
                      re.MULTILINE)
@@ -152,6 +152,11 @@ def restart_elevated(argv, cwd=None) -> bool:
 
 def start_game(game_dir, popen=None):
     raise NotImplementedError("the Linux start is launch.start")
+
+
+def open_folder(path, popen=None):
+    """Show `path` in the desktop's file manager."""
+    (popen or subprocess.Popen)(["xdg-open", str(path)])
 
 
 def ensure_shortcut(target, *, run=None):

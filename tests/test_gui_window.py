@@ -542,16 +542,7 @@ def test_keyboard_focus_clears_the_mouse_hover(win):
     assert not about.hovering and about.fill != W.PILL_LIT
 
 
-# --- PLAY and the launcher (kept until Task 12) ---------------------------------
-
-def test_play_hands_the_game_folder_to_the_launcher(win, tmp_path, monkeypatch):
-    calls = []
-    monkeypatch.setattr(gui, "launch_as_player",
-                        lambda exe, cwd: calls.append((exe, cwd)))
-    win.play()
-    assert calls == [(tmp_path / "BeachLife.exe", tmp_path)]
-    assert not win.root.winfo_exists()
-
+# --- the platform's launcher hand-off (the window plays through launch.py) ---
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows shell")
 def test_launch_as_player_runs_in_the_game_folder(tmp_path):

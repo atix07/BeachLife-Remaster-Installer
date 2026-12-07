@@ -241,11 +241,7 @@ def test_outdated_offers_update_and_play_the_old_one(make, views, monkeypatch):
     link = win.named["play-old"]
     assert link.label == "Play 1.1" and link.kind == "link"
     assert link.box[2] < win.named["main"].box[0]
-    played = []
-    monkeypatch.setattr(gui, "launch_as_player",
-                        lambda exe, cwd: played.append(cwd))
-    link.invoke()
-    assert played == [Path(TARGET)]
+    # (what it does is tested in test_gui_play.py)
 
 
 def test_refused_unwritable_offers_restart_as_administrator(make, views,

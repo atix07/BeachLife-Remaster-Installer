@@ -16,7 +16,7 @@ INTERFACE = ("NAME", "DEFAULT_TARGET", "default_game_dir", "find_game",
              "tool_fonts_dir", "data_dir", "screen_size", "game_running",
              "live_ini", "unwritable_advice", "is_elevated",
              "can_elevate", "restart_elevated", "start_game",
-             "ensure_shortcut")
+             "ensure_shortcut", "open_folder")
 
 # The folders Windows virtualises for a legacy (manifest-less) 32-bit program
 # run unelevated: its writes there go to, and its reads come first from,
@@ -212,6 +212,11 @@ def start_game(game_dir, popen=None):
         launch_as_player(exe, Path(game_dir))
         return None
     return (popen or subprocess.Popen)([str(exe)], cwd=str(game_dir))
+
+
+def open_folder(path, popen=None):
+    """Show `path` in Explorer."""
+    os.startfile(str(path))                            # noqa: S606
 
 
 def ensure_shortcut(target, *, run=None):

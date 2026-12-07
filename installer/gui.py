@@ -34,7 +34,6 @@ import dataclasses
 import os
 import queue
 import random
-import subprocess
 import sys
 import threading
 import time
@@ -47,10 +46,9 @@ from tkinter import font as tkfont
 from PIL import ImageTk
 
 from installer import backup, cli, finder, gui_art, gui_fonts, launcher_state
-from installer import platforms, runner, steps
+from installer import launch, platforms, runner, steps, wine
 from installer import gui_widgets as W
 from installer.launcher_state import Kind, View
-from installer.platforms.windows import launch_as_player
 
 TITLE = "Beach Life Remaster"
 
@@ -136,6 +134,7 @@ USE_DRIVE = "Use a disc drive or folder…"
 TILE_LINK_H = 22
 
 CHECKING = "Checking the game folder…"
+STARTING = "Starting Beach Life…"
 CHECKING_DISC = "Checking the disc image…"
 NO_GAME_DETAIL = "Choose your game folder or a disc image."
 ELEVATION_REFUSED = ("Windows did not allow it. Run the launcher as "
@@ -411,6 +410,7 @@ class LauncherWindow:
         W.set_family(self.family)
         self.messages = queue.Queue()
         self.busy = False
+        self.playing = False         # PLAY is starting the game
         self.log_lines = []
         self.report = None
         self.can_restore = False
@@ -1187,10 +1187,7 @@ class LauncherWindow:
         if not game:
             return
         try:
-            if self._windows():
-                os.startfile(game)                     # noqa: S606
-            else:
-                subprocess.Popen(["xdg-open", game])   # noqa: S603,S607
+            platforms.current().open_folder(game)
         except (OSError, AttributeError) as exc:
             self.log(f"Could not open the game folder: {exc}")
 
@@ -1263,7 +1260,7 @@ class LauncherWindow:
 
     def _show_state(self):
         """The dock, the main button, the tiles for the current Views."""
-        if self.screen != "home" or self.busy:
+        if self.screen != "home" or self.busy or self.playing:
             return
         v = self.view
         self.tiles_shown = (v is not None and v.made is None
@@ -1729,6 +1726,8 @@ class LauncherWindow:
                     self._progress(*payload)
                 elif kind == "view":
                     self._on_view(*payload)
+                elif kind == "play":
+                    self._on_play(*payload)
                 elif kind == "done":
                     self.busy = False
                     self.finish(*payload)
@@ -2084,15 +2083,61 @@ class LauncherWindow:
         self.messages.put(("progress", (i, n, label)))
 
     def play(self):
-        game = Path(self._game())
-        try:
-            launch_as_player(game / "BeachLife.exe", game)
-        except Exception as exc:                       # noqa: BLE001
-            messagebox.showerror(
-                TITLE, f"Could not start the game:\n{exc}\n\nStart "
-                       f"BeachLife.exe from {game} yourself.", parent=self.root)
+        """PLAY, and UPDATE's "Play 1.x": `launch.check`, then `launch.start`,
+        both on the worker. The dock says "Starting Beach Life…" meanwhile;
+        a start closes the window, anything else keeps it and says why."""
+        if self.busy or self.playing:
             return
-        self.on_close()
+        self.playing = True
+        game = str(self._game())
+        self.dock_state = (STARTING, "", "grey")
+        self.main_spec = self.link_spec = None
+        self._redraw()
+        threading.Thread(target=self._play_work, args=(game,),
+                         daemon=True).start()
+
+    def _play_work(self, game):
+        """Worker thread: only posts to the queue."""
+        try:
+            result = launch.check(game)
+            if isinstance(result, launch.Blocked):
+                outcome = ("blocked", result)
+            else:
+                result = launch.start(result, self.log)
+                outcome = (("started" if isinstance(result, launch.Started)
+                            else "stopped"), result)
+        except (OSError, wine.WineError) as exc:
+            outcome = ("error", str(exc))
+        except Exception as exc:                       # noqa: BLE001
+            outcome = ("error", str(exc))
+        self.messages.put(("play", outcome))
+
+    def _on_play(self, what, result):
+        self.playing = False
+        if what == "started":
+            self.on_close()
+            return
+        if what == "blocked":
+            self._play_note(result.detail, "amber")
+            return
+        if what == "stopped":
+            title = f"The game stopped right away (exit code {result.code})."
+            self._append_log(f"{title} Log: {result.logfile}")
+            for line in result.tail:
+                self._append_log(line)
+        else:
+            title = f"Could not start the game: {result}"
+            self._append_log(title)
+        self._play_note(title, "red")
+        if not self.details_open:
+            self.toggle_details()
+
+    def _play_note(self, title, dot):
+        """The dock says `title` (the home dock's button and link stay, so
+        PLAY can be tried again)."""
+        _, self.main_spec, self.link_spec = self._dock_for(self._active())
+        self.dock_state = (title, "", dot)
+        self._redraw()
 
     def on_close(self):
         if self.busy:

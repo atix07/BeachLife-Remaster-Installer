@@ -297,3 +297,13 @@ def test_linux_elevation_and_shortcut(tmp_path):
     assert linux.ensure_shortcut(tmp_path / "x") is None
     with pytest.raises(NotImplementedError):
         linux.start_game(tmp_path)
+
+
+def test_open_folder_per_platform(monkeypatch):
+    seen = []
+    linux.open_folder("/games/bl", popen=lambda args: seen.append(args))
+    assert seen == [["xdg-open", "/games/bl"]]
+    if hasattr(windows.os, "startfile"):
+        monkeypatch.setattr(windows.os, "startfile", seen.append)
+        windows.open_folder(r"C:\Games\BL")
+        assert seen[-1] == r"C:\Games\BL"

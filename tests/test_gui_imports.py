@@ -71,6 +71,23 @@ def test_gui_reads_the_folder_through_launcher_state(source):
     assert "preflight.check" not in source
 
 
+def test_gui_plays_through_launch_and_has_no_subprocess(source, tree):
+    """PLAY goes through launch.check / launch.start (the platform's
+    start_game owns the hand-off to the player); the window starts no
+    processes of its own."""
+    assert "launch.check" in source and "launch.start" in source
+    assert "launch_as_player" not in source
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert "subprocess" not in imported
+    assert "subprocess" not in {n.id for n in ast.walk(tree)
+                                if isinstance(n, ast.Name)}
+
+
 def test_gui_never_touches_widgets_from_the_worker_thread(source, tree):
     """tkinter is not thread-safe; the worker must post to the queue instead."""
     thread_targets = [
