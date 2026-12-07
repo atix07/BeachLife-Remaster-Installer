@@ -553,6 +553,32 @@ def read_hud_scale(ini_path) -> str | None:
     return None
 
 
+def read_resolution(ini_path) -> str | None:
+    """"WxH" from the INI's [Video] ResWidth / ResHeight, or None when
+    either is absent, not a number, or the file is unreadable."""
+    try:
+        lines = Path(ini_path).read_bytes().decode("latin-1").splitlines()
+    except OSError:
+        return None
+    section = None
+    found = {}
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            section = stripped.lower()
+        elif section == "[video]" and "=" in stripped:
+            key, val = stripped.split("=", 1)
+            key = key.strip().lower()
+            if key in ("reswidth", "resheight"):
+                val = val.strip().strip('"').strip("'")
+                if not val.isdigit():
+                    return None
+                found[key] = int(val)
+    if "reswidth" in found and "resheight" in found:
+        return f"{found['reswidth']}x{found['resheight']}"
+    return None
+
+
 def read_display_filter(ini_path) -> str | None:
     """The DISPLAY_FILTERS key the DDrawCompat ini's uncommented
     `DisplayFilter` line names, or None (no file, no line, another value)."""

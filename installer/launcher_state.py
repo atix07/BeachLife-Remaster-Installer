@@ -1,0 +1,171 @@
+"""What the launcher window shows: the state of a game folder, the
+settings file, the disc check. No GUI here; classify never raises."""
+import json
+import os
+import tempfile
+from dataclasses import asdict, dataclass, field, fields
+from enum import Enum
+from pathlib import Path
+
+from installer import disc, launch, manifest, platforms, preflight, steps
+
+SETTINGS_NAME = "launcher.json"
+DISC_NAME = "Beach Life, English disc"
+
+
+class Kind(Enum):
+    NO_GAME = "no-game"
+    ORIGINAL = "original"
+    READY = "ready"
+    OUTDATED = "outdated"
+    REFUSED = "refused"
+    BLOCKED = "blocked"
+    DISC_READY = "disc-ready"
+
+
+@dataclass
+class View:
+    kind: Kind
+    title: str
+    detail: str
+    action: str   # install-remaster | install | play | update | choose-folder
+                  # | restart-elevated | none
+    report: "preflight.Report | None" = None
+    made: "manifest.Manifest | None" = None
+    blocked: "launch.Blocked | None" = None
+    facts: dict = field(default_factory=dict)
+
+
+@dataclass
+class Settings:
+    game_dir: str | None = None
+    shortcut_target: str | None = None
+
+
+def load_settings(data_dir) -> Settings:
+    try:
+        data = json.loads((Path(data_dir) / SETTINGS_NAME)
+                          .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return Settings()
+    if not isinstance(data, dict):
+        return Settings()
+    out = {}
+    for f in fields(Settings):
+        v = data.get(f.name)
+        if isinstance(v, str):
+            out[f.name] = v
+    return Settings(**out)
+
+
+def save_settings(data_dir, s: Settings) -> None:
+    """Write atomically, as manifest.write does."""
+    path = Path(data_dir) / SETTINGS_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(asdict(s), f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _version(text) -> tuple:
+    return tuple(int(p) for p in str(text).strip().split("."))
+
+
+def _holds_the_game(game_dir) -> bool:
+    try:
+        return any(p.name.lower() == preflight.EXE_NAME.lower() and p.is_file()
+                   for p in Path(game_dir).iterdir())
+    except OSError:
+        return False
+
+
+def _refused(title, action="choose-folder", **kw) -> View:
+    return View(Kind.REFUSED, title, "", action, **kw)
+
+
+def _resolution(game_dir, made) -> str:
+    try:
+        live, _ = platforms.current().live_ini(game_dir)
+        found = steps.read_resolution(live)
+    except Exception:
+        found = None
+    return found or str((made.options or {}).get("resolution") or "?")
+
+
+def _classify(game_dir) -> View:
+    if game_dir is None or not _holds_the_game(game_dir):
+        return View(Kind.NO_GAME, "Where is your Beach Life?", "", "none")
+    try:
+        made = manifest.read(game_dir)
+    except manifest.ManifestError as exc:
+        return _refused(str(exc))
+
+    if made is not None:
+        have, mine = _version(made.version), _version(steps.REMASTER_VERSION)
+        if have > mine:
+            return View(Kind.REFUSED,
+                        "This game was remastered by a newer launcher "
+                        f"({made.version}).", "", "none", made=made)
+        if have < mine:
+            return View(Kind.OUTDATED,
+                        f"Remaster {made.version} installed; this launcher "
+                        f"has {steps.REMASTER_VERSION}", "", "update",
+                        made=made)
+        result = launch.check(game_dir)
+        if isinstance(result, launch.Blocked):
+            return View(Kind.BLOCKED, result.detail, "", "none",
+                        made=made, blocked=result)
+        detail = (f"Remaster {made.version} · Game v1.1 {made.edition} · "
+                  f"{_resolution(game_dir, made)} · {game_dir}")
+        return View(Kind.READY, "Ready to play", detail, "play", made=made)
+
+    report = preflight.check(game_dir)
+    if report.ok:
+        return View(Kind.ORIGINAL, "Not remastered yet",
+                    "Your original files are backed up first, and one click "
+                    "puts them back.", "install-remaster", report=report)
+    title = report.messages[0] if report.messages else report.state.value
+    if (report.state is preflight.State.NOT_WRITABLE
+            and platforms.current().can_elevate()):
+        return _refused(title, "restart-elevated", report=report)
+    return _refused(title, report=report)
+
+
+def classify(game_dir) -> View:
+    try:
+        return _classify(game_dir)
+    except Exception as exc:
+        return _refused(f"Could not check this folder: {exc}")
+
+
+def check_disc(disc_path, target_dir, payload_dir) -> View:
+    """DISC_READY when the disc is the one the payload knows, else REFUSED."""
+    try:
+        manifest_file = disc.manifest_path(payload_dir)
+        if not Path(manifest_file).is_file():
+            raise disc.DiscError("payload is missing disc/english.json")
+        known = disc.load_manifest(manifest_file)
+        with disc.open_source(disc_path) as source:
+            report = disc.recognise(source, known)
+        if not report.ok:
+            return _refused(report.messages[0] if report.messages
+                            else "This is not the Beach Life disc.")
+        gb = round(disc.space_needed(known) / 1e9, 1)
+    except disc.DiscError as exc:
+        return _refused(str(exc))
+    except Exception as exc:
+        return _refused(f"Could not check this disc: {exc}")
+    return View(Kind.DISC_READY, "Ready to install",
+                "The game is unpacked from your disc image and checked file "
+                "by file, then remastered.", "install",
+                facts={"disc": DISC_NAME, "needs_gb": gb,
+                       "target": str(target_dir)})
