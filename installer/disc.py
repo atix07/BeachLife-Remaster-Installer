@@ -13,17 +13,20 @@ sub-folder stands for an empty folder the 2002 setup created.
 writing anything. `unpack` writes the game into `<target>.partial` beside the
 target, checking every file against the manifest as it goes, and renames it
 to the target only when everything is right. On any failure the partial
-folder is deleted: nothing is left behind.
+folder is deleted. If another program holds a file in it open so that it
+cannot be deleted completely, what is left keeps the marker file, and the
+next unpack into the same target removes it.
 """
 import dataclasses
 import hashlib
 import json
 import os
 import shutil
+import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from installer import preflight
-from installer.iscab import Cabinet, CabError
+from installer.iscab import MAX_HEADER, Cabinet, CabError
 from installer.iso9660 import IsoError, IsoImage
 
 GAME_GROUPS = ("BeachLife Comp Ess", "Ess_English", "Blanks", "UK Comp",
@@ -38,12 +41,18 @@ PARTIAL_MARKER = ".beachlife-remaster-unpack"
 _PIECE = 1 << 20            # a loose file is copied this much at a time
 _BLOCK = 1 << 20            # cabinet volumes are read this much at a time
 _PROGRESS_STEP = 4 << 20    # report progress inside a file this often
+# The final rename is tried this often, this many seconds apart: on Windows
+# it fails while another program (a virus scanner) has a new file open.
+_RENAME_TRIES = 10
+_RENAME_DELAY = 0.5
 
 _NO_HEADER = "This is not a Beach Life disc (no data1.hdr on it)."
 _NOT_BEACH_LIFE = "This is not a Beach Life disc."
 _OTHER_DISC = ("This looks like a Beach Life disc, but not the English one "
                "this version supports.")
 _INCOMPLETE = "The disc is incomplete: {} is missing."
+_DAMAGED_EXE = ("The game exe on this disc did not read back correctly; "
+                "the disc or image may be damaged.")
 _OTHER_VERSION = [
     "This disc holds another version of Beach Life (perhaps the original v1.0), "
     "which the remaster does not support.",
@@ -193,13 +202,20 @@ def _game(cab):
     return found, {f.path: f for f in files}
 
 
+def _header(source):
+    """The source's parsed `data1.hdr`, its size checked before reading it."""
+    if source.size(HEADER) > MAX_HEADER:
+        raise CabError(f"damaged cabinet header: larger than {MAX_HEADER >> 20} MiB")
+    return Cabinet(source.read(HEADER))
+
+
 def layout(source):
     """What this disc would install, from its `data1.hdr`.
 
     Raises `KeyError` when the source has no header, `CabError` when it does
     not parse, and `IsoError` / `OSError` when it cannot be read.
     """
-    return _game(Cabinet(source.read(HEADER)))[0]
+    return _game(_header(source))[0]
 
 
 @dataclasses.dataclass
@@ -260,11 +276,9 @@ def _differences(found, manifest):
 
 def _recognise(source, manifest):
     try:
-        header = source.read(HEADER)
+        cab = _header(source)
     except KeyError:
         return DiscReport(False, [_NO_HEADER])
-    try:
-        cab = Cabinet(header)
     except CabError:
         return DiscReport(False, [_NOT_BEACH_LIFE])
     if not any(g in cab.groups for g in GAME_GROUPS):
@@ -295,7 +309,8 @@ def _recognise(source, manifest):
     for piece in _pieces(source, cab, exe):
         h.update(piece)
     if h.hexdigest() != manifest.exe_md5.lower():
-        return DiscReport(False, list(_OTHER_VERSION))
+        # the header names the right exe (checked above); its bytes are not it
+        return DiscReport(False, [_DAMAGED_EXE])
     return DiscReport(True, [manifest.title])
 
 
@@ -373,7 +388,10 @@ def unpack(source, target, manifest, log, progress):
     """Write the game from `source` into `target`, verified, atomically.
 
     `progress(done_bytes, total_bytes)`. Raises `DiscError`; on any failure
-    the partial folder is deleted and the target is left as it was.
+    the partial folder is deleted (or, if a file in it is held open, left
+    with its marker for the next run to remove) and the target is left as it
+    was: an empty target is removed before writing and put back on failure.
+    An exception raised from `progress` (a cancel) cleans up the same way.
     """
     report = recognise(source, manifest)
     if not report.ok:
@@ -391,8 +409,8 @@ def unpack(source, target, manifest, log, progress):
     if free < needed:
         raise DiscError(f"Not enough free space: {needed / 1e9:.1f} GB needed.")
     try:
-        cab = Cabinet(source.read(HEADER))
-    except (IsoError, CabError, OSError) as e:
+        cab = _header(source)
+    except (IsoError, CabError, OSError, KeyError) as e:
         raise DiscError(f"{HEADER}: {e}") from e
     entries = _game(cab)[1]
 
@@ -403,6 +421,30 @@ def unpack(source, target, manifest, log, progress):
         made_parents.append(here)
         here = here.parent
     marker = partial / PARTIAL_MARKER
+
+    # An existing empty target is removed now, not after the unpack: on
+    # Windows a folder that is some program's current directory cannot be,
+    # and finding that out after every file is written would waste them all.
+    removed_target = False
+    if target.exists():
+        try:
+            target.rmdir()
+        except OSError as e:
+            if getattr(e, "winerror", None) == 32:      # a sharing violation
+                raise DiscError(
+                    f"{target} is in use: close the terminal or program that "
+                    "is open in it, or choose another folder.") from None
+            raise DiscError(f"{target} cannot be replaced ({e.strerror or e}). "
+                            "Choose another folder.") from None
+        removed_target = True
+
+    def put_back_target():
+        if removed_target and not target.exists():
+            try:
+                target.mkdir()
+            except OSError:
+                pass
+
     created = False
     try:
         if partial.exists() or _is_link(partial):
@@ -416,15 +458,17 @@ def unpack(source, target, manifest, log, progress):
         created = True
         with open(marker, "xb"):
             pass
-    except OSError as e:
+    except (OSError, DiscError) as e:
         if created:
             shutil.rmtree(partial, ignore_errors=True)
+        put_back_target()
         _remove_empty(made_parents)
+        if isinstance(e, DiscError):
+            raise
         raise DiscError(f"{partial}: {e.strerror or e}") from None
 
     total = manifest.total_bytes
     current = str(partial)
-    removed_target = False
     try:
         log(f"Unpacking {len(manifest.files)} files ({total / 1e6:.0f} MB) "
             f"from the disc...")
@@ -452,22 +496,44 @@ def unpack(source, target, manifest, log, progress):
             current = d
             partial.joinpath(*d.split("/")).mkdir(parents=True, exist_ok=True)
         current = str(target)
-        marker.unlink()
-        if target.exists():
-            target.rmdir()
-            removed_target = True
-        os.replace(partial, target)
+        _replace(partial, target)       # the marker goes along, then is removed
     except BaseException as e:
         shutil.rmtree(partial, ignore_errors=True)
-        if removed_target and not target.exists():
-            try:
-                target.mkdir()
-            except OSError:
-                pass
+        _mark_leftover(partial, marker)
+        put_back_target()
         _remove_empty(made_parents)
         if isinstance(e, KeyError):
             raise DiscError(f"{current}: {e.args[0]} is not on the disc") from None
         if isinstance(e, (IsoError, CabError, OSError)):
             raise DiscError(f"{current}: {e}") from e
         raise
+    moved = target / PARTIAL_MARKER
+    try:
+        moved.unlink()
+    except OSError as e:
+        log(f"Could not remove {moved} ({e.strerror or e}); it is safe to delete.")
     log(f"Unpacked the game into {target}.")
+
+
+def _replace(partial, target):
+    """`os.replace`, tried again while Windows refuses it because another
+    program (a virus scanner, an indexer) has a file in `partial` open."""
+    for attempt in range(_RENAME_TRIES):
+        try:
+            os.replace(partial, target)
+            return
+        except PermissionError:
+            if attempt + 1 >= _RENAME_TRIES:
+                raise
+            time.sleep(_RENAME_DELAY)
+
+
+def _mark_leftover(partial, marker):
+    """After a cleanup that could not delete all of `partial` (a file in it
+    held open), put the marker back so the next run may remove the rest."""
+    try:
+        if partial.is_dir() and not _is_link(partial) and not marker.exists():
+            with open(marker, "xb"):
+                pass
+    except OSError:
+        pass

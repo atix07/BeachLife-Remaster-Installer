@@ -1,6 +1,8 @@
 """Recognising and unpacking a Beach Life disc, on synthetic discs."""
 import dataclasses
 import json
+import os
+import shutil
 import types
 from pathlib import Path
 
@@ -290,6 +292,134 @@ def test_free_space_is_measured_where_the_partial_folder_goes(tmp_path, monkeypa
     (tmp_path / "game").mkdir()              # an existing target, as a mount point would be
     disc.unpack(src, tmp_path / "game", man, lambda m: None, lambda *a: None)
     assert [disc.Path(p) for p in asked] == [tmp_path]
+
+
+def test_a_damaged_exe_is_called_damaged_not_another_version(tmp_path):
+    # the header names the right exe, but the bytes on the disc are not it
+    iso, man_path = build_disc(tmp_path, FILES); folder = tmp_path / "mounted"
+    with IsoImage(iso) as img:
+        for n in img.names():
+            out = folder / n; out.parent.mkdir(parents=True, exist_ok=True); out.write_bytes(img.read(n))
+    exe = folder / "BeachLife.exe"; exe.write_bytes(b"MZ" + b"x" * (len(FILES["BeachLife.exe"]) - 2))
+    r = disc.recognise(disc.open_source(folder), disc.load_manifest(man_path))
+    assert not r.ok and r.messages == [
+        "The game exe on this disc did not read back correctly; the disc or image may be damaged."]
+
+
+def test_an_oversized_header_is_refused_before_it_is_read(tmp_path):
+    src, man = made(tmp_path); read = []
+    real_size, real_read = src.size, src.read
+    src.size = lambda name: disc.MAX_HEADER + 1 if name == disc.HEADER else real_size(name)
+    src.read = lambda name, *a: read.append(name) or real_read(name, *a)
+    r = disc.recognise(src, man)
+    assert not r.ok and r.messages == ["This is not a Beach Life disc."] and read == []
+
+
+# The target: an empty one in use, and the final rename.
+
+def _held(target, winerror=32):
+    """A `Path.rmdir` that fails for `target`, as Windows does for a folder
+    that is some process's current directory."""
+    real = disc.Path.rmdir
+
+    def rmdir(self):
+        if disc.Path(self) == target:
+            e = PermissionError(13, "The process cannot access the file because "
+                                    "it is being used by another process")
+            e.winerror = winerror
+            raise e
+        return real(self)
+    return rmdir
+
+
+def test_an_empty_target_in_use_is_refused_before_writing(tmp_path, monkeypatch):
+    src, man = made(tmp_path); target = tmp_path / "game"; target.mkdir(); seen = []
+    monkeypatch.setattr(disc.Path, "rmdir", _held(target))
+    with pytest.raises(disc.DiscError, match=r"is in use: close the terminal"):
+        disc.unpack(src, target, man, lambda m: None, lambda *a: seen.append(a))
+    assert seen == [] and target.is_dir() and not any(target.iterdir())
+    assert not (tmp_path / "game.partial").exists()
+
+
+def test_an_empty_target_that_cannot_be_removed_names_the_cause(tmp_path, monkeypatch):
+    src, man = made(tmp_path); target = tmp_path / "game"; target.mkdir()
+    monkeypatch.setattr(disc.Path, "rmdir", _held(target, winerror=None))
+    with pytest.raises(disc.DiscError, match=r"cannot be replaced \(The process cannot"):
+        disc.unpack(src, target, man, lambda m: None, lambda *a: None)
+    assert target.is_dir() and not (tmp_path / "game.partial").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows keeps a current directory from removal")
+def test_the_current_directory_as_target_is_refused_at_once_on_windows(tmp_path, monkeypatch):
+    src, man = made(tmp_path); target = tmp_path / "game"; target.mkdir(); seen = []
+    monkeypatch.chdir(target)
+    with pytest.raises(disc.DiscError, match="is in use"):
+        disc.unpack(src, ".", man, lambda m: None, lambda *a: seen.append(a))
+    assert seen == [] and target.is_dir() and not (tmp_path / "game.partial").exists()
+
+
+def test_a_removed_empty_target_is_put_back_when_the_partial_is_in_the_way(tmp_path):
+    src, man = made(tmp_path); target = tmp_path / "game"; target.mkdir()
+    (tmp_path / "game.partial").mkdir(); (tmp_path / "game.partial" / "keep").write_bytes(b"k")
+    with pytest.raises(disc.DiscError, match="in the way"):
+        disc.unpack(src, target, man, lambda m: None, lambda *a: None)
+    assert target.is_dir() and not any(target.iterdir())
+
+
+def _failing_replace(monkeypatch, partial, fail_times):
+    """`os.replace` refusing `partial` `fail_times` times, as Windows does
+    while a scanner holds a file in it open; the calls are counted."""
+    real, calls = os.replace, []
+
+    def replace(src, dst):
+        if disc.Path(src) == partial:
+            calls.append(1)
+            if len(calls) <= fail_times:
+                raise PermissionError(13, "Access is denied")
+        return real(src, dst)
+    monkeypatch.setattr(disc.os, "replace", replace)
+    monkeypatch.setattr(disc, "_RENAME_DELAY", 0)
+    return calls
+
+
+def test_the_final_rename_is_retried(tmp_path, monkeypatch):
+    src, man = made(tmp_path); target = tmp_path / "game"
+    calls = _failing_replace(monkeypatch, tmp_path / "game.partial", 3)
+    disc.unpack(src, target, man, lambda m: None, lambda *a: None)
+    assert len(calls) == 4 and tree(target) == FILES        # and no marker
+    assert not (tmp_path / "game.partial").exists()
+
+
+def test_a_failed_rename_leaves_only_a_marked_partial(tmp_path, monkeypatch):
+    src, man = made(tmp_path); target = tmp_path / "game"; partial = tmp_path / "game.partial"
+    calls = _failing_replace(monkeypatch, partial, 99)
+    real_rmtree = shutil.rmtree
+
+    def held_rmtree(path, ignore_errors=False, **kw):
+        if not ignore_errors:
+            return real_rmtree(path, **kw)
+        for p in sorted(disc.Path(path).rglob("*"), reverse=True):     # children first
+            if p.is_file() and p.name != "BeachLife.exe":    # that one is held open
+                p.unlink()
+            elif p.is_dir() and not any(p.iterdir()):
+                p.rmdir()
+    monkeypatch.setattr(disc.shutil, "rmtree", held_rmtree)
+    with pytest.raises(disc.DiscError, match="Access is denied"):
+        disc.unpack(src, target, man, lambda m: None, lambda *a: None)
+    assert len(calls) == disc._RENAME_TRIES and not target.exists()
+    assert sorted(p.name for p in partial.iterdir()) == sorted(["BeachLife.exe", disc.PARTIAL_MARKER])
+    monkeypatch.undo()                                       # the next run may remove it
+    disc.unpack(src, target, man, lambda m: None, lambda *a: None)
+    assert tree(target) == FILES and not partial.exists()
+
+
+def test_a_failed_rename_puts_back_a_removed_empty_target(tmp_path, monkeypatch):
+    src, man = made(tmp_path); target = tmp_path / "game"; target.mkdir()
+    _failing_replace(monkeypatch, tmp_path / "game.partial", 99)
+    with pytest.raises(disc.DiscError, match="Access is denied"):
+        disc.unpack(src, target, man, lambda m: None, lambda *a: None)
+    assert target.is_dir() and not any(target.iterdir())
+    assert not (tmp_path / "game.partial").exists()
 
 
 def test_a_shuffled_upper_case_manifest_still_recognises(tmp_path):

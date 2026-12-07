@@ -4,9 +4,9 @@ Used to pull files out of the player's own disc image without mounting it.
 Names are listed with forward slashes in the disc's own case; lookups ignore
 case and accept either slash.
 """
-import os
-
 SECTOR = 2048
+_MAX_DEPTH = 64             # ISO 9660 allows 8 levels of folders
+_MAX_DIR = 4 << 20          # one folder's records; a real one is a few KB
 _NOT_ISO = "not an ISO 9660 image"
 _RAW = ("this is a raw CD image (.bin / .img), not an .iso: "
         "mount it and choose the drive, or convert it to .iso")
@@ -24,7 +24,8 @@ class IsoImage:
     def __init__(self, path):
         self._f = open(path, "rb")
         try:
-            self._size = os.fstat(self._f.fileno()).st_size
+            # seek / tell, not fstat: a block device (/dev/sr0) has size 0 there
+            self._size = self._f.seek(0, 2)
             self._files = {}   # normalised name -> (display name, extent, length)
             self._load()
         except BaseException:
@@ -61,17 +62,22 @@ class IsoImage:
         chosen = joliet or primary
         if chosen is None:
             raise IsoError(_NOT_ISO)
-        self._walk(chosen[156:190], "", joliet is not None, set())
+        self._walk(chosen[156:190], "", joliet is not None, set(), 0)
 
-    def _walk(self, rec, prefix, joliet, seen):
+    def _walk(self, rec, prefix, joliet, seen, depth):
         extent = int.from_bytes(rec[2:6], "little")
         length = int.from_bytes(rec[10:14], "little")
         where = prefix or "/"
+        if depth > _MAX_DEPTH:
+            raise IsoError(f"{where}: damaged directory tree (folders nested "
+                           f"more than {_MAX_DEPTH} deep)")
         if extent in seen:
             raise IsoError(f"{where}: damaged directory tree (a folder contains itself)")
         seen.add(extent)
         if extent * SECTOR + length > self._size:
             raise IsoError(f"{where}: the directory runs past the end of the image")
+        if length > _MAX_DIR:
+            raise IsoError(f"{where}: damaged directory (it claims {length} bytes)")
         data = self._at(extent * SECTOR, length)
         pos = 0
         while pos < len(data):
@@ -94,7 +100,7 @@ class IsoImage:
                 name = name[:-2]
             full = prefix + name
             if r[25] & 2:
-                self._walk(r, full + "/", joliet, seen)
+                self._walk(r, full + "/", joliet, seen, depth + 1)
             else:
                 if _norm(full) in self._files:
                     raise IsoError(f"{full}: the image lists this name twice")

@@ -8,10 +8,15 @@ Everything the GUI can do is here, which is what makes the install testable
 without driving a window.
 """
 import argparse
+import os
 import sys
 from pathlib import Path
 
 from installer import disc, preflight, runner, steps
+
+# What --from-disc accepts; README.md and docs/reference/installer.md use the
+# same words.
+DISC_PATH_IS = "an .iso image, or the folder or drive that holds the disc's files"
 
 
 def default_payload_dir() -> Path:
@@ -56,9 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="do not install the multi-core renderer; the game "
                          "runs single-core as before")
     ap.add_argument("--from-disc", default=None, metavar="PATH",
-                    help="install the game from your Beach Life disc image "
-                         "(.iso, .bin/.cue or a copied folder) into --game-dir "
-                         "first, then remaster it. With --check: only say "
+                    help="install the game from your own Beach Life disc into "
+                         "--game-dir first, then remaster it. PATH is "
+                         + DISC_PATH_IS + ". With --check: only say "
                          "whether the disc is recognised")
     ap.add_argument("--restore", action="store_true",
                     help="undo a previous install and exit")
@@ -124,6 +129,15 @@ def _check_disc(args, payload, log) -> int:
     return 0 if report.ok else 1
 
 
+def _holds_the_game(game_dir) -> bool:
+    """Is there a BeachLife.exe in `game_dir` (any case)?"""
+    try:
+        return any(p.name.lower() == preflight.EXE_NAME.lower() and p.is_file()
+                   for p in Path(game_dir).iterdir())
+    except OSError:
+        return False
+
+
 def _run(args, payload, log) -> int:
     if args.check and args.from_disc:
         return _check_disc(args, payload, log)
@@ -157,8 +171,17 @@ def _run(args, payload, log) -> int:
         print(f"  ({i}/{total}) {label}", flush=True)
 
     if args.from_disc:
+        # Command-line advice stays here, out of the runner, which the window
+        # shares.
+        if _holds_the_game(args.game_dir):
+            log(f"Beach Life is already in {os.path.abspath(args.game_dir)}. "
+                "Leave out --from-disc to remaster it.")
+            return 1
         ok = runner.install_from_disc(args.from_disc, args.game_dir, payload,
                                       options, log, progress)
+        if not ok and _holds_the_game(args.game_dir):
+            # unpacked (the target held no game before), then a step failed
+            log("Run again without --from-disc to retry the remaster.")
     else:
         ok = runner.install(args.game_dir, payload, options, log, progress)
     return 0 if ok else 1

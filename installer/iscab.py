@@ -16,6 +16,8 @@ SIGNATURE = 0x28635349
 _FILE_DESC = 0x57
 _MAX_GROUPS = 71
 _MAX_NAME = 1024
+# The real header is about 47 KB; anything this large is not one.
+MAX_HEADER = 8 << 20
 _NOT_CAB = "not an InstallShield cabinet"
 
 
@@ -74,6 +76,9 @@ class _Reader:
 
 class Cabinet:
     def __init__(self, header):
+        if len(header) > MAX_HEADER:
+            raise CabError("damaged cabinet header: larger than "
+                           f"{MAX_HEADER >> 20} MiB")
         r = _Reader(bytes(header))
         if len(r.data) < 0x10 or r.u("<I", 0, "signature") != SIGNATURE:
             raise CabError(_NOT_CAB)
@@ -119,14 +124,17 @@ class Cabinet:
 
     @staticmethod
     def _groups(r, cd, files):
+        # Each list node is visited once in all, and each file belongs to one
+        # group, so the work is bounded by the header's size and file count.
         groups = {}
+        seen = set()
+        named = 0
         for slot in range(_MAX_GROUPS):
             node = r.u("<I", cd + 0x3E + 4 * slot, "a file group list")
-            seen = set()
             while node:
                 if node in seen:
                     raise CabError("damaged cabinet header: "
-                                   "a file group list loops")
+                                   "a file group list loops or is shared")
                 seen.add(node)
                 gd = cd + r.u("<I", cd + node + 4, "a file group")
                 name = r.string(cd + r.u("<I", gd, "a group name"), "a group name")
@@ -138,6 +146,10 @@ class Cabinet:
                     raise CabError("damaged cabinet header: "
                                    "a group names a file that does not exist")
                 else:
+                    named += last - first + 1
+                    if named > len(files):
+                        raise CabError("damaged cabinet header: the groups "
+                                       "name more files than it holds")
                     members = [CabFile(group=name, **files[i])
                                for i in range(first, last + 1)]
                 groups[name] = members

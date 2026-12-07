@@ -163,6 +163,29 @@ def test_a_pristine_exe_is_never_v10(tmp_path, pristine_bytes):
     assert not preflight.looks_like_v10(game, preflight.ENGLISH)
 
 
+@pytest.mark.parametrize("backup_name", ["BeachLife-backup.exe", "BeachLife-old.exe"])
+def test_a_pristine_backup_beside_a_changed_exe_is_never_v10(tmp_path, backup_name):
+    # a decodable text without the key: only the backup keeps this from v1.0
+    game = make_game_dir(tmp_path, b"already patched, not pristine")
+    _text_ble(game, '"MAINMENU_PLAY"\r\n"Play"\r\n')
+    shutil.copy2(REAL_PRISTINE, game / backup_name)
+    assert not preflight.looks_like_v10(game, preflight.ENGLISH)
+
+
+PRISTINE_TEXT = GAME_ROOT / "modding" / "backup" / "text_uk.ble"
+
+
+@pytest.mark.skipif(not PRISTINE_TEXT.is_file(), reason="no pristine text_uk.ble")
+def test_the_real_v11_text_with_a_changed_exe_is_not_v10(tmp_path):
+    # decodes the real format, so this does not pass through the fallback
+    game = make_game_dir(tmp_path, b"a changed v1.1 exe" * 100)
+    shutil.copy2(PRISTINE_TEXT, game / "Data" / "text_uk.ble")
+    assert not preflight.looks_like_v10(game, preflight.ENGLISH)
+    raw = PRISTINE_TEXT.read_bytes()
+    text = preflight.ble_diff.decode(raw).encode("latin-1").decode("utf-16-le")
+    assert preflight.VERSION_KEY in text
+
+
 def make_localised(game, text_name, language=None):
     """Turn a fixture into a localised edition: its text file, its INI."""
     (game / "Data" / "text_uk.ble").unlink()

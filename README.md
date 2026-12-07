@@ -169,7 +169,8 @@ That's it — launch the game and play. 🎉
 > the installer as often as you like; it always starts from your original files.
 
 **No installed game, only the disc?** The command-line installer can build the
-game from an image of your own Beach Life disc (an ISO, or the disc's folder):
+game from your own Beach Life disc (an .iso image, or the folder or drive that
+holds the disc's files):
 `python -m installer.cli --from-disc Beachlife.iso --game-dir C:\Games\BeachLife`.
 The folder must not exist yet or be empty; add `--check` to only test the disc.
 

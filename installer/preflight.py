@@ -199,7 +199,7 @@ def looks_like_v10(game_dir, edition) -> bool:
     (every byte XOR 0xFF, UTF-16LE) lacks the v1.1 version-badge key. False
     when the text cannot be read or decoded."""
     game_dir = Path(game_dir)
-    for name in (EXE_NAME, BACKUP_NAME):
+    for name in (EXE_NAME, BACKUP_NAME, LEGACY_BACKUP_NAME):
         exe = game_dir / name
         try:
             if exe.is_file() and md5_of(exe) == PRISTINE_EXE_MD5:

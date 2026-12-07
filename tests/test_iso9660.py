@@ -1,5 +1,6 @@
 """The ISO 9660 reader, on synthetic images (and the real disc when present)."""
 import hashlib
+import os
 
 import pytest
 
@@ -137,6 +138,41 @@ def test_duplicate_names_are_refused(tmp_path):
     p.write_bytes(build_iso({"Data.bin": b"a", "DATA.BIN": b"b"}))
     with pytest.raises(IsoError, match="twice"):
         IsoImage(p)
+
+
+def _nested(depth):
+    return {"/".join(["d"] * depth + ["f.txt"]): b"deep"}
+
+
+def test_folders_nested_64_deep_read(tmp_path):
+    p = tmp_path / "deep.iso"
+    p.write_bytes(build_iso(_nested(64)))
+    with IsoImage(p) as iso:
+        assert iso.read("/".join(["d"] * 64 + ["f.txt"])) == b"deep"
+
+
+def test_folders_nested_deeper_are_refused_not_a_recursion_error(tmp_path):
+    p = tmp_path / "deeper.iso"
+    p.write_bytes(build_iso(_nested(200)))
+    with pytest.raises(IsoError, match="nested more than 64 deep"):
+        IsoImage(p)
+
+
+def test_a_directory_claiming_megabytes_is_refused(tmp_path):
+    def edit(d):
+        desc = 17 * 2048
+        d[desc + 166:desc + 170] = (5 << 20).to_bytes(4, "little")
+    big = {**FILES, "big.bin": bytes(6 << 20)}      # so 5 MiB still lies inside
+    with pytest.raises(IsoError, match=r"damaged directory \(it claims 5242880 bytes\)"):
+        IsoImage(_patched(tmp_path, edit, files=big))
+
+
+def test_the_size_comes_from_seeking_not_fstat(tmp_path, monkeypatch):
+    # a Linux block device (/dev/sr0) has size 0 to fstat
+    p = image(tmp_path)
+    monkeypatch.setattr(os, "fstat", lambda fd: os.stat_result((0,) * 10))
+    with IsoImage(p) as iso:
+        assert iso.read("Miles/Mss32.dll") == FILES["Miles/Mss32.dll"]
 
 
 @pytest.mark.skipif(not have_disc(), reason="no Beach Life disc image")

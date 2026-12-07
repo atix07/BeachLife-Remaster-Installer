@@ -1,6 +1,8 @@
 """Install the game from a disc image, then remaster it."""
 import shutil
 
+import pytest
+
 from discfix import build_disc
 from paths import GAME_ROOT
 from test_runner import make_payload, needs_pristine, quiet
@@ -107,6 +109,59 @@ def test_cli_check_reports_recognition_only(tmp_path, capsys):
     rc = cli.main(["--from-disc", str(junk), "--game-dir", str(tmp_path / "game"),
                    "--payload-dir", str(payload), "--check"])
     assert rc == 1 and "state: disc-refused" in capsys.readouterr().out
+
+
+@needs_pristine
+def test_cli_says_how_to_retry_a_failed_remaster(tmp_path, monkeypatch, capsys):
+    iso, payload, _ = disc_and_payload(tmp_path)
+
+    def boom():
+        raise RuntimeError("step exploded")
+
+    monkeypatch.setattr(steps, "build", lambda *a, **k: [steps.Step("bad", boom)])
+    rc = cli.main(["--from-disc", str(iso), "--game-dir", str(tmp_path / "game"),
+                   "--payload-dir", str(payload)])
+    out = capsys.readouterr().out
+    assert rc == 1 and (tmp_path / "game" / "BeachLife.exe").is_file()
+    assert out.rstrip().endswith("Run again without --from-disc to retry the remaster.")
+
+
+def test_cli_points_a_folder_that_holds_the_game_at_the_plain_install(
+        tmp_path, monkeypatch, capsys):
+    game = tmp_path / "game"
+    game.mkdir()
+    (game / "beachlife.EXE").write_bytes(b"MZ")
+    (game / "BeachLife.ini").write_bytes(b"")
+    called = []
+    monkeypatch.setattr(runner, "install_from_disc", lambda *a, **k: called.append(a))
+    rc = cli.main(["--from-disc", str(tmp_path / "disc.iso"), "--game-dir", str(game),
+                   "--payload-dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert rc == 1 and called == []
+    assert f"Beach Life is already in {game}. Leave out --from-disc to remaster it." in out
+    assert "not empty" not in out and "Run again" not in out
+
+
+def test_cli_still_calls_a_non_empty_folder_without_the_game_not_empty(tmp_path, capsys):
+    iso, man = build_disc(tmp_path / "d", {"BeachLife.exe": b"MZ", "Data/a": b"1"})
+    payload = make_payload(tmp_path)
+    (payload / "disc").mkdir()
+    shutil.copy2(man, payload / "disc" / "english.json")
+    game = tmp_path / "game"
+    game.mkdir()
+    (game / "mine.txt").write_bytes(b"keep")
+    rc = cli.main(["--from-disc", str(iso), "--game-dir", str(game),
+                   "--payload-dir", str(payload)])
+    out = capsys.readouterr().out
+    assert rc == 1 and "not empty" in out
+    assert "already in" not in out and "Run again" not in out
+
+
+def test_the_help_names_what_from_disc_accepts(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert cli.DISC_PATH_IS in help_text and ".bin" not in help_text
 
 
 @needs_pristine

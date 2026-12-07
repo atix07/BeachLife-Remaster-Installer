@@ -1,14 +1,16 @@
 """The InstallShield 6 cabinet reader, on synthetic cabinets (and the real disc)."""
 import collections
+import dataclasses
 import hashlib
 import struct
+import time
 
 import pytest
 
 from discfix import build_cabinet
 from paths import DISC_IMAGE, have_disc
 
-from installer.iscab import Cabinet, CabError
+from installer.iscab import MAX_HEADER, Cabinet, CabError
 from installer.iso9660 import IsoImage
 
 BIG = bytes(range(256)) * 400                      # 102,400 bytes: four chunks
@@ -161,6 +163,78 @@ def test_an_unterminated_name_is_refused():
     hdr, _ = build_cabinet(GROUPS)
     with pytest.raises(CabError):
         Cabinet(hdr.rstrip(b"\0") + b"x" * 2000)
+
+
+def test_an_oversized_header_is_refused_before_parsing():
+    with pytest.raises(CabError, match="larger than 8 MiB"):
+        Cabinet(bytes(MAX_HEADER + 1))
+
+
+def _chained(nodes, first, last, slots):
+    """The good header with a list of `nodes` nodes appended, each naming one
+    new group descriptor (`first`..`last`), and that list put in `slots`."""
+    hdr, _ = build_cabinet(GROUPS)
+    h, cd = bytearray(hdr), 0x200
+    node0 = struct.unpack_from("<I", h, cd + 0x3E)[0]
+    name = struct.unpack_from("<I", h, cd + struct.unpack_from("<I", h, cd + node0 + 4)[0])[0]
+    gd = len(h) - cd
+    g = bytearray(0x1E)
+    struct.pack_into("<I", g, 0, name)
+    struct.pack_into("<I", g, 0x16, first)
+    struct.pack_into("<I", g, 0x1A, last)
+    h += g
+    base = len(h) - cd
+    for i in range(nodes):
+        h += struct.pack("<III", 0, gd, base + 12 * (i + 1) if i + 1 < nodes else 0)
+    for s in slots:
+        struct.pack_into("<I", h, cd + 0x3E + 4 * s, base)
+    return bytes(h)
+
+
+def test_a_list_shared_between_slots_is_refused_quickly():
+    # before: every slot walked the whole chain again (71 x nodes x files)
+    hdr = _chained(3000, 1, 0, range(71))            # empty groups: only the walk costs
+    t = time.perf_counter()
+    with pytest.raises(CabError, match="loops or is shared"):
+        Cabinet(hdr)
+    assert time.perf_counter() - t < 2
+
+
+def test_groups_naming_more_files_than_the_table_are_refused_quickly():
+    hdr = _chained(3000, 0, 3, [0])                  # every node names all four files
+    t = time.perf_counter()
+    with pytest.raises(CabError, match="more files than it holds"):
+        Cabinet(hdr)
+    assert time.perf_counter() - t < 2
+
+
+def test_one_long_list_of_empty_groups_still_parses():
+    c = Cabinet(_chained(3000, 1, 0, [0]))
+    assert list(c.groups) == ["UK Comp"] and c.groups["UK Comp"] == []
+
+
+# Damaged chunks: the paths a scratched disc takes.
+
+def test_a_cut_off_chunk_header_is_an_error():
+    c, read = cab()
+    f = c.groups["UK Comp"][0]
+    f = dataclasses.replace(f, stored_size=f.stored_size + 1)    # one byte of a next header
+    with pytest.raises(CabError, match="chunk header is cut off"):
+        list(c.expand(f, read))
+
+
+def test_a_chunk_that_inflates_past_the_file_is_an_error():
+    c, read = cab()
+    f = c.groups["UK Comp"][0]                                   # b"hello", one chunk
+    with pytest.raises(CabError, match="does not inflate to its size"):
+        list(c.expand(dataclasses.replace(f, size=f.size - 1), read))
+
+
+def test_chunks_that_fall_short_of_the_size_are_an_error():
+    c, read = cab()
+    f = c.groups["UK Comp"][0]
+    with pytest.raises(CabError, match="expanded to 5 bytes, expected 15"):
+        list(c.expand(dataclasses.replace(f, size=f.size + 10), read))
 
 
 @pytest.mark.skipif(not have_disc(), reason="no Beach Life disc image")
