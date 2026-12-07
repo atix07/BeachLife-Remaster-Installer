@@ -196,8 +196,8 @@ launcher. Your saves and your in-game settings are kept.
 
 | file | md5 |
 | --- | --- |
-| `Beach-Life-Remaster-Windows.zip` (Windows) | `c7bbe76642990183e09576ab498d9876` |
-| `Beach-Life-Remaster-Linux.tar.gz` (Linux) | `cac1b0789d1c2f8dbdd38cd3df119e1a` |
+| `Beach-Life-Remaster-Windows.zip` (Windows) | `46a3d8f92dd5cec69aac6abc975b731a` |
+| `Beach-Life-Remaster-Linux.tar.gz` (Linux) | `0235ae52a2be631896fa004cc1f59f2a` |
 
 > 🛟 **Your files are safe.** Everything is backed up before a single change is
 > made, and if anything goes wrong it is all put back automatically, and the
@@ -299,7 +299,7 @@ single thing it does as it runs. On Windows it never uses the internet. On
 Linux it connects only when you press **DOWNLOAD WINE**. At release, the big
 scanners on VirusTotal (Microsoft, Kaspersky, ESET, BitDefender) report the
 launcher, its zip and the renderer DLL clean; a few small heuristic engines
-flag the zip or the DLL.
+flag one or more of them.
 
 </details>
 
