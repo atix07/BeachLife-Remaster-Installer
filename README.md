@@ -36,27 +36,32 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 >   Beach Life disc image (or the disc itself) and it unpacks and remasters the
 >   game in one go.
 > - **Multi-core rendering.** The game's drawing runs on several CPU cores:
->   **2 to 3x faster** at 1440p, 165 fps at every zoom on an 8-core desktop.
+>   **2x to 3x the frame rate**, so big screens stay smooth.
 > - **Linux (experimental).** The same launcher runs on Linux and starts the
 >   game through Wine, which it can download for you.
 
 ## ✨ What you get
 
+Everything that made Beach Life fun, now at the resolution your screen actually has.
+
 <table>
 <tr>
 <td width="50%" valign="top">
 
-### 🖥️ Real widescreen
-Play at **1280×720, 1366×768, 1920×1080 or 2560×1440** with a genuine 16:9
-view — not a stretched 4:3 one. At 1080p your view of the island is **2.4×
-wider** than the original's.
+### 🖥️ Widescreen, all the way out
+Play at **1280×720, 1366×768, 1920×1080 or 2560×1440** with a true 16:9
+view, nothing stretched. The furthest zoom works on wide screens too: your
+island sits in the middle and the sea carries on past the edge of the map.
+The camera no longer runs off it, and **photo mode** no longer crashes.
 
 </td>
 <td width="50%" valign="top">
 
-### 🎨 Remastered menus
-All **17 menu screens redrawn at 1080p**, every button re-placed, and larger,
-cleaner text. Your menus stay in **your language**.
+### 🎨 Remastered menus and HUD
+All **17 menu screens redrawn in sharp 1080p**, with every button re-placed
+and easier-to-read text. In the game the toolbar, panels and text grow with
+your resolution: **1.25×** at 1080p and **1.75×** at 1440p. Prefer it
+smaller? Pick a size in the launcher.
 
 </td>
 </tr>
@@ -64,68 +69,33 @@ cleaner text. Your menus stay in **your language**.
 <td valign="top">
 
 ### 🎮 Modern controls
-**WASD** to scroll, **Q/E** to zoom, **1/2/3** for speed. Every original key
-still works too.
+**WASD** to scroll, **Q** and **E** to zoom, **1-2-3** for game speed. Every
+original key still works too. Crisp **48px** colour mouse cursors replace
+the old blocky ones, and the stutter old games get on Windows 10 and 11 is
+gone.
 
 </td>
 <td valign="top">
 
-### 🛠️ Crashes fixed
-The camera no longer runs off the edge of the map at high resolutions, and
-**photo mode** no longer crashes on widescreen.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-### 🖱️ Sharper cursors
-Mouse pointers redrawn at **48 px** in colour, instead of the original
-blocky 32 px black-and-white.
-
-</td>
-<td valign="top">
-
-### ⚡ Smooth framerate
-**DDrawCompat** is installed and set up for you — it fixes the stutter old
-DirectDraw games get on Windows 10 and 11.
+### 🌍 Your language
+English, French, Italian, German, Spanish or Polish: your menus keep their
+own language and their own buttons.
 
 </td>
 </tr>
 <tr>
 <td valign="top">
 
-### 🔭 Zoom all the way out
-The furthest zoom level now works on wide screens too. The island sits in
-the middle, and the sea carries on past the edge of the map, shaded so you
-can see where your resort ends.
+### ⚡ Faster on every core
+Rendering is spread across your CPU's cores for **2x to 3x the frame rate**,
+so big screens stay smooth.
 
 </td>
 <td valign="top">
 
-### 🧭 A HUD that fits your screen
-The in-game toolbar, panels and text grow with your resolution: **1.25×** at
-1920×1080 and **1.75×** at 2560×1440. Prefer it smaller? Pick a size in the
-launcher.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-### 🧵 Multi-core rendering <sup>new in 1.3</sup>
-The game's software drawing now runs on several CPU cores, **2 to 3x faster
-at 1440p** (measured: 2.5x by day, 2.9x at night, 3.1x in the heat haze, at
-the widest zoom). Switch it off, or pick a thread count, in
-`BeachLifeRender.ini`, or untick it in the launcher.
-
-</td>
-<td valign="top">
-
-### 🏖️ A real launcher <sup>new in 1.3</sup>
-Install, pick your options, update and **PLAY** from one window, on Windows
-and (experimental) Linux. No installed game? It installs straight from your
-disc image.
+### 🛡️ Safe to install
+The launcher finds your game by itself and backs everything up first. One
+button puts your original game back: a **one-click undo**.
 
 </td>
 </tr>
