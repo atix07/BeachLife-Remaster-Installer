@@ -10,6 +10,8 @@ Run from the installer root (the folder this repo's `.git` lives in):
 
     scripts/        the toolchain, copied verbatim
     ble/            the forward-only script patches (installer/data/ble)
+    disc/           english.json, the manifest of a clean English install
+                    (paths, sizes and md5 sums only; no game data)
     screens/        the finished 1920x1080 TGAs
     islands/        scenarioscreen_lit.png and _faded.png, which
                     make_islands.py cuts the twelve island frames out of
@@ -45,6 +47,7 @@ PAYLOAD = "payload"
 SCRIPTS_SRC = "scripts"
 BLE_SRC = os.path.join("installer", "data", "ble")
 LICENCE_SRC = os.path.join("installer", "data", "wrapper", "LICENSE.txt")
+DISC_SRC = os.path.join("installer", "data", "disc", "english.json")
 
 ASSETS = "assets"
 SCREEN_SRC = os.path.join(ASSETS, "screens")
@@ -200,7 +203,7 @@ def main():
         die(f"{BLE_SRC} is empty -- run tools/make_ble_diffs.py first")
 
     missing = [p for p in (SCREEN_SRC, ISLAND_SRC, CONFIG_SRC, WRAPPER_DLL,
-                           LICENCE_SRC, RENDER_SRC) if not os.path.exists(p)]
+                           LICENCE_SRC, RENDER_SRC, DISC_SRC) if not os.path.exists(p)]
     missing += [os.path.join(ISLAND_SRC, n) for n in ISLAND_ART
                 if not os.path.isfile(os.path.join(ISLAND_SRC, n))]
     missing += [os.path.join(CONFIG_SRC, n) for n in CONFIG_FILES
@@ -224,6 +227,10 @@ def main():
     shutil.copy2(os.path.join(BLE_SRC, "index.json"),
                  os.path.join(PAYLOAD, "ble", "index.json"))
     print(f"  ble       {n} patches")
+
+    os.makedirs(os.path.join(PAYLOAD, "disc"), exist_ok=True)
+    shutil.copy2(DISC_SRC, os.path.join(PAYLOAD, "disc", "english.json"))
+    print("  disc      english.json")
 
     n = copy_tree_files(SCRIPTS_SRC, os.path.join(PAYLOAD, "scripts"),
                         ".py", SKIP_SCRIPTS)
