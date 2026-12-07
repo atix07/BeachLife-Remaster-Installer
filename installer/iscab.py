@@ -132,7 +132,7 @@ class Cabinet:
                 name = r.string(cd + r.u("<I", gd, "a group name"), "a group name")
                 first = r.u("<I", gd + 0x16, "a group's first file")
                 last = r.u("<I", gd + 0x1A, "a group's last file")
-                if last < first:
+                if last < first or last == 0xFFFFFFFF:   # an empty group
                     members = []
                 elif last >= len(files):
                     raise CabError("damaged cabinet header: "

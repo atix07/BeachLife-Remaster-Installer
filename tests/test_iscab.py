@@ -35,6 +35,22 @@ def test_groups_files_and_paths():
     assert c.groups["UK Comp"][0].offset == 0
 
 
+def test_an_empty_group_in_the_first_position():
+    hdr, _ = build_cabinet([("Empty", [])] + GROUPS)
+    c = Cabinet(hdr)
+    assert c.groups["Empty"] == []
+    assert [f.name for f in c.groups["UK Comp"]][:2] == ["text_uk.ble", "BLSprite.dat"]
+    assert c.groups["UK Uncomp"][0].path == "BeachLife.exe"
+
+
+def test_an_empty_group_in_the_middle():
+    hdr, _ = build_cabinet([GROUPS[0], ("Empty", []), GROUPS[1]])
+    c = Cabinet(hdr)
+    assert c.groups["Empty"] == []
+    assert [f.name for f in c.groups["UK Comp"]][:2] == ["text_uk.ble", "BLSprite.dat"]
+    assert c.groups["UK Uncomp"][0].path == "BeachLife.exe"
+
+
 def test_expand_gives_the_original_bytes_in_pieces():
     c, read = cab()
     pieces = list(c.expand(c.groups["UK Comp"][1], read))
