@@ -58,6 +58,16 @@ WRAPPER_DLL = os.path.join(ASSETS, "ddraw.dll")
 RENDER_SRC = os.path.join(ASSETS, "render")
 RENDER_FILES = ["BeachLifeRender.dll", "BeachLifeRender.ini"]
 
+FONT_SRC = os.path.join(ASSETS, "fonts")
+# Free stand-ins for the Windows fonts the font tools read from
+# %WINDIR%\Fonts. Key: the Windows file name. Value: the file in assets/fonts.
+FONT_STAND_INS = {
+    "arial.ttf": "LiberationSans-Regular.ttf",
+    "arialbd.ttf": "LiberationSans-Bold.ttf",
+    "tahomabd.ttf": "tahomabd.ttf",
+}
+FONT_EXTRAS = ["LICENSE-Liberation.txt", "COPYING.LIB-Wine.txt", "README.md"]
+
 ISLAND_ART = ["scenarioscreen_lit.png", "scenarioscreen_faded.png"]
 CONFIG_FILES = ["DDrawCompat-BeachLife.ini", "BeachLife.ini"]
 
@@ -135,6 +145,22 @@ def refresh_assets(game_dir):
     print("  refreshed config and ddraw.dll")
 
 
+def copy_fonts(payload_dir):
+    """payload/fonts/Fonts/<windows name> for each stand-in, plus the licences.
+
+    A Linux install points WINDIR at payload/fonts. Windows never reads them.
+    """
+    src_dir = os.path.join(ROOT, FONT_SRC)
+    out = os.path.join(payload_dir, "fonts")
+    os.makedirs(os.path.join(out, "Fonts"), exist_ok=True)
+    for win_name, src in FONT_STAND_INS.items():
+        shutil.copy2(os.path.join(src_dir, src),
+                     os.path.join(out, "Fonts", win_name))
+    for name in FONT_EXTRAS:
+        shutil.copy2(os.path.join(src_dir, name), os.path.join(out, name))
+    return len(FONT_STAND_INS)
+
+
 def require_fresh_render():
     """Refuse to bundle a BeachLifeRender.dll that no longer matches
     native/render (build_render_dll.py --check, hashes only)."""
@@ -208,6 +234,9 @@ def main():
                 if not os.path.isfile(os.path.join(ISLAND_SRC, n))]
     missing += [os.path.join(CONFIG_SRC, n) for n in CONFIG_FILES
                 if not os.path.isfile(os.path.join(CONFIG_SRC, n))]
+    missing += [os.path.join(FONT_SRC, n)
+                for n in [*FONT_STAND_INS.values(), *FONT_EXTRAS]
+                if not os.path.isfile(os.path.join(FONT_SRC, n))]
     missing += [os.path.join(RENDER_SRC, n) for n in RENDER_FILES
                 if not os.path.isfile(os.path.join(RENDER_SRC, n))]
     if missing:
@@ -267,6 +296,9 @@ def main():
         shutil.copy2(os.path.join(RENDER_SRC, name),
                      os.path.join(PAYLOAD, "render", name))
     print(f"  render    {len(RENDER_FILES)} files")
+
+    n = copy_fonts(PAYLOAD)
+    print(f"  fonts     {n} stand-ins + licences")
 
     total = sum(os.path.getsize(os.path.join(root, f))
                 for root, _, files in os.walk(PAYLOAD) for f in files)
