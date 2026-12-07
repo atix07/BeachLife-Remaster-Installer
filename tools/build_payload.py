@@ -48,6 +48,7 @@ SCRIPTS_SRC = "scripts"
 BLE_SRC = os.path.join("installer", "data", "ble")
 LICENCE_SRC = os.path.join("installer", "data", "wrapper", "LICENSE.txt")
 DISC_SRC = os.path.join("installer", "data", "disc", "english.json")
+WINE_SRC = os.path.join("installer", "data", "wine.json")
 
 ASSETS = "assets"
 SCREEN_SRC = os.path.join(ASSETS, "screens")
@@ -260,6 +261,8 @@ def main():
     os.makedirs(os.path.join(PAYLOAD, "disc"), exist_ok=True)
     shutil.copy2(DISC_SRC, os.path.join(PAYLOAD, "disc", "english.json"))
     print("  disc      english.json")
+    shutil.copy2(WINE_SRC, os.path.join(PAYLOAD, "wine.json"))
+    print("  wine      wine.json")
 
     n = copy_tree_files(SCRIPTS_SRC, os.path.join(PAYLOAD, "scripts"),
                         ".py", SKIP_SCRIPTS)
