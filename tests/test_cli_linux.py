@@ -109,11 +109,10 @@ def test_play_without_a_display_says_so(rig, capsys, monkeypatch):
 
 def test_play_without_wine_offers_the_download(rig, capsys, monkeypatch):
     rig.remaster()
-    monkeypatch.setattr(wine, "find_wine",
-                        lambda data, **kw: (None, "no Wine found"))
+    monkeypatch.setattr(wine, "find_wine", lambda data, **kw: (None, "none"))
     code, out = play(rig, capsys)
     assert code == 1
-    assert "no Wine found" in out
+    assert "No Wine found." in out
     assert "--get-wine" in out and "11.0" in out and "70 MB" in out
     assert "Wine 10.0 or newer from your distribution" in out
     assert rig.popen_calls == []

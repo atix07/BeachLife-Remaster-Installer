@@ -995,3 +995,73 @@ def test_the_blocked_small_screen_dock_carries_the_advice(make, views, linux):
     views[TARGET] = v
     win = make(TARGET)
     assert win.dock_state[1] == v.detail and win.dock_state[2] == "amber"
+
+
+# --- the real classify on a faked Linux (the final fix wave) ---------------------
+
+REAL_CLASSIFY = launcher_state.classify      # before any fixture replaces it
+
+
+@pytest.fixture
+def real_linux(tmp_path, platform, views, monkeypatch):
+    """The window on a faked Linux with the real `classify` and a
+    remastered (Wine target) game in tmp: no Wine unless a test gives one,
+    a 1920x1080 screen and no gamescope unless a test says otherwise."""
+    from installer import manifest, steps, wine
+    game = tmp_path / "game"
+    game.mkdir()
+    (game / "BeachLife.exe").write_bytes(b"MZ")
+    manifest.write(game, manifest.Manifest(
+        version=steps.REMASTER_VERSION, installed_at="now", source_md5="x",
+        edition="English",
+        options={"target": "wine", "resolution": "1920x1080"}))
+    platform.NAME = "linux"
+    platform.screen = (1920, 1080)
+    platform.screen_size = lambda: platform.screen
+    platform.game_running = lambda g, processes=None: False
+    platform.live_ini = lambda g: (Path(g) / "BeachLife.ini", None)
+    platform.gamescope = None
+    platform.found = (None, "none")
+    monkeypatch.setenv("DISPLAY", ":99")
+    monkeypatch.setattr(launcher_state.shutil, "which",
+                        lambda n: platform.gamescope)
+    monkeypatch.setattr(launch.shutil, "which", lambda n: platform.gamescope)
+    monkeypatch.setattr(wine, "find_wine", lambda data, **kw: platform.found)
+    monkeypatch.setattr(gui.launcher_state, "classify", REAL_CLASSIFY)
+    platform.game = game
+    return platform
+
+
+def test_no_wine_paints_one_sentence_through_the_real_classify(make, real_linux):
+    """I2: "no Wine found The launcher can…" was painted from explain's
+    lower-case words; the dock now reads two sentences."""
+    win = make(real_linux.game)
+    assert win.view.kind is Kind.BLOCKED
+    assert dock(win) == ("Wine is needed to play",
+                         "No Wine found. The launcher can download it for "
+                         "you (about 70 MB).")
+    assert main(win) == ("DOWNLOAD WINE", True)
+
+
+def test_too_old_a_wine_paints_a_sentence(make, real_linux):
+    real_linux.found = (None, "too-old:9.0")
+    win = make(real_linux.game)
+    assert dock(win)[1].startswith("Wine 9.0 is too old; 10.0 or newer is "
+                                   "needed. The launcher can download it")
+
+
+def test_play_finding_wine_gone_paints_a_sentence(make, real_linux, monkeypatch):
+    """I2: PLAY's own check (Wine removed since the folder was checked)
+    showed the raw lower-case words as the dock title."""
+    from installer import wine
+    real_linux.found = (wine.Wine(("wine",), (11, 0), "system"), None)
+    win = make(real_linux.game)
+    assert win.view.kind is Kind.READY
+    monkeypatch.setattr(launch, "start", lambda *a, **k: pytest.fail("started"))
+    real_linux.found = (None, "none")
+    win.play()
+    end = time.monotonic() + 5
+    while win.playing and time.monotonic() < end:
+        win.process_messages()
+        time.sleep(0.01)
+    assert dock(win)[0] == "No Wine found."

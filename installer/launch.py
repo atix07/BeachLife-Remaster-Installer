@@ -131,7 +131,7 @@ def check(game_dir, wine_probe=None, screen=_ASK):
     found, code = (wine_probe() if wine_probe is not None
                    else wine.find_wine(plat.data_dir()))
     if found is None:
-        return Blocked("no-wine", wine.explain(code) or
+        return Blocked("no-wine", sentence(wine.explain(code)) or
                        "Wine 10.0 or newer is needed to run the game.")
     size = plat.screen_size() if screen is _ASK else screen
     gamescope = None

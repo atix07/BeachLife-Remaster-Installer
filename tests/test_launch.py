@@ -74,11 +74,25 @@ def test_no_display(rig, monkeypatch):
 
 def test_no_wine(rig):
     rig.remaster()
-    rig.found, rig.reason = None, "no Wine found"
+    rig.found, rig.reason = None, "none"
     b = launch.check(rig.game)
-    assert b.code == "no-wine" and b.detail == "no Wine found"
+    assert b.code == "no-wine" and b.detail == "No Wine found."
+    rig.reason = "too-old:9.0"
+    assert launch.check(rig.game).detail == (
+        "Wine 9.0 is too old; 10.0 or newer is needed.")
     rig.reason = ""
     assert "Wine 10.0 or newer" in launch.check(rig.game).detail
+
+
+@pytest.mark.parametrize("text,want", [
+    ("no Wine found", "No Wine found."),
+    ("could not create the Wine prefix (exit 1):", "Could not create the Wine "
+     "prefix (exit 1)."),
+    ("Already a sentence.", "Already a sentence."),
+    ("/w does not run", "/w does not run."),
+    ("", ""), (None, "")])
+def test_sentence(text, want):
+    assert launch.sentence(text) == want
 
 
 def test_a_given_probe_and_screen_replace_the_lookups(rig, monkeypatch):
