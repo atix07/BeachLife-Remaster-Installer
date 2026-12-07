@@ -493,3 +493,13 @@ def test_word_spacing_ratio(built):
         r = new.measure(line) / old.measure(line)
         assert f * 0.8 <= r <= f * 1.25, (t, r)
         print(f"tier {t}: GuiFont8 line width ratio {r:.2f}")
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_font_current_survives_a_failed_removal(game_copy, monkeypatch, stale):
+    import fs_retry
+    f = game_copy / "Data/Fonts/GuiFont8bx15.tiff"
+    if stale:
+        f.write_bytes(f.read_bytes()[:-1])
+    monkeypatch.setattr(fs_retry, "remove_tree", lambda *a, **k: False)
+    assert M.font_current(str(game_copy), "GuiFont8b", "15") is (not stale)

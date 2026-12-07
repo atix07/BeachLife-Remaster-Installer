@@ -272,3 +272,17 @@ def test_check_sees_a_stale_scanner_copy_with_a_warm_cache(live, tmp_path):
             fh.write(bytes([b[0] ^ 1]))
         ar = B.Archive(str(hdr), str(dat))
         assert hud_sprites.stale_copies(ar, ["scanner1"], tier, render) == ["scanner1"]
+
+
+def test_clear_cache_goes_through_remove_tree(fake_maps, monkeypatch):
+    import fs_retry
+    tmp, _ = fake_maps
+    m = tmp / "scenario1.biz"
+    m.write_bytes(b"abc" * 100)
+    _reduce(m)
+    seen = []
+    real = fs_retry.remove_tree
+    monkeypatch.setattr(fs_retry, "remove_tree",
+                        lambda p, *a, **k: seen.append(str(p)) or real(p, *a, **k))
+    radar_art.clear_cache()
+    assert seen == [str(radar_art.CACHE_DIR)]

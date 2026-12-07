@@ -29,9 +29,9 @@ import functools
 import hashlib
 import io
 import os
-import shutil
 import tempfile
 
+import fs_retry
 import hud_tier
 
 STOCK_PX = 128
@@ -127,7 +127,7 @@ def clear_cache():
                 size += os.path.getsize(os.path.join(root, f))
             except OSError:
                 pass
-    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    fs_retry.remove_tree(CACHE_DIR)
     return size
 
 

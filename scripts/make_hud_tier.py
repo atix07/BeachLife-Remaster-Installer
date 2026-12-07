@@ -25,6 +25,7 @@ import tempfile
 import sys
 
 import blsprite as B
+import fs_retry
 import gui_parse
 import hud_sprites
 import hud_tier as T
@@ -219,12 +220,18 @@ def font_current(game_dir, src, tier):
     live = font_files(p, new)
     if not all(os.path.isfile(x) for x in live):
         return False
-    with tempfile.TemporaryDirectory() as tmp:
+    tmp = tempfile.mkdtemp()
+    try:
         make_font(game_dir, src, tier, outdir=tmp)
         for x in live:
-            if open(x, "rb").read() != open(os.path.join(tmp, os.path.basename(x)), "rb").read():
-                return False
-    return True
+            with open(x, "rb") as a, open(os.path.join(tmp, os.path.basename(x)), "rb") as b:
+                if a.read() != b.read():
+                    return False
+        return True
+    finally:
+        # An antivirus can hold a just-written file; if the folder will not go,
+        # leave the few KB rather than fail the comparison or the install.
+        fs_retry.remove_tree(tmp)
 
 
 def build(game_dir, tier, dry_run=False, force=False):
