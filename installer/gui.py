@@ -1262,8 +1262,9 @@ class LauncherWindow:
                 # with (after an Apply, that is what was applied).
                 self._preselect_made(view.made)
                 self._shortcut_on_start()
-            if log and view.report is not None:
-                for message in view.report.messages:
+            if log:
+                for message in ((view.report.messages if view.report
+                                 is not None else []) + list(view.log)):
                     self._append_log(message)
         else:
             self.disc_view = view

@@ -143,7 +143,12 @@ def test_unreadable_manifest(rig):
     path.write_text("{")
     v = ls.classify(rig.game)
     assert v.kind is ls.Kind.REFUSED
-    assert "could not be read" in v.title
+    # a plain title and the way out; the raw path and JSON error for Details
+    assert v.title == "This folder's remaster record is damaged."
+    assert v.detail == ("In Game files, use Uninstall remaster, then install "
+                        "again.")
+    assert len(v.log) == 1 and "could not be read" in v.log[0]
+    assert str(path) in v.log[0]
     assert v.action == "choose-folder"
 
 

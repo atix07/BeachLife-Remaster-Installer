@@ -34,6 +34,7 @@ class View:
     made: "manifest.Manifest | None" = None
     blocked: "launch.Blocked | None" = None
     facts: dict = field(default_factory=dict)
+    log: list = field(default_factory=list)   # raw lines for Details
 
 
 @dataclass
@@ -80,6 +81,7 @@ VERSION_PARTS = 4
 # The way out for a remaster this launcher cannot read: Uninstall puts the
 # original back from the backup, then an install starts clean.
 WAY_OUT = "In Game files, use Uninstall remaster, then install again."
+DAMAGED = "This folder's remaster record is damaged."
 
 
 def _version(text) -> tuple | None:
@@ -120,7 +122,10 @@ def _classify(game_dir) -> View:
     try:
         made = manifest.read(game_dir)
     except manifest.ManifestError as exc:
-        return _refused(str(exc))
+        # A player-facing title and the way out; the path and the JSON
+        # error go to Details.
+        return View(Kind.REFUSED, DAMAGED, WAY_OUT, "choose-folder",
+                    log=[str(exc)])
 
     if made is not None:
         have, mine = _version(made.version), _version(steps.REMASTER_VERSION)

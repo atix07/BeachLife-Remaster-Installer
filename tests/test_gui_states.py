@@ -334,6 +334,21 @@ def test_refused_folder_offers_another(make, views, monkeypatch):
     assert asked
 
 
+def test_a_damaged_remaster_record_says_so_plainly(make, views):
+    """M10: a plain title and the way out; the raw path and JSON error only
+    in Details."""
+    raw = rf"{FOUND}\.remaster\manifest.json could not be read: Expecting ..."
+    views[FOUND] = View(Kind.REFUSED, launcher_state.DAMAGED,
+                        launcher_state.WAY_OUT, "choose-folder", log=[raw])
+    win = make(FOUND)
+    assert dock(win) == ("This folder's remaster record is damaged.",
+                         "In Game files, use Uninstall remaster, then install "
+                         "again.")
+    assert main(win) == ("CHOOSE ANOTHER FOLDER", True)
+    assert raw in win.log_lines
+    assert "could not be read" not in "".join(dock(win))
+
+
 def test_blocked_greys_the_button(make, views):
     views[TARGET] = blocked()
     win = make(TARGET)
