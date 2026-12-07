@@ -58,8 +58,16 @@ def test_gui_does_not_build_the_step_list(name):
 
 
 def test_gui_delegates_to_the_runner(source):
-    for expected in ("runner.install", "runner.restore", "preflight.check"):
+    for expected in ("runner.install", "runner.restore"):
         assert expected in source, f"the GUI should go through {expected}"
+
+
+def test_gui_reads_the_folder_through_launcher_state(source):
+    """The folder's state comes from launcher_state.classify (preflight plus
+    the manifest), never from the window's own reading of the folder."""
+    for expected in ("launcher_state.classify", "launcher_state.check_disc"):
+        assert expected in source, f"the GUI should go through {expected}"
+    assert "preflight.check" not in source
 
 
 def test_gui_never_touches_widgets_from_the_worker_thread(source, tree):

@@ -201,6 +201,58 @@ def frosted(img: Image.Image, box, radius: int, *, blur=14,
     return out
 
 
+ICONS = ("folder", "disc")
+
+
+def icon(name: str, size: int) -> Image.Image:
+    """The first-start tiles' icons (mockups 1 and 2 use the folder and disc
+    emoji, which Tk cannot draw in colour): an amber folder or a pale
+    lavender disc, RGBA, `size` square, drawn at 4x and reduced."""
+    if name not in ICONS:
+        raise ValueError(f"icon must be one of {ICONS}, not {name!r}")
+    size = max(4, int(size))
+    key = ("icon", name, size)
+    if key in _cache:
+        return _cache[key]
+    k = 4
+    s = size * k
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+
+    def box(x0, y0, x1, y1):
+        return (round(x0 * s), round(y0 * s), round(x1 * s), round(y1 * s))
+
+    if name == "folder":
+        r = round(0.07 * s)
+        # the back, with its tab, darker; the front flap lighter, a gradient
+        d.rounded_rectangle(box(0.04, 0.14, 0.44, 0.34), radius=r,
+                            fill=(232, 160, 48, 255))
+        d.rounded_rectangle(box(0.04, 0.22, 0.96, 0.86), radius=r,
+                            fill=(232, 160, 48, 255))
+        front = Image.new("L", (s, s), 0)
+        ImageDraw.Draw(front).rounded_rectangle(box(0.04, 0.33, 0.96, 0.88),
+                                                radius=r, fill=255)
+        top, bottom = (255, 214, 102), (250, 186, 58)
+        ramp = Image.linear_gradient("L").resize((s, s))
+        flap = Image.composite(Image.new("RGB", (s, s), bottom),
+                               Image.new("RGB", (s, s), top), ramp)
+        img.paste(flap, (0, 0), front)
+    else:
+        d.ellipse(box(0.05, 0.05, 0.95, 0.95), fill=(214, 204, 236, 255),
+                  outline=(176, 162, 210, 255), width=max(1, round(0.025 * s)))
+        # two pale sheens across the surface, as the emoji's light
+        sheen = Image.new("L", (s, s), 0)
+        sd = ImageDraw.Draw(sheen)
+        sd.pieslice(box(0.07, 0.07, 0.93, 0.93), 200, 250, fill=150)
+        sd.pieslice(box(0.07, 0.07, 0.93, 0.93), 20, 70, fill=110)
+        img.paste(Image.new("RGB", (s, s), (250, 248, 255)), (0, 0), sheen)
+        d.ellipse(box(0.33, 0.33, 0.67, 0.67), fill=(196, 184, 226, 255))
+        d.ellipse(box(0.40, 0.40, 0.60, 0.60), fill=(150, 136, 190, 255))
+        d.ellipse(box(0.43, 0.43, 0.57, 0.57), fill=(255, 255, 255, 255))
+    _cache[key] = img.reduce(k)
+    return _cache[key]
+
+
 def loading_scene(k: int, size, dirs=None, tga_dirs=None) -> Image.Image:
     """Installing backdrop `k` (0-5) at `size`, RGB: the full-colour
     `loading_<k+1>.jpg` from the launcher art, else the payload's 256-colour

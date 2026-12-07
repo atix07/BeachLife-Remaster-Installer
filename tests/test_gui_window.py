@@ -7,12 +7,14 @@ Skipped where Tk cannot open a display.
 """
 import sys
 import time
+import types
 
 import pytest
 
 tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
 from installer import gui, preflight, steps
+from installer.launcher_state import Kind, View
 from installer.platforms import windows
 from installer import gui_widgets as W
 
@@ -23,14 +25,39 @@ def root(tk_root):
 
 
 @pytest.fixture
-def make(root, monkeypatch):
-    monkeypatch.setattr(gui.finder, "find_game_dirs", lambda: [])
+def platform(monkeypatch, tmp_path):
+    """The platform layer with no game to find and the launcher's settings
+    in tmp: no test reads or writes the real settings file."""
+    real = gui.platforms.current()
+    fake = types.SimpleNamespace(**{n: getattr(real, n) for n in real.INTERFACE})
+    fake.found = None
+    fake.find_game = lambda: fake.found
+    fake.data_dir = lambda: tmp_path / "launcher-data"
+    monkeypatch.setattr(gui.platforms, "current", lambda: fake)
+    return fake
+
+
+def settle(win, timeout=5.0):
+    """Until the worker's classify has come back and been drawn."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        win.process_messages()
+        if not win.refreshing:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+@pytest.fixture
+def make(root, platform):
     tops = []
 
     def build(initial_dir):
         top = tk.Toplevel(root)
         tops.append(top)
-        return gui.LauncherWindow(top, str(initial_dir))
+        w = gui.LauncherWindow(top, str(initial_dir))
+        assert settle(w)
+        return w
     yield build
     for top in tops:
         if top.winfo_exists():
@@ -47,6 +74,11 @@ def ok_report(game):
                             messages=["Ready to install: English edition."])
 
 
+def original(game):
+    return View(Kind.ORIGINAL, "Not remastered yet", "", "install-remaster",
+                report=ok_report(game))
+
+
 def pump(win, until, timeout=3.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -59,9 +91,10 @@ def pump(win, until, timeout=3.0):
 
 @pytest.fixture
 def ready(make, tmp_path, monkeypatch):
-    """A window whose folder preflight accepts, with the runner recorded."""
+    """A window on an original game, with the runner recorded."""
     seen = {}
-    monkeypatch.setattr(gui.preflight, "check", lambda game, *a, **k: ok_report(game))
+    monkeypatch.setattr(gui.launcher_state, "classify",
+                        lambda game: original(game))
     monkeypatch.setattr(gui.backup, "exists", lambda game: False)
 
     def install(game, payload, options, log, progress):
@@ -222,7 +255,7 @@ def test_keyboard_moves_focus_through_the_frame(win):
     win.set_main("PLAY", lambda: None)
     assert win.focused is win.named["main"]
     seen = set()
-    for _ in range(4):
+    for _ in range(len(win.focusables)):
         win.move_focus(+1)
         seen.add(win.focused)
     assert {win.named[n] for n in ("Options", "Game files", "About", "main")} <= seen
@@ -342,47 +375,13 @@ def test_a_failing_message_does_not_stop_the_loop(win, monkeypatch):
     assert win._after is not None
 
 
-# --- the folder, the dock's readout (provisional until Task 9) ------------------
+# --- the window's placement and the folder it opens on ---------------------------
+# (the dock's readout for each state: tests/test_gui_states.py)
 
-def test_a_refused_folder_offers_another(win, monkeypatch):
-    def boom(*a, **k):
-        pytest.fail("install must not run on a refused folder")
-    monkeypatch.setattr(gui.runner, "install", boom)
-    main = win.named["main"]
-    assert win.canvas.itemcget(main.text_id, "text") == "CHOOSE ANOTHER FOLDER"
-    win.install()
-    win.root.update()
-    assert win.screen == "home" and not win.busy
-    assert win.canvas.itemcget(win.dock_title_id, "text")
-
-
-def test_no_folder_greys_install(make, monkeypatch):
-    w = make("")
-    main = w.named["main"]
-    assert win_text(w, main) == "INSTALL" and not main.enabled
-    assert w.canvas.itemcget(w.dock_title_id, "text") == "Where is your Beach Life?"
-
-
-def win_text(win, widget):
-    return win.canvas.itemcget(widget.text_id, "text")
-
-
-def test_long_folder_is_shortened_in_the_dock(ready):
-    win, _ = ready
-    win.dir_var.set(r"C:\Program Files (x86)\Deep Red Games\Some Very Long "
-                    r"Folder Name Indeed\And Another One\Beach Life")
-    win.run_preflight(quiet=True)
-    detail = win.canvas.itemcget(win.dock_detail_id, "text")
-    assert detail.endswith("Beach Life")
-    x0, y0, x1, y1 = win.canvas.bbox(win.dock_detail_id)
-    assert x1 < win.named["main"].box[0]
-
-
-def test_window_is_placed_inside_the_work_area(root, monkeypatch):
+def test_window_is_placed_inside_the_work_area(root, platform, monkeypatch):
     """At 150 % the window is nearly the screen's height; it must be centred
     in the work area, not left where Windows cascades it, under the taskbar
     (v1.2 final review, 11)."""
-    monkeypatch.setattr(gui.finder, "find_game_dirs", lambda: [])
     monkeypatch.setattr(gui, "work_area", lambda r: (0, 0, 1920, 1032))
     top = tk.Toplevel(root)
     try:
@@ -397,8 +396,8 @@ def test_window_is_placed_inside_the_work_area(root, monkeypatch):
         top.destroy()
 
 
-def test_found_folder_prefills(root, tmp_path, monkeypatch):
-    monkeypatch.setattr(gui.finder, "find_game_dirs", lambda: [tmp_path])
+def test_found_folder_prefills(root, platform, tmp_path):
+    platform.found = tmp_path
     top = tk.Toplevel(root)
     try:
         w = gui.LauncherWindow(top, "")
@@ -413,10 +412,10 @@ def test_the_title_names_the_remaster(win):
 
 def test_hud_preselects_from_the_ini(win, tmp_path):
     (tmp_path / "BeachLife.ini").write_bytes(b"[Video]\r\nHudScale=1\r\n")
-    win.run_preflight()
+    win.set_folder(tmp_path)
     assert win.hud_scale_var.get() == "Classic (1x)"
     (tmp_path / "BeachLife.ini").write_bytes(b"[Video]\r\n")
-    win.run_preflight()
+    win.set_folder(tmp_path)
     assert win.hud_scale_var.get() == "Auto"
 
 
@@ -424,21 +423,22 @@ def test_multicore_preselects_from_the_folder(win, tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(steps, "read_multicore",
                         lambda game: calls.append(game) or False)
-    win.run_preflight()
+    win.set_folder(tmp_path)
     assert win.multicore_var.get() is False
     assert [str(c) for c in calls] == [str(tmp_path)]
     monkeypatch.setattr(steps, "read_multicore", lambda game: True)
-    win.run_preflight()
+    win.set_folder(tmp_path)
     assert win.multicore_var.get() is True
     # a quiet re-check keeps what the player picked
     win.multicore_var.set(False)
-    win.run_preflight(quiet=True)
+    win.refresh()
+    assert settle(win)
     assert win.multicore_var.get() is False
 
 
 def test_scaling_preselects_from_the_ddraw_ini(win, tmp_path):
     (tmp_path / "DDrawCompat-BeachLife.ini").write_bytes(b"DisplayFilter = integer\r\n")
-    win.run_preflight()
+    win.set_folder(tmp_path)
     assert win.display_filter_var.get() == "Pixel-perfect"
 
 

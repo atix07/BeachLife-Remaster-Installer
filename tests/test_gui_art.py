@@ -198,3 +198,18 @@ def test_the_committed_launcher_art():
     img = gui_art.scene((1120, 630), "big", dirs=[LAUNCHER])
     assert img.size == (1120, 630)
     assert not _same(img, gui_art.gradient((1120, 630)))
+
+
+def test_the_tile_icons():
+    """The first-start tiles' folder and disc, drawn (Tk has no colour
+    emoji): RGBA at the asked size, opaque in the middle, clear in a
+    corner, amber and lavender."""
+    for name, hue in (("folder", (250, 190, 60)), ("disc", (214, 204, 236))):
+        img = gui_art.icon(name, 36)
+        assert img.mode == "RGBA" and img.size == (36, 36)
+        assert img.getpixel((0, 0))[3] == 0
+        r, g, b, a = img.getpixel((10, 20) if name == "folder" else (9, 18))
+        assert a == 255
+        assert max(abs(c - h) for c, h in zip((r, g, b), hue)) < 60
+    with pytest.raises(ValueError):
+        gui_art.icon("cd", 36)

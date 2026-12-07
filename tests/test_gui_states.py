@@ -1,0 +1,553 @@
+"""The launcher window's states (Task 9): the dock for every `Kind`, the
+first-start tiles (mockups 1 and 2), the settings file, restart as
+administrator, and the command line.
+
+`launcher_state.classify` and `check_disc` are monkeypatched to return a
+`View`, and the platform is a stand-in (its data folder in tmp), so no test
+reads or writes the real settings file. Skipped where Tk cannot open a
+display.
+"""
+import threading
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
+
+from installer import gui, launch, launcher_state, preflight
+from installer import gui_widgets as W
+from installer.launcher_state import Kind, Settings, View
+
+FOUND = r"C:\Program Files (x86)\Eidos Interactive\Beach Life"
+TARGET = r"C:\Games\Beach Life"
+ISO = r"D:\Downloads\Beachlife.iso"
+
+ORIGINAL_DETAIL = ("Your original files are backed up first, and one click "
+                   "puts them back.")
+DISC_DETAIL = ("The game is unpacked from your disc image and checked file by "
+               "file, then remastered.")
+NOT_FOUND = ("No Beach Life found on this PC. Point the launcher at the "
+             "folder that holds BeachLife.exe.")
+DISC_COPY = ("Pick your Beach Life .iso file or the disc drive. The launcher "
+             "unpacks the game and remasters it in one go.")
+
+
+# --- views -------------------------------------------------------------------
+
+def no_game():
+    return View(Kind.NO_GAME, "Where is your Beach Life?", "", "none")
+
+
+def original(game=FOUND, message="Beach Life v1.1, original and unmodified."):
+    report = preflight.Report(state=preflight.State.FRESH, game_dir=game,
+                              messages=[message])
+    return View(Kind.ORIGINAL, "Not remastered yet", ORIGINAL_DETAIL,
+                "install-remaster", report=report)
+
+
+def made(version):
+    return types.SimpleNamespace(version=version, options={},
+                                 edition="English")
+
+
+def ready(game=TARGET):
+    return View(Kind.READY, "Ready to play",
+                f"Remaster 1.2 · Game v1.1 English · 1920x1080 · {game}",
+                "play", made=made("1.2"))
+
+
+def outdated():
+    return View(Kind.OUTDATED, "Remaster 1.1 installed; this launcher has 1.2",
+                "", "update", made=made("1.1"))
+
+
+def refused(title, action, game=FOUND):
+    report = preflight.Report(state=preflight.State.NOT_WRITABLE, game_dir=game,
+                              messages=[title])
+    return View(Kind.REFUSED, title, "", action, report=report)
+
+
+def blocked():
+    b = launch.Blocked("running", "Beach Life is already running.")
+    return View(Kind.BLOCKED, b.detail, "", "none", made=made("1.2"), blocked=b)
+
+
+def disc_ready(target=TARGET):
+    return View(Kind.DISC_READY, "Ready to install", DISC_DETAIL, "install",
+                facts={"disc": "Beach Life, English disc", "needs_gb": 1.2,
+                       "target": str(target)})
+
+
+# --- fixtures ------------------------------------------------------------------
+
+@pytest.fixture
+def platform(monkeypatch, tmp_path):
+    """The platform layer, with the search, the default folder, the data
+    folder and the elevation stubbed."""
+    real = gui.platforms.current()
+    fake = types.SimpleNamespace(**{n: getattr(real, n) for n in real.INTERFACE})
+    fake.found = None
+    fake.find_game = lambda: fake.found
+    fake.default_game_dir = lambda: Path(TARGET)
+    fake.data = tmp_path / "data"
+    fake.data_dir = lambda: fake.data
+    fake.can_elevate = lambda: True
+    fake.restarts, fake.allow = [], True
+
+    def restart(argv):
+        fake.restarts.append(list(argv))
+        return fake.allow
+    fake.restart_elevated = restart
+    monkeypatch.setattr(gui.platforms, "current", lambda: fake)
+    return fake
+
+
+class Views(dict):
+    """folder -> View for the stand-in classify; NO_GAME for anything else."""
+    calls: list
+    discs: list
+
+
+@pytest.fixture
+def views(monkeypatch):
+    table = Views()
+    table.calls, table.discs = [], []
+    table.disc_view = None
+
+    def classify(game_dir):
+        table.calls.append((game_dir, threading.current_thread()))
+        key = None if game_dir is None else str(game_dir)
+        return table.get(key) or no_game()
+
+    def check_disc(disc_path, target_dir, payload_dir):
+        table.discs.append((str(disc_path), str(target_dir),
+                            threading.current_thread()))
+        return table.disc_view or disc_ready(target_dir)
+    monkeypatch.setattr(gui.launcher_state, "classify", classify)
+    monkeypatch.setattr(gui.launcher_state, "check_disc", check_disc)
+    return table
+
+
+def settle(win, timeout=5.0):
+    """Until the worker's checks have come back and been drawn."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        win.process_messages()
+        if not win.refreshing:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+@pytest.fixture
+def make(tk_root, platform, views):
+    tops = []
+
+    def build(initial_dir=""):
+        top = tk.Toplevel(tk_root)
+        tops.append(top)
+        w = gui.LauncherWindow(top, str(initial_dir))
+        assert settle(w)
+        return w
+    yield build
+    for top in tops:
+        if top.winfo_exists():
+            top.destroy()
+
+
+def dock(win):
+    c = win.canvas
+    return (c.itemcget(win.dock_title_id, "text"),
+            c.itemcget(win.dock_detail_id, "text"))
+
+
+def main(win):
+    m = win.named["main"]
+    return m.label, m.enabled
+
+
+def tile_text(win, which):
+    """The tile's text items joined in the order they were drawn."""
+    c = win.canvas
+    return "".join(c.itemcget(i, "text")
+                   for i in c.find_withtag(f"tile-{which}")
+                   if c.type(i) == "text")
+
+
+def label(win, name):
+    return win.named[name].label
+
+
+# --- one test per Kind ------------------------------------------------------------
+
+def test_no_game_greys_install_on_the_tiles(make):
+    win = make("")
+    assert dock(win)[0] == "Where is your Beach Life?"
+    assert main(win) == ("INSTALL", False)
+    assert win.dock_dot.colour == W.DOTS["grey"]
+    assert win.tiles_shown and win.logo == "none"
+    assert win.selected_tile is None
+
+
+def test_original_fills_the_left_tile(make, views):
+    views[FOUND] = original()
+    win = make(FOUND)
+    assert dock(win) == ("Not remastered yet", ORIGINAL_DETAIL)
+    assert main(win) == ("INSTALL REMASTER", True)
+    assert win.dock_dot.colour == W.AMBER
+    assert win.tiles_shown and win.selected_tile == "folder"
+
+
+def test_disc_ready_fills_the_right_tile(make, views, monkeypatch):
+    win = make("")
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    win.named["disc-choose"].invoke()
+    assert settle(win)
+    assert dock(win) == ("Ready to install", DISC_DETAIL)
+    assert main(win) == ("INSTALL", True)
+    assert win.dock_dot.colour == W.AMBER
+    assert win.tiles_shown and win.selected_tile == "disc"
+
+
+def test_ready_shows_the_big_logo_and_play(make, views):
+    views[TARGET] = ready()
+    win = make(TARGET)
+    title, detail = dock(win)
+    assert title == "Ready to play"
+    assert detail.startswith("Remaster 1.2 · Game v1.1 English · 1920x1080")
+    assert detail.endswith("Beach Life")
+    assert main(win) == ("PLAY", True)
+    assert win.dock_dot.colour == W.GREEN
+    assert not win.tiles_shown and win.logo == "big"
+    assert not [n for n in win.named if n.startswith(("folder-", "disc-"))]
+
+
+def test_outdated_offers_update_and_play_the_old_one(make, views, monkeypatch):
+    views[TARGET] = outdated()
+    win = make(TARGET)
+    assert dock(win)[0] == "Remaster 1.1 installed; this launcher has 1.2"
+    assert main(win) == ("UPDATE", True)
+    assert win.dock_dot.colour == W.AMBER
+    assert not win.tiles_shown
+    link = win.named["play-old"]
+    assert link.label == "Play 1.1" and link.kind == "link"
+    assert link.box[2] < win.named["main"].box[0]
+    played = []
+    monkeypatch.setattr(gui, "launch_as_player",
+                        lambda exe, cwd: played.append(cwd))
+    link.invoke()
+    assert played == [Path(TARGET)]
+
+
+def test_refused_unwritable_offers_restart_as_administrator(make, views,
+                                                            platform):
+    views[FOUND] = refused("The launcher cannot write to this folder.",
+                           "restart-elevated")
+    win = make(FOUND)
+    assert dock(win)[0] == "The launcher cannot write to this folder."
+    assert main(win) == ("RESTART AS ADMINISTRATOR", True)
+    assert win.dock_dot.colour == W.AMBER
+    win.named["main"].invoke()
+    assert platform.restarts == [["-m", "installer.gui", "--window",
+                                  "--game-dir", FOUND]]
+    assert not win.root.winfo_exists()
+
+
+def test_restart_when_frozen_passes_only_the_window_args(make, views, platform,
+                                                         monkeypatch):
+    views[FOUND] = refused("Cannot write here.", "restart-elevated")
+    win = make(FOUND)
+    monkeypatch.setattr(gui.sys, "frozen", True, raising=False)
+    win.named["main"].invoke()
+    assert platform.restarts == [["--window", "--game-dir", FOUND]]
+
+
+def test_restart_refused_by_windows_says_so(make, views, platform):
+    views[FOUND] = refused("Cannot write here.", "restart-elevated")
+    platform.allow = False
+    win = make(FOUND)
+    win.named["main"].invoke()
+    assert win.root.winfo_exists()
+    assert dock(win)[1] == ("Windows did not allow it. Run the launcher as "
+                            "administrator yourself.")
+
+
+def test_refused_folder_offers_another(make, views, monkeypatch):
+    views[FOUND] = refused("This Beach Life is not the version the remaster "
+                           "supports.", "choose-folder")
+    win = make(FOUND)
+    assert dock(win)[0].startswith("This Beach Life is not the version")
+    assert main(win) == ("CHOOSE ANOTHER FOLDER", True)
+    assert win.dock_dot.colour == W.AMBER
+    asked = []
+    monkeypatch.setattr(gui.filedialog, "askdirectory",
+                        lambda **k: asked.append(k) or "")
+    win.named["main"].invoke()
+    assert asked
+
+
+def test_blocked_greys_the_button(make, views):
+    views[TARGET] = blocked()
+    win = make(TARGET)
+    assert dock(win)[0] == "Beach Life is already running."
+    label_, enabled = main(win)
+    assert not enabled
+    assert win.dock_dot.colour == W.AMBER
+    assert not win.tiles_shown
+
+
+# --- the tiles' copy (mockups 1 and 2) ---------------------------------------------
+
+def test_the_left_tile_when_the_game_is_found(make, views, platform):
+    platform.found = Path(FOUND)
+    views[FOUND] = original()
+    win = make("")
+    text = tile_text(win, "folder")
+    assert text.startswith("The game is installed")
+    assert "✓ Found it: " + FOUND in text
+    assert text.endswith("Beach Life v1.1, original and unmodified.")
+    assert label(win, "folder-choose") == "Choose another folder…"
+
+
+def test_the_left_tile_when_nothing_is_found(make):
+    win = make("")
+    assert tile_text(win, "folder") == "The game is installed" + NOT_FOUND
+    assert label(win, "folder-choose") == "Choose game folder…"
+
+
+def test_the_right_tile_before_a_choice(make):
+    win = make("")
+    assert tile_text(win, "disc") == "Install from a disc image" + DISC_COPY
+    assert label(win, "disc-choose") == "Choose disc image…"
+    assert "disc-target" not in win.named
+
+
+def test_the_right_tile_after_a_choice(make, views, monkeypatch):
+    win = make("")
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    win.named["disc-choose"].invoke()
+    assert settle(win)
+    text = tile_text(win, "disc")
+    assert "✓ Beachlife.iso · Beach Life, English disc" in text
+    assert "Install to: " + TARGET + " · needs 1.2 GB" in text
+    assert label(win, "disc-target") == "Change folder…"
+    assert label(win, "disc-choose") == "Other image…"
+    # the disc is checked off the Tk thread, against the default folder
+    (disc, target, thread), = views.discs
+    assert (disc, target) == (ISO, TARGET)
+    assert thread is not threading.main_thread()
+
+
+def test_change_folder_moves_the_disc_target(make, views, monkeypatch):
+    win = make("")
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    win.named["disc-choose"].invoke()
+    assert settle(win)
+    monkeypatch.setattr(gui.filedialog, "askdirectory",
+                        lambda **k: r"E:\Games\Beach Life")
+    win.named["disc-target"].invoke()
+    assert settle(win)
+    assert "Install to: E:\\Games\\Beach Life · needs 1.2 GB" in tile_text(
+        win, "disc")
+    assert win.disc_target == r"E:\Games\Beach Life"
+
+
+def test_a_refused_disc_says_why_and_greys_install(make, views, monkeypatch):
+    views.disc_view = View(Kind.REFUSED, "This is not the Beach Life disc.",
+                           "", "choose-folder")
+    win = make("")
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    win.named["disc-choose"].invoke()
+    assert settle(win)
+    assert dock(win)[0] == "This is not the Beach Life disc."
+    assert main(win) == ("INSTALL", False)
+    assert "This is not the Beach Life disc." in tile_text(win, "disc")
+    assert label(win, "disc-choose") == "Other image…"
+
+
+def test_choosing_a_folder_after_a_disc_goes_back_to_the_folder(
+        make, views, monkeypatch, tmp_path):
+    game = tmp_path / "game"
+    game.mkdir()
+    views[str(game)] = original(str(game))
+    win = make("")
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    win.named["disc-choose"].invoke()
+    assert settle(win)
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **k: str(game))
+    win.named["folder-choose"].invoke()
+    assert settle(win)
+    assert dock(win)[0] == "Not remastered yet"
+    assert win.selected_tile == "folder"
+
+
+# --- the settings file ---------------------------------------------------------------
+
+def test_the_chosen_folder_is_saved_and_reopened(make, views, platform,
+                                                 monkeypatch, tmp_path):
+    game = tmp_path / "game"
+    game.mkdir()
+    views[str(game)] = original(str(game))
+    win = make("")
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **k: str(game))
+    win.named["folder-choose"].invoke()
+    assert settle(win)
+    saved = launcher_state.load_settings(platform.data)
+    assert Path(saved.game_dir) == game
+    again = make("")
+    assert Path(again.dir_var.get()) == game
+    assert dock(again)[0] == "Not remastered yet"
+
+
+def test_a_saved_folder_that_is_gone_opens_on_the_search(make, views, platform,
+                                                         tmp_path):
+    launcher_state.save_settings(
+        platform.data, Settings(game_dir=str(tmp_path / "unplugged drive")))
+    platform.found = Path(FOUND)
+    views[FOUND] = original()
+    win = make("")
+    assert win.dir_var.get() == FOUND
+    assert win.tiles_shown and win.selected_tile == "folder"
+    assert "✓ Found it: " in tile_text(win, "folder")
+
+
+def test_an_unreadable_settings_file_opens_on_the_tiles(make, platform):
+    platform.data.mkdir(parents=True)
+    (platform.data / launcher_state.SETTINGS_NAME).write_bytes(b"\xff{not json")
+    win = make("")
+    assert win.tiles_shown
+    assert dock(win)[0] == "Where is your Beach Life?"
+
+
+def test_a_read_only_settings_folder_never_crashes(make, views, monkeypatch,
+                                                   tmp_path):
+    game = tmp_path / "game"
+    game.mkdir()
+    views[str(game)] = original(str(game))
+
+    def refuse(data_dir, s):
+        raise PermissionError("read-only")
+    monkeypatch.setattr(gui.launcher_state, "save_settings", refuse)
+    win = make("")
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **k: str(game))
+    win.named["folder-choose"].invoke()
+    assert settle(win)
+    assert dock(win)[0] == "Not remastered yet"
+    assert any("settings" in line.lower() for line in win.log_lines)
+
+
+# --- long and non-ASCII paths (Review Focus 4) -----------------------------------------
+
+LONG = (r"C:\Users\Ünïcødé Spíeler\Documents\Games and Other Things\Deep Red "
+        r"Games Collection\Virtual Resort Spring Break\Beach Life")
+
+
+def _inside(win, items, box):
+    x0, y0, x1, y1 = box
+    for i in items:
+        bx = win.canvas.bbox(i)
+        assert x0 <= bx[0] and bx[2] <= x1 and y0 <= bx[1] and bx[3] <= y1, (
+            win.canvas.itemcget(i, "text"))
+
+
+def test_a_long_path_is_shortened_from_the_left_in_the_tile(make, views):
+    views[LONG] = original(LONG)
+    win = make(LONG)
+    text = tile_text(win, "folder")
+    assert "✓ Found it: …" in text
+    assert "Spring Break\\Beach Life" in text
+    _inside(win, win.canvas.find_withtag("tile-folder"),
+            win.box(gui.TILES[0]))
+
+
+def test_a_long_path_is_shortened_from_the_left_in_the_dock(make, views):
+    views[LONG] = ready(LONG)
+    win = make(LONG)
+    detail = dock(win)[1]
+    assert detail.startswith("Remaster 1.2 · Game v1.1 English · 1920x1080 · …")
+    assert detail.endswith("Beach Life")
+    assert win.canvas.bbox(win.dock_detail_id)[2] < win.named["main"].box[0]
+
+
+def test_fit_lines_breaks_a_path_over_two_lines(tk_root):
+    from tkinter import font as tkfont
+    font = tkfont.Font(root=tk_root, family="Arial", size=-13)
+    lines = gui._fit_lines(font, FOUND, [120, 280])
+    assert "".join(lines) == FOUND
+    assert all(font.measure(s) <= w for s, w in zip(lines, [120, 280]))
+    short = gui._fit_lines(font, LONG, [60, 200])
+    assert short[0].startswith("…") or short[0] == ""
+    assert "".join(short).endswith("Beach Life")
+    assert all(font.measure(s) <= w for s, w in zip(short, [60, 200]))
+
+
+# --- refresh, focus ---------------------------------------------------------------
+
+def test_refresh_classifies_off_the_tk_thread(make, views):
+    views[FOUND] = original()
+    win = make(FOUND)
+    views.calls.clear()
+    views[FOUND] = ready(FOUND)
+    win.refresh()
+    assert settle(win)
+    (game, thread), = views.calls
+    assert game == FOUND and thread is not threading.main_thread()
+    assert dock(win)[0] == "Ready to play" and not win.tiles_shown
+
+
+def test_a_refresh_does_not_steal_the_focus(make, views):
+    views[FOUND] = original()
+    win = make(FOUND)
+    win.focus_on("About")
+    win.refresh()
+    assert settle(win)
+    assert win.focused is win.named["About"]
+    win.set_main("PLAY", lambda: None)
+    assert win.focused is win.named["About"]
+
+
+def test_set_main_keeps_the_focus_on_main(make, views):
+    views[FOUND] = original()
+    win = make(FOUND)
+    assert win.focused is win.named["main"]
+    win.set_main("PLAY", lambda: None)
+    assert win.focused is win.named["main"]
+    win.set_main("UPDATE", lambda: None)
+    assert win.focused is win.named["main"]
+
+
+def test_details_stays_open_through_a_refresh(make, views):
+    views[FOUND] = original()
+    win = make(FOUND)
+    win.log("a line")
+    win.process_messages()
+    win.toggle_details()
+    win.refresh()
+    assert settle(win)
+    assert win.details_open
+    assert "a line" in win.canvas.itemcget(win.log_text_id, "text")
+
+
+def test_a_panel_over_the_tiles_hides_them(make):
+    win = make("")
+    win.show_panel("options")
+    assert not [n for n in win.named if n.startswith(("folder-", "disc-"))]
+    assert not win.canvas.find_withtag("tile-disc")
+    win.close_panel()
+    assert "disc-choose" in win.named
+
+
+# --- the command line -------------------------------------------------------------
+
+def test_no_argument_opens_the_window(monkeypatch):
+    seen = []
+    monkeypatch.setattr(gui, "main", lambda d="": seen.append(("window", d)) or 0)
+    monkeypatch.setattr(gui.cli, "main", lambda argv=None: seen.append(argv) or 0)
+    assert gui.entry([]) == 0
+    assert gui.entry(["--window", "--game-dir", FOUND]) == 0
+    assert gui.entry(["--window"]) == 0
+    assert gui.entry(["--game-dir", FOUND, "--check"]) == 0
+    assert seen == [("window", ""), ("window", FOUND), ("window", ""),
+                    ["--game-dir", FOUND, "--check"]]

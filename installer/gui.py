@@ -1,11 +1,19 @@
 """The launcher window: the remaster's key art, a frosted dock, three pills.
 
-Widgets only -- every decision lives in installer.runner (and, from Task 9
-on, launcher_state). Nothing here knows how to patch anything. The window
-collects a folder and the options, hands them to `runner.install`, and shows
-what comes back. That is deliberate: the install path this drives is the same
-one `tests/test_install_fidelity.py` proves byte-for-byte, and a GUI with its
-own copy of the sequence would not be covered by that proof.
+Widgets only -- every decision lives in installer.runner and
+installer.launcher_state. Nothing here knows how to patch anything. The
+window asks `launcher_state.classify` what the game folder is (on the worker
+thread: preflight hashes the exe), shows that state, collects the options,
+hands them to `runner.install`, and shows what comes back. That is
+deliberate: the install path this drives is the same one
+`tests/test_install_fidelity.py` proves byte-for-byte, and a GUI with its own
+copy of the sequence would not be covered by that proof.
+
+Until the game is remastered the window shows the first-start screen
+(mockups 1 and 2): a name chip where the big logo was, and two frosted tiles,
+"The game is installed" and "Install from a disc image", each with its own
+chooser. The chosen game folder is remembered in the launcher's settings
+file (`launcher_state.save_settings`).
 
 The look is the approved "style B" (docs/superpowers/specs/
 2026-12-07-launcher-mockups/): the art fills the window (`gui_art.scene`), a
@@ -22,7 +30,10 @@ talks back through a queue rather than touching widgets from that thread --
 tkinter is not thread-safe, and a progress bar updated from a worker is a
 classic way to hang a Windows app.
 """
+import dataclasses
+import os
 import queue
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -31,9 +42,10 @@ from tkinter import font as tkfont
 
 from PIL import ImageTk
 
-from installer import backup, cli, finder, gui_art, gui_fonts, preflight
-from installer import runner, steps
+from installer import backup, cli, finder, gui_art, gui_fonts, launcher_state
+from installer import platforms, runner, steps
 from installer import gui_widgets as W
+from installer.launcher_state import Kind, View
 from installer.platforms.windows import launch_as_player
 
 TITLE = "Beach Life Remaster"
@@ -72,7 +84,65 @@ MAIN_H, MAIN_MIN_W, MAIN_PAD_X, MAIN_RADIUS = 60, 162, 52, 10
 # Type sizes, base px.
 SIZE = {"dock_title": 20, "dock_detail": 13, "main": 23, "pill": 13,
         "panel_title": 21, "row": 14, "note": 11.5, "small_button": 13,
-        "log": 12, "step": 18}
+        "log": 12, "step": 18, "tile_title": 19, "tile_body": 13,
+        "chip_title": 22, "chip_sub": 12.3}
+
+# The first-start tiles (mockups 1 and 2):
+# .tiles { left: 3.4cqw; top: 16cqw; width: 62%; height: 25cqw; gap: 1.6cqw }
+# .tile  { border-radius: 1.4cqw; padding: 1.8cqw 2cqw; border: .3cqw }
+TILES = ((38, 179, 376, 459), (394, 179, 732, 459))
+TILE_RADIUS, TILE_RING = 16, 3
+TILE_PAD_X, TILE_PAD_Y = 22, 20
+TILE_ICON = 36                 # .ico 3.2cqw, line-height 1
+TILE_ICON_X = 4                # the emoji's own left bearing, as rendered
+TILE_TITLE_Y = 80              # the title's middle, from the tile's top
+TILE_BODY_Y = 102              # the body's first line's top
+TILE_LINE = 19                 # small 1.15cqw, line-height 1.5
+TILE_BUTTON_H, TILE_BUTTON_GAP = 34, 9  # as rendered in mockups 1-2
+TILE_WHITE = 0.85
+TILE_TEXT = "#3d5a7d"          # .tile small
+TILE_OK = "#1f8a4d"            # .tile .ok
+# box-shadow: 0 .6cqw 2cqw rgba(0,40,90,.25)
+TILE_SHADOW_ALPHA = 0.25
+# .chip { left: 3.4cqw; top: 3.2cqw; padding: .8cqw 2.2cqw .8cqw 1.2cqw;
+#         gap: 1cqw } .chip img { height: 4.6cqw }; shadow 0 .4cqw 1.4cqw
+CHIP_X, CHIP_Y, CHIP_H = 38, 36, 70
+CHIP_MARK, CHIP_PAD_L, CHIP_GAP, CHIP_PAD_R = 52, 13, 11, 25
+CHIP_SHADOW_DY, CHIP_SHADOW_BLUR = 4, 8
+CHIP_TITLE = "Beach Life Remaster"
+CHIP_SUB = "Widescreen remaster of the 2002 game"
+
+FOLDER_TITLE = "The game is installed"
+FOUND_IT = "✓ Found it: "
+NOT_FOUND = ("No Beach Life found on this PC. Point the launcher at the "
+             "folder that holds BeachLife.exe.")
+NO_EXE = ("No BeachLife.exe in this folder. Point the launcher at the folder "
+          "that holds BeachLife.exe.")
+DISC_TITLE = "Install from a disc image"
+DISC_COPY = ("Pick your Beach Life .iso file or the disc drive. The launcher "
+             "unpacks the game and remasters it in one go.")
+CHOOSE_FOLDER = "Choose game folder…"
+CHOOSE_OTHER_FOLDER = "Choose another folder…"
+CHOOSE_DISC = "Choose disc image…"
+OTHER_DISC = "Other image…"
+CHANGE_TARGET = "Change folder…"
+
+CHECKING = "Checking the game folder…"
+CHECKING_DISC = "Checking the disc image…"
+NO_GAME_DETAIL = "Choose your game folder or a disc image."
+ELEVATION_REFUSED = ("Windows did not allow it. Run the launcher as "
+                     "administrator yourself.")
+
+# The dock's main button for each View.action ("none" greys it).
+MAIN_LABELS = {"install-remaster": "INSTALL REMASTER", "install": "INSTALL",
+               "play": "PLAY", "update": "UPDATE",
+               "choose-folder": "CHOOSE ANOTHER FOLDER",
+               "restart-elevated": "RESTART AS ADMINISTRATOR"}
+# The status dot: green ready, grey nothing yet, amber anything to act on
+# (red is the failure screen's).
+DOTS = {Kind.READY: "green", Kind.NO_GAME: "grey"}
+# A remastered game: the big logo and no tiles.
+REMASTERED = (Kind.READY, Kind.OUTDATED, Kind.BLOCKED)
 
 # A panel row (.opt: 1.25cqw text, .62cqw padding; 36 px apart in mockup 4)
 # and the panel's buttons (.pill: 1.15cqw text, .6cqw 1.5cqw padding).
@@ -84,8 +154,6 @@ PILL_PANEL = {title: name for name, title in PANELS.items()}
 
 TITLE_BAR = 40          # base px kept free above the canvas for the title bar
 
-NO_FOLDER = "Choose the folder BeachLife.exe is in."
-NO_GAME = "Where is your Beach Life?"
 FAILED = {"Install": "Install failed. Your game was put back as it was.",
           "Restore": "Uninstall failed. See Details."}
 
@@ -138,6 +206,79 @@ def _fit(font, prefix: str, path: str, width: int) -> str:
     return prefix + "…" + path[-12:]
 
 
+def _fit_end(font, text: str, width: int) -> str:
+    """`text`, cut at the end with an ellipsis until it fits `width`."""
+    if font.measure(text) <= width:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.measure(text[:mid].rstrip() + "…") <= width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + "…"
+
+
+BREAKS = " \\/"
+
+
+def _break(font, text: str, width: int):
+    """(the first line, the rest): the longest head of `text` that fits
+    `width`, ended after a space or a path separator when there is one in
+    its second half. The line keeps that separator, so the lines joined are
+    the text."""
+    if font.measure(text) <= width:
+        return text, ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.measure(text[:mid]) <= width:
+            lo = mid
+        else:
+            hi = mid - 1
+    for i in range(lo, lo // 2, -1):
+        if text[i - 1] in BREAKS:
+            return text[:i], text[i:]
+    return text[:lo], text[lo:]
+
+
+def _wrap(font, text: str, width: int, lines: int) -> list[str]:
+    """`text` in at most `lines` lines of `width`; the last one cut with an
+    ellipsis when the text does not fit."""
+    out, rest = [], text
+    while rest and len(out) < lines:
+        line, rest = _break(font, rest, width)
+        if not line:
+            break
+        out.append(line)
+    if rest and out:
+        out[-1] = _fit_end(font, out[-1] + rest, width)
+    return out
+
+
+def _fit_lines(font, path: str, widths) -> list[str]:
+    """`path` over lines as wide as `widths` (the first one is what is left
+    after a label), shortened from the left with an ellipsis, as `_fit`
+    does, until it fits. The lines joined are the (shortened) path."""
+    for cut in range(len(path)):
+        text = path if cut == 0 else "…" + path[cut:]
+        out, rest = [], text
+        for w in widths:
+            line, rest = _break(font, rest, w)
+            out.append(line)
+            if not rest:
+                return out
+    return ["…" + path[-12:]]
+
+
+def _is_dir(path) -> bool:
+    try:
+        return Path(path).is_dir()
+    except (OSError, ValueError):
+        return False
+
+
 _registered = None
 
 
@@ -171,14 +312,27 @@ class LauncherWindow:
         self.named = {}
         self.focusables = []
         self.focus_index = None
+        self._focus_chosen = False   # the focus was put there by the player
         self.details_open = False
         self.art_index = 0
         self.backdrop = None         # the composited PIL image on screen
         self.bar = None
         self.step_id = self.step_count_id = None
         self.dock_dot = self.dock_title_id = self.dock_detail_id = None
-        self.dock_state = (NO_GAME, NO_FOLDER, "grey")
+        self.dock_state = (CHECKING, "", "grey")
         self.main_spec = None        # (label, command, enabled) or None
+        self.link_spec = None        # OUTDATED's "Play 1.x": (label, command)
+        # What the window knows: the folder's View (classify), the disc
+        # image's (check_disc), which of the two the dock speaks for.
+        self.view = None
+        self.disc_path = self.disc_view = self.disc_target = None
+        self.source = "folder"       # "folder" or "disc"
+        self.tiles_shown = False
+        self.selected_tile = None    # "folder", "disc" or None
+        self._tokens = {"folder": 0, "disc": 0}
+        self._checking = set()       # the kinds whose latest check is out
+        self._pending = 0            # worker checks not yet drained
+        self._installed_to = None    # a disc install's folder, until done
         self._widgets = []
         self._photos = {}
         self._after = None
@@ -222,6 +376,15 @@ class LauncherWindow:
         self.dock_font = tkfont.Font(root=root,
                                      font=W.font(self.px(SIZE["dock_detail"]),
                                                  "normal"))
+        self.title_font = tkfont.Font(root=root,
+                                      font=W.font(self.px(SIZE["dock_title"]),
+                                                  "heavy"))
+        self.body_font = tkfont.Font(root=root,
+                                     font=W.font(self.px(SIZE["tile_body"]),
+                                                 "normal"))
+        self.body_bold = tkfont.Font(root=root,
+                                     font=W.font(self.px(SIZE["tile_body"]),
+                                                 "bold"))
         self.log_scroll = 0          # lines back from the newest
         self.canvas.bind("<MouseWheel>", self._wheel, add="+")
 
@@ -235,16 +398,51 @@ class LauncherWindow:
             root.bind(key, lambda _e, c=call: c())
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        if not initial_dir:
-            found = finder.find_game_dirs()
-            if found:
-                self.dir_var.set(str(found[0]))
+        self.data_dir = self._data_dir()
+        game = initial_dir or self._start_folder()
+        self.dir_var.set(game)
+        self.dock_state = (CHECKING, game, "grey")
         self.show_home()
         self._after = root.after(100, self.drain)
-        if self.dir_var.get().strip():
-            self.run_preflight()
-        else:
-            self._refresh_home()
+        if game:
+            self._preselect(game)
+        self._check_folder(log=True)
+
+    # --- the game folder: the settings file, the search ------------------------
+
+    @staticmethod
+    def _data_dir():
+        try:
+            return platforms.current().data_dir()
+        except Exception:                              # noqa: BLE001
+            return None
+
+    def _start_folder(self) -> str:
+        """The folder saved last time, when it is still there; else the
+        search's (a moved game or an unplugged drive is searched for, never
+        an error)."""
+        saved = None
+        if self.data_dir is not None:
+            saved = launcher_state.load_settings(self.data_dir).game_dir
+        if saved and _is_dir(saved):
+            return saved
+        try:
+            found = platforms.current().find_game()
+        except Exception:                              # noqa: BLE001
+            found = None
+        return str(found) if found else ""
+
+    def _save_folder(self, folder):
+        """Remember the chosen folder for the next start. A read-only data
+        folder costs only that, and a line in the log."""
+        if self.data_dir is None:
+            return
+        try:
+            s = launcher_state.load_settings(self.data_dir)
+            s.game_dir = folder
+            launcher_state.save_settings(self.data_dir, s)
+        except Exception as exc:                       # noqa: BLE001
+            self.log(f"Could not save the launcher settings: {exc}")
 
     def _icon(self):
         """The logomark in the title bar; cosmetic, so never fatal."""
@@ -311,30 +509,83 @@ class LauncherWindow:
         """The art with the frosted dock (and the open panel) composited in,
         once per screen change; cached per look."""
         size = (self.width, self.height)
+        tiles = self._tiles_drawn()
         if self.screen == "installing":
             key = ("loading", self.art_index)
         else:
-            key = (self.logo, self.panel is not None)
+            key = (self.logo, self.panel is not None, tiles,
+                   self.selected_tile if tiles else None)
         if key not in self._photos:
             if key[0] == "loading":
                 base = gui_art.loading_scene(self.art_index, size)
             else:
                 base = gui_art.scene(size, self.logo)
             img = base.copy()
-            glass = [(DOCK, DOCK_RADIUS, DOCK_WHITE)]
+            # (box, radius, white, shadow dy, shadow blur, shadow alpha)
+            glass = [(DOCK, DOCK_RADIUS, DOCK_WHITE, SHADOW_DY, SHADOW_BLUR, .3)]
+            if key[0] == "none":
+                chip = self._chip_box()
+                glass.append((chip, CHIP_H / 2, DOCK_WHITE, CHIP_SHADOW_DY,
+                              CHIP_SHADOW_BLUR, TILE_SHADOW_ALPHA))
+            if tiles:
+                glass += [(t, TILE_RADIUS, TILE_WHITE, SHADOW_DY, SHADOW_BLUR,
+                           TILE_SHADOW_ALPHA) for t in TILES]
             if self.panel is not None and key[0] != "loading":
-                glass.append((PANEL, PANEL_RADIUS, PANEL_WHITE))
-            for b, r, white in glass:
+                glass.append((PANEL, PANEL_RADIUS, PANEL_WHITE, SHADOW_DY,
+                              SHADOW_BLUR, .3))
+            for b, r, white, dy, blur, alpha in glass:
                 b = self.box(b)
-                W.drop_shadow(img, b, self.px(r), self.px(SHADOW_DY),
-                              self.px(SHADOW_BLUR))
+                W.drop_shadow(img, b, self.px(r), self.px(dy), self.px(blur),
+                              alpha=alpha)
                 pane = gui_art.frosted(base, b, self.px(r),
                                        blur=self.px(FROST_BLUR), white=white)
                 img.paste(pane, b[:2], pane)
+            if key[0] == "none":
+                self._paint_chip(img)
+            if tiles:
+                self._paint_tiles(img)
             self._photos[key] = (img, ImageTk.PhotoImage(img, master=self.root))
         self.backdrop, photo = self._photos[key]
         return self.canvas.create_image(0, 0, anchor="nw", image=photo,
                                         tags=("backdrop",))
+
+    def _tiles_drawn(self):
+        """The tiles are on screen: the first-start look with no panel open
+        (the panel would cover the right tile)."""
+        return (self.screen == "home" and self.tiles_shown
+                and self.panel is None)
+
+    def _chip_box(self):
+        """The name chip's box (base px); its width follows its text."""
+        text = max(W.text_width(self.canvas, CHIP_TITLE,
+                                self.px(SIZE["chip_title"]), "bold"),
+                   W.text_width(self.canvas, CHIP_SUB,
+                                self.px(SIZE["chip_sub"]), "normal")) / self.s
+        w = CHIP_PAD_L + CHIP_MARK + CHIP_GAP + text + CHIP_PAD_R
+        return (CHIP_X, CHIP_Y, round(CHIP_X + w), CHIP_Y + CHIP_H)
+
+    def _paint_chip(self, img):
+        """The logomark on the chip; its two lines are canvas text."""
+        d = self.px(CHIP_MARK)
+        mark = gui_art.layer("logomark", (d, d))
+        if mark is not None:
+            x = self.px(CHIP_X + CHIP_PAD_L)
+            y = self.px(CHIP_Y + (CHIP_H - CHIP_MARK) / 2)
+            img.paste(mark, (x, y), mark)
+
+    def _paint_tiles(self, img):
+        """The tiles' icons, and the chosen tile's amber border."""
+        for (x0, y0, x1, y1), name in zip(TILES, gui_art.ICONS):
+            icon = gui_art.icon(name, self.px(TILE_ICON))
+            img.paste(icon, (self.px(x0 + TILE_RING + TILE_PAD_X
+                                     + TILE_ICON_X),
+                             self.px(y0 + TILE_RING + TILE_PAD_Y)), icon)
+        if self.selected_tile is not None:
+            b = self.box(TILES[0 if self.selected_tile == "folder" else 1])
+            ring, _ = W.surface((b[2] - b[0], b[3] - b[1]),
+                                self.px(TILE_RADIUS), outline=W._rgba(W.AMBER),
+                                ring=max(1, self.px(TILE_RING)))
+            img.paste(ring, b[:2], ring)
 
     # --- focus: the keyboard and the mouse share it -------------------------
 
@@ -356,6 +607,9 @@ class LauncherWindow:
                             if widget in self.focusables else None)
         if widget is not None:
             widget.focus(True)
+        # The keyboard or the mouse put it there (`_focus_first`, the
+        # default, clears this again): a redraw keeps such a focus.
+        self._focus_chosen = widget is not None
 
     def _hovered(self, widget):
         if widget in self.focusables:
@@ -381,10 +635,12 @@ class LauncherWindow:
         return widget.enabled and not widget.covered
 
     def _focus_first(self, *names):
+        """The default focus: the first of `names` in reach."""
         for name in names:
             w = self.named.get(name)
             if w is not None and self._reachable(w):
                 self._set_focus(w)
+                self._focus_chosen = False
                 return
 
     def _step_focused(self, delta):
@@ -407,27 +663,51 @@ class LauncherWindow:
 
     def back_home(self):
         """BACK after a failure: the frame again, the folder re-checked
-        quietly (keeping what the player picked)."""
+        quietly (keeping what the player picked). The dock says "Checking"
+        until the answer comes, never the failure's or the old state's."""
         self.screen = "home"
-        self.show_home()
-        self.run_preflight(quiet=True)
+        self.refresh()
+        self._show_state()
 
     # --- screens ------------------------------------------------------------
 
-    def show_home(self):
-        """The frame: art, pills, dock; the panel when one is open."""
+    def show_home(self, keep=None):
+        """The frame: art, pills, dock; the chip and the tiles on the first
+        start; the panel when one is open. `keep` names the widget to keep
+        the focus on, when it is still there."""
         if self.screen != "failed":
             self.screen = "home"
         self._clear()
         self._backdrop()
+        if self.logo == "none":
+            self._draw_chip()
         self._draw_pills()
+        if self._tiles_drawn():
+            self._draw_tiles()
         if self.panel is not None:
             self._draw_panel()
         self._draw_dock()
-        if self.panel is not None:
+        kept = self.named.get(keep) if keep is not None else None
+        if kept is not None and self._reachable(kept):
+            self._set_focus(kept)
+        elif self.panel is not None:
             self._focus_first(*self._panel_focus_order())
         else:
             self._focus_first("main", "Options")
+
+    def _focused_name(self):
+        w = self.focused
+        return next((n for n, v in self.named.items() if v is w), None)
+
+    def _redraw(self):
+        """The whole screen again, the focus where the player put it, and
+        Details still open if it was."""
+        details, scroll = self.details_open, self.log_scroll
+        self.show_home(keep=self._focused_name() if self._focus_chosen
+                       else None)
+        if details:
+            self.toggle_details()
+            self.scroll_log(scroll)
 
     def show_panel(self, name):
         """Open panel `name` ("options", "files" or "about") over the right
@@ -480,37 +760,58 @@ class LauncherWindow:
         self._paint_dock()
 
     def _paint_dock(self):
+        """The dock's texts, fitted to the room left of the main button: a
+        long title is cut at its end, a folder at the end of the detail is
+        shortened from the left (`_fit`)."""
         if self.dock_title_id is None:
             return
         title, detail, dot = self.dock_state
+        room = self.detail_room()
+        title = _fit_end(self.title_font, title, room - self.px(17))
+        game = self._game()
+        if game and detail.endswith(game):
+            detail = _fit(self.dock_font, detail[:-len(game)], game, room)
+        else:
+            detail = _fit_end(self.dock_font, detail, room)
         self.canvas.itemconfigure(self.dock_title_id, text=title,
                                   fill=W.RED if dot == "red" else W.INK)
         self.canvas.itemconfigure(self.dock_detail_id, text=detail)
         self.dock_dot.set(dot)
 
     def detail_room(self):
-        """Pixels the dock's detail line may use: up to the main button."""
+        """Pixels the dock's detail line may use: up to the main button (or
+        the "Play 1.x" link left of it)."""
         left = self.px(DOCK[0] + DOCK_PAD_LEFT)
-        main = self.named.get("main")
-        right = (main.box[0] if main is not None
-                 else self.px(DOCK[2] - DOCK_PAD_RIGHT))
+        rights = [self.named[n].box[0] for n in ("main", "play-old")
+                  if n in self.named]
+        right = min(rights) if rights else self.px(DOCK[2] - DOCK_PAD_RIGHT)
         return right - left - self.px(24)
 
-    def set_main(self, label, command=None, enabled=True):
+    def set_main(self, label, command=None, enabled=True, link=None):
         """The dock's main button: `label` (None for none), what it runs,
-        and whether it is live. Its width follows the label; its right edge
+        and whether it is live; `link` an optional (label, command) shown as
+        a link left of it. Its width follows the label; its right edge
         stays."""
         self.main_spec = None if label is None else (label, command, enabled)
+        self.link_spec = link
         if self.dock_title_id is not None:
-            had_focus = self.focused is self.named.get("main")
+            # The focus stays where the player put it, unless that was the
+            # main button: a refresh must not pull it off a pill or a tile.
+            # A default focus (Options while the button was grey) moves to
+            # a live button, as long as no panel or Details holds it.
+            before = self.focused
+            had_focus = before is not None and before in (
+                self.named.get("main"), self.named.get("play-old"))
+            default = (not self._focus_chosen and self.panel is None
+                       and not self.details_open)
             self._draw_main()
-            # A live main button is the default, unless a panel has focus.
-            if had_focus or self.focused is None or (
-                    self.panel is None and not self.details_open):
+            if had_focus or before is None or default:
                 self._focus_first("main")
+            self._paint_dock()
 
     def _draw_main(self):
         self._drop("main")
+        self._drop("play-old")
         if self.main_spec is None:
             return
         label, command, enabled = self.main_spec
@@ -525,6 +826,13 @@ class LauncherWindow:
             weight="heavy", radius=self.px(MAIN_RADIUS), enabled=enabled,
             anchor="e")
         self._add("main", button)
+        if self.link_spec is not None:
+            text, run = self.link_spec
+            size = self.px(SIZE["small_button"] + 1)
+            lw = W.text_width(self.canvas, text, size)
+            self._add("play-old", W.Button(
+                self.canvas, button.box[0] - self.px(22), self.px(mid), lw,
+                self.px(24), text, run, "link", size=size, anchor="e"))
 
     # --- the panel ------------------------------------------------------------
 
@@ -542,7 +850,7 @@ class LauncherWindow:
 
     def _panel_focus_order(self):
         """The panel's controls, first to last, for its first focus."""
-        frame = set(PILLS) | {"main"}
+        frame = set(PILLS) | {"main", "play-old"}
         return [n for n, w in self.named.items()
                 if n not in frame and w in self.focusables]
 
@@ -617,30 +925,242 @@ class LauncherWindow:
         self._text(x0, y0 + 40, "beachlife-remaster.netlify.app", SIZE["row"],
                    fill=W.MUTED)
 
-    # --- the folder's state (provisional: Task 9 replaces it with classify) ---
+    # --- the state: classify on the worker, then the dock and the tiles ------
 
-    def _refresh_home(self):
+    @property
+    def refreshing(self):
+        """A check is out on the worker thread, or its answer not drawn."""
+        return self._pending > 0
+
+    def refresh(self):
+        """Classify the current folder on the worker thread and redraw
+        when the answer comes back. Runs at start and after every action."""
+        self._check_folder(log=False)
+
+    def _check_folder(self, log):
+        game = self._game() or None
+        self._check("folder", lambda: launcher_state.classify(game),
+                    game=game, log=log)
+
+    def _check(self, kind, work, game=None, log=False):
+        """Run `work` (a View) on the worker; the answer is posted to the
+        queue as ("view", ...) and only the latest of each kind is shown."""
+        self._tokens[kind] += 1
+        token = self._tokens[kind]
+        self._checking.add(kind)
+        self._pending += 1
+
+        def run():
+            can_restore = False
+            try:
+                view = work()
+            except Exception as exc:                   # noqa: BLE001
+                view = View(Kind.REFUSED, f"Could not check this: {exc}", "",
+                            "choose-folder")
+            if kind == "folder" and game:
+                try:
+                    can_restore = backup.exists(game)
+                except OSError:
+                    can_restore = False
+            self.messages.put(("view", (kind, token, view, can_restore, log)))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_view(self, kind, token, view, can_restore, log):
+        self._pending = max(0, self._pending - 1)
+        if token != self._tokens[kind]:
+            return                       # an older check, overtaken
+        self._checking.discard(kind)
+        if kind == "folder":
+            self.view, self.report = view, view.report
+            self.can_restore = can_restore or view.made is not None
+            if log and view.report is not None:
+                for message in view.report.messages:
+                    self._append_log(message)
+        else:
+            self.disc_view = view
+        self._show_state()
+
+    def _active(self):
+        """The View the dock speaks for: the disc image once one is chosen
+        (and the player has not gone back to a folder), else the folder."""
+        if self.source == "disc":
+            return self.disc_view
+        return self.view
+
+    def _show_state(self):
+        """The dock, the main button, the tiles for the current Views."""
         if self.screen != "home" or self.busy:
             return
+        v = self.view
+        self.tiles_shown = (v is not None and v.made is None
+                            and v.kind not in REMASTERED)
+        self.logo = "none" if self.tiles_shown else "big"
+        self.selected_tile = self._selected()
+        self.dock_state, self.main_spec, self.link_spec = self._dock_for(
+            self._active())
+        self._redraw()
+
+    def _selected(self):
+        if not self.tiles_shown:
+            return None
+        if (self.source == "disc" and self.disc_view is not None
+                and self.disc_view.kind is Kind.DISC_READY):
+            return "disc"
+        if (self.source == "folder" and self.view is not None
+                and self.view.kind is Kind.ORIGINAL):
+            return "folder"
+        return None
+
+    def _dock_for(self, v):
+        """(dock state, main button, link) for View `v` (None: checking)."""
         game = self._game()
-        ok = bool(self.report and self.report.ok)
-        if self.report is None:
-            self.set_dock(NO_GAME, NO_FOLDER, "grey")
-            self.set_main("INSTALL", self.install, enabled=False)
+        if v is None or self.source in self._checking:
+            if self.source == "disc":
+                return ((CHECKING_DISC, self.disc_path or "", "grey"), None,
+                        None)
+            return (CHECKING, game, "grey"), None, None
+        dot = DOTS.get(v.kind, "amber")
+        if self.source == "disc":
+            detail = v.detail or self.disc_path or ""
+            live = v.kind is Kind.DISC_READY
+            return ((v.title, detail, dot),
+                    ("INSTALL", self.install_disc, live), None)
+        detail = v.detail or (NO_GAME_DETAIL if v.kind is Kind.NO_GAME
+                              else game)
+        link = None
+        if v.kind is Kind.OUTDATED and v.made is not None:
+            link = (f"Play {v.made.version}", self.play)
+        if v.action not in MAIN_LABELS:
+            label = "PLAY" if v.made is not None else "INSTALL"
+            return (v.title, detail, dot), (label, None, False), link
+        run = {"install-remaster": self.install, "install": self.install_disc,
+               "play": self.play, "update": self.update,
+               "choose-folder": self.browse,
+               "restart-elevated": self.restart_elevated}[v.action]
+        return (v.title, detail, dot), (MAIN_LABELS[v.action], run, True), link
+
+    # --- the first-start screen: the chip and the two tiles ---------------------
+
+    def _draw_chip(self):
+        x = CHIP_X + CHIP_PAD_L + CHIP_MARK + CHIP_GAP
+        mid = CHIP_Y + CHIP_H / 2
+        self._text(x, mid - 10, CHIP_TITLE, SIZE["chip_title"], fill=W.NAVY,
+                   weight="bold", tags=("chip",))
+        self._text(x, mid + 14, CHIP_SUB, SIZE["chip_sub"], fill=W.MUTED,
+                   tags=("chip",))
+
+    def _tile_inner(self, i):
+        """(left, top, inner width, body bottom) of tile `i`, base px."""
+        x0, y0, x1, y1 = TILES[i]
+        inset = TILE_RING + TILE_PAD_X
+        bottom = y1 - TILE_RING - TILE_PAD_Y - TILE_BUTTON_H - 8
+        return x0 + inset, y0, x1 - x0 - 2 * inset, bottom
+
+    def _line(self, i, n, x, text, font, fill, tag, bold=False):
+        """Body line `n` of tile `i`, at base x; returns its right edge in
+        base px."""
+        _, y0, _, _ = self._tile_inner(i)
+        y = y0 + TILE_BODY_Y + TILE_LINE * n + TILE_LINE / 2
+        self._text(x, y, text, SIZE["tile_body"], fill=fill,
+                   weight="bold" if bold else "normal", tags=(tag,))
+        return x + font.measure(text) / self.s
+
+    def _paragraph(self, i, n, text, tag, fill=TILE_TEXT):
+        """`text` wrapped from body line `n` down to the tile's buttons;
+        the number of lines it took."""
+        left, y0, width, bottom = self._tile_inner(i)
+        room = int((bottom - (y0 + TILE_BODY_Y)) // TILE_LINE) - n
+        lines = _wrap(self.body_font, text, self.px(width), max(1, room))
+        for k, line in enumerate(lines):
+            self._line(i, n + k, left, line, self.body_font, fill, tag)
+        return len(lines)
+
+    def _tile_button(self, i, label, command, name, x=None):
+        """A tile's chooser, a ghost pill on its bottom left; returns its
+        right edge in base px."""
+        left, _, _, _ = self._tile_inner(i)
+        x = left if x is None else x
+        y = TILES[i][3] - TILE_RING - TILE_PAD_Y - TILE_BUTTON_H
+        size = self.px(SIZE["small_button"])
+        w = W.text_width(self.canvas, label, size) + 2 * self.px(17)
+        self._add(name, W.Button(self.canvas, self.px(x), self.px(y), w,
+                                 self.px(TILE_BUTTON_H), label, command,
+                                 "secondary", size=size))
+        return x + w / self.s
+
+    def _draw_tiles(self):
+        for i, (title, tag) in enumerate(((FOLDER_TITLE, "tile-folder"),
+                                          (DISC_TITLE, "tile-disc"))):
+            left, y0, _, _ = self._tile_inner(i)
+            self._text(left, y0 + TILE_TITLE_Y, title, SIZE["tile_title"],
+                       weight="bold", tags=(tag,))
+        self._folder_tile()
+        self._disc_tile()
+
+    def _folder_tile(self):
+        tag, left = "tile-folder", self._tile_inner(0)[0]
+        width = self.px(self._tile_inner(0)[2])
+        v, game = self.view, self._game()
+        if v is None or v.kind is Kind.NO_GAME:
+            self._paragraph(0, 0, NO_EXE if game else NOT_FOUND, tag)
+            self._tile_button(0, CHOOSE_FOLDER, self.browse, "folder-choose")
             return
-        if self.can_restore:
-            title, dot = "Ready to play", "green"
-            self.set_main("PLAY", self.play)
-        elif ok:
-            title, dot = "Not remastered yet", "amber"
-            self.set_main("INSTALL REMASTER", self.install)
+        # "✓ Found it: <path>" for a game that can be remastered, the bare
+        # path for a refused one; the path over two lines at most, then
+        # preflight's message.
+        start = left
+        if v.kind is Kind.ORIGINAL:
+            start = self._line(0, 0, left, FOUND_IT, self.body_bold, TILE_OK,
+                               tag, bold=True)
+        path = _fit_lines(self.body_font, game,
+                          [width - self.px(start - left), width]) if game else []
+        for k, line in enumerate(path):
+            if line:
+                self._line(0, k, start if k == 0 else left, line,
+                           self.body_font, TILE_TEXT, tag)
+        message = (v.report.messages[0] if v.report is not None
+                   and v.report.messages else v.title)
+        self._paragraph(0, len(path), message, tag)
+        self._tile_button(0, CHOOSE_OTHER_FOLDER, self.browse, "folder-choose")
+
+    def _disc_tile(self):
+        tag, (left, _, width, _) = "tile-disc", self._tile_inner(1)
+        width = self.px(width)
+        if self.disc_path is None:
+            self._paragraph(1, 0, DISC_COPY, tag)
+            self._tile_button(1, CHOOSE_DISC, self.browse_disc, "disc-choose")
+            return
+        name = Path(self.disc_path).name
+        v = self.disc_view
+        if v is None or "disc" in self._checking:
+            self._paragraph(1, 0, f"Checking {name}…", tag)
+        elif v.kind is Kind.DISC_READY:
+            facts = v.facts
+            tail = f" · {facts.get('disc', launcher_state.DISC_NAME)}"
+            room = width - self.body_font.measure(tail)
+            x = self._line(1, 0, left, _fit(self.body_bold, "✓ ", name, room),
+                           self.body_bold, TILE_OK, tag, bold=True)
+            self._line(1, 0, x, tail, self.body_font, TILE_TEXT, tag)
+            head = "Install to: "
+            needs = f" · needs {facts.get('needs_gb', 0):.1f} GB"
+            room = (width - self.body_font.measure(head)
+                    - self.body_font.measure(needs))
+            target = str(facts.get("target") or self.disc_target)
+            x = self._line(1, 1, left, head, self.body_font, TILE_TEXT, tag)
+            x = self._line(1, 1, x, _fit(self.body_bold, "", target, room),
+                           self.body_bold, TILE_TEXT, tag, bold=True)
+            self._line(1, 1, x, needs, self.body_font, TILE_TEXT, tag)
+            right = self._tile_button(1, CHANGE_TARGET, self.browse_target,
+                                      "disc-target")
+            self._tile_button(1, OTHER_DISC, self.browse_disc, "disc-choose",
+                              x=right + TILE_BUTTON_GAP)
+            return
         else:
-            title = (self.report.messages[0] if self.report.messages
-                     else "This folder cannot be remastered.")
-            dot = "amber"
-            self.set_main("CHOOSE ANOTHER FOLDER", self.browse)
-        detail = _fit(self.dock_font, "", game, self.detail_room())
-        self.set_dock(title, detail, dot)
+            self._line(1, 0, left, _fit(self.body_bold, "✗ ", name, width),
+                       self.body_bold, W.RED, tag, bold=True)
+            self._paragraph(1, 1, v.title, tag)
+        self._tile_button(1, OTHER_DISC, self.browse_disc, "disc-choose")
 
     # --- installing (provisional: Task 10 restyles it) ----------------------------
 
@@ -791,24 +1311,30 @@ class LauncherWindow:
                 return
         except tk.TclError:
             return
-        # Each message on its own, and the loop always rescheduled: an error
-        # drawing one must not swallow a later "done", which would leave the
-        # window busy, and busy refuses to close.
+        # The loop is always rescheduled: an error drawing one message must
+        # not swallow a later "done", which would leave the window busy, and
+        # busy refuses to close.
         try:
-            while not self.messages.empty():
-                kind, payload = self.messages.get()
-                try:
-                    if kind == "log":
-                        self._append_log(payload)
-                    elif kind == "progress":
-                        self._progress(*payload)
-                    elif kind == "done":
-                        self.busy = False
-                        self.finish(*payload)
-                except Exception as exc:               # noqa: BLE001
-                    self._append_log(f"(display error: {exc})")
+            self.process_messages()
         finally:
             self._after = self.root.after(100, self.drain)
+
+    def process_messages(self):
+        """Handle what the worker posted, each message on its own."""
+        while not self.messages.empty():
+            kind, payload = self.messages.get()
+            try:
+                if kind == "log":
+                    self._append_log(payload)
+                elif kind == "progress":
+                    self._progress(*payload)
+                elif kind == "view":
+                    self._on_view(*payload)
+                elif kind == "done":
+                    self.busy = False
+                    self.finish(*payload)
+            except Exception as exc:                   # noqa: BLE001
+                self._append_log(f"(display error: {exc})")
 
     def _append_log(self, line):
         self.log_lines.append(line)
@@ -818,56 +1344,111 @@ class LauncherWindow:
             self._render_log()
 
     def finish(self, ok, what):
+        target, self._installed_to = self._installed_to, None
         if ok:
+            if target:
+                # The disc install made a game there: that is the folder now.
+                self.disc_path = self.disc_view = None
+                self.source = "folder"
+                self.dir_var.set(target)
+                self._save_folder(target)
             self.back_home()
         else:
             self.show_failed(what)
 
-    # --- actions --------------------------------------------------------------
+    # --- choosing: the game folder, the disc image, the disc's target -----------
 
     def browse(self):
-        start = self.dir_var.get() or next(
-            (d for d in LIKELY_DIRS if Path(d).is_dir()), "")
+        """The game folder chooser (the left tile, CHOOSE ANOTHER FOLDER)."""
+        start = self._game() or next(
+            (d for d in LIKELY_DIRS if _is_dir(d)), "")
         chosen = filedialog.askdirectory(
             parent=self.root, title="Where is Beach Life installed?",
             initialdir=start or None)
         if chosen:
-            self.dir_var.set(chosen)
-            self.run_preflight()
+            self.set_folder(os.path.normpath(chosen))
 
-    def _game(self):
-        return self.dir_var.get().strip().strip('"').strip()
+    def set_folder(self, folder, save=True):
+        """Use game folder `folder`: remembered for the next start, its
+        current choices read into Options, classified on the worker."""
+        folder = str(folder)
+        self.dir_var.set(folder)
+        self.source = "folder"
+        if save:
+            self._save_folder(folder)
+        self._preselect(folder)
+        self._check_folder(log=True)
+        self._show_state()
 
-    def run_preflight(self, quiet=False):
-        game = self._game()
-        if not game:
-            self.report, self.can_restore = None, False
-            self._refresh_home()
-            return
+    def _preselect(self, game):
+        """The folder's current choices, shown when it is chosen. Not on a
+        quiet re-check (after an install, an uninstall, BACK): that would
+        undo what the player just picked."""
         try:
-            report = preflight.check(game)
-        except Exception as exc:                       # noqa: BLE001
-            report = preflight.Report(
-                state=preflight.State.NOT_A_GAME_FOLDER, game_dir=game,
-                messages=[f"Could not check this folder: {exc}"])
-        self.report = report
-        if not quiet:
-            for message in report.messages:
-                self.log(message)
-            # The folder's current choices, shown when it is chosen. Not on a
-            # quiet re-check (after an install, an uninstall, BACK): that
-            # would undo what the player just picked.
             hud = steps.read_hud_scale(Path(game) / "BeachLife.ini") or "auto"
             self.hud_scale_var.set(steps.HUD_SCALES[hud])
             scaling = steps.read_display_filter(
                 Path(game) / "DDrawCompat-BeachLife.ini") or "smooth"
             self.display_filter_var.set(steps.FILTER_LABELS[scaling])
             self.multicore_var.set(steps.read_multicore(game))
+        except Exception as exc:                       # noqa: BLE001
+            self.log(f"Could not read this folder's settings: {exc}")
+
+    def browse_disc(self):
+        """The disc image chooser (the right tile)."""
+        start = str(Path(self.disc_path).parent) if self.disc_path else ""
+        chosen = filedialog.askopenfilename(
+            parent=self.root, title="Choose your Beach Life disc image",
+            initialdir=start or None,
+            filetypes=[("Disc images", "*.iso"), ("All files", "*.*")])
+        if chosen:
+            self.set_disc(os.path.normpath(chosen))
+
+    def set_disc(self, path):
+        """Use disc image `path`: checked against the payload's manifest on
+        the worker, for the target folder (by default the platform's)."""
+        self.disc_path = str(path)
+        self.disc_view = None
+        self.source = "disc"
+        if self.disc_target is None:
+            self.disc_target = str(platforms.current().default_game_dir())
+        disc, target = self.disc_path, self.disc_target
+        payload = cli.default_payload_dir()
+        self._check("disc",
+                    lambda: launcher_state.check_disc(disc, target, payload))
+        self._show_state()
+
+    def browse_target(self):
+        """Change folder…: where the disc is installed to."""
+        chosen = filedialog.askdirectory(
+            parent=self.root, title="Where should Beach Life be installed?",
+            initialdir=self.disc_target or None)
+        if not chosen:
+            return
+        self.disc_target = os.path.normpath(chosen)
+        v = self.disc_view
+        if v is not None and v.kind is Kind.DISC_READY:
+            self.disc_view = dataclasses.replace(
+                v, facts={**v.facts, "target": self.disc_target})
+        self._show_state()
+
+    def _game(self):
+        return self.dir_var.get().strip().strip('"').strip()
+
+    def restart_elevated(self):
+        """RESTART AS ADMINISTRATOR: this launcher again, elevated, on the
+        same folder; this window closes when Windows started it."""
+        argv = ["--window", "--game-dir", self._game()]
+        if not getattr(sys, "frozen", False):
+            argv = ["-m", "installer.gui"] + argv
         try:
-            self.can_restore = backup.exists(game)
-        except OSError:
-            self.can_restore = False
-        self._refresh_home()
+            started = platforms.current().restart_elevated(argv)
+        except Exception:                              # noqa: BLE001
+            started = False
+        if started:
+            self.on_close()
+        else:
+            self.set_dock(detail=ELEVATION_REFUSED, dot="red")
 
     def _start(self, work, what):
         if self.busy:
@@ -885,12 +1466,10 @@ class LauncherWindow:
 
         threading.Thread(target=wrapped, daemon=True).start()
 
-    def install(self):
-        if self.busy or not (self.report and self.report.ok):
-            return
+    def _options(self):
         hud = {v: k for k, v in steps.HUD_SCALES.items()}
         scaling = {v: k for k, v in steps.FILTER_LABELS.items()}
-        options = steps.Options(
+        return steps.Options(
             resolution=self.res_var.get(),
             controls=self.controls_var.get(),
             cursors=self.cursors_var.get(),
@@ -901,15 +1480,45 @@ class LauncherWindow:
             # copied ini keeps the shipped value.
             display_filter=(scaling.get(self.display_filter_var.get(), "smooth")
                             if self.wrapper_var.get() else "smooth"))
-        game = self._game()
+
+    def _progress_post(self, i, n, label):
+        self.messages.put(("progress", (i, n, label)))
+
+    def install(self):
+        """INSTALL REMASTER (provisional busy screen: Task 10's run)."""
+        v = self.view
+        if self.busy or v is None or v.action not in ("install-remaster",
+                                                      "update"):
+            return
+        options, game = self._options(), self._game()
         payload = cli.default_payload_dir()
 
         def work():
-            return runner.install(
-                game, payload, options, self.log,
-                lambda i, n, label: self.messages.put(
-                    ("progress", (i, n, label))))
+            return runner.install(game, payload, options, self.log,
+                                  self._progress_post)
 
+        self._start(work, "Install")
+
+    def update(self):
+        """UPDATE. Provisional: a reinstall with the window's options; Task
+        10's run("update") uses the manifest's."""
+        self.install()
+
+    def install_disc(self):
+        """INSTALL from the chosen disc image into its target folder
+        (provisional: Task 10's run("install-disc") replaces it)."""
+        v = self.disc_view
+        if self.busy or v is None or v.kind is not Kind.DISC_READY:
+            return
+        disc = self.disc_path
+        target = str(v.facts.get("target") or self.disc_target)
+        options, payload = self._options(), cli.default_payload_dir()
+
+        def work():
+            return runner.install_from_disc(disc, target, payload, options,
+                                            self.log, self._progress_post)
+
+        self._installed_to = target
         self._start(work, "Install")
 
     def restore(self):
@@ -971,12 +1580,24 @@ def main(initial_dir="") -> int:
     return 0
 
 
-if __name__ == "__main__":
-    # The frozen build has this module as its entry point. Any argument means
-    # the headless path -- which is what the packaging test drives, and what a
-    # player can fall back to if the window will not open.
-    import sys
+def entry(argv) -> int:
+    """The program's command line. No argument, or `--window [--game-dir
+    DIR]` (what "Restart as administrator" passes), opens the window; any
+    other argument is the headless installer (`cli.main`), which is what
+    the packaging test drives and what a player can fall back to if the
+    window will not open."""
+    argv = list(argv)
+    if not argv:
+        return main()
+    if argv[0] == "--window":
+        game = ""
+        if "--game-dir" in argv[1:]:
+            i = argv.index("--game-dir", 1)
+            game = argv[i + 1] if i + 1 < len(argv) else ""
+        return main(game)
+    return cli.main(argv)
 
-    if sys.argv[1:]:
-        raise SystemExit(cli.main())
-    raise SystemExit(main())
+
+if __name__ == "__main__":
+    # The frozen build has this module as its entry point.
+    raise SystemExit(entry(sys.argv[1:]))
