@@ -17,7 +17,9 @@ FOLDER = "wine-11.0-amd64-wow64"
 
 
 def _pin(**kw):
-    base = dict(version="11.0", url="", size=0, sha256="", folder=FOLDER)
+    base = dict(version="11.0", urls=("",), size=0, sha256="", folder=FOLDER)
+    if "url" in kw:
+        kw["urls"] = (kw.pop("url"),)
     base.update(kw)
     return Pinned(**base)
 
@@ -49,8 +51,8 @@ def test_the_pinned_build_matches_the_plan():
     p = wine.load_pinned()
     assert p == Pinned(
         version="11.0",
-        url="https://github.com/Kron4ek/Wine-Builds/releases/download/11.0/"
-            "wine-11.0-amd64-wow64.tar.xz",
+        urls=("https://github.com/Kron4ek/Wine-Builds/releases/download/11.0/"
+              "wine-11.0-amd64-wow64.tar.xz",),
         size=73144724,
         sha256="39574efa1132c3ca0d5c77dd2eddbe4a49cca0d6cc2c290ff4924493a1c40314",
         folder="wine-11.0-amd64-wow64")
@@ -66,7 +68,7 @@ def test_find_ignores_a_partial_download(tmp_path):
     (tmp_path / "wine" / ".partial" / FOLDER / "bin").mkdir(parents=True)
     (tmp_path / "wine" / ".partial" / FOLDER / "bin" / "wine").write_bytes(b"x")
     found, why = _find(tmp_path)
-    assert found is None and "no Wine" in why
+    assert found is None and why == "none"
 
 
 def test_find_takes_a_new_enough_system_wine(tmp_path):
@@ -84,11 +86,12 @@ def test_find_refuses_an_old_system_wine_and_says_why(tmp_path):
     run = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "wine-9.0\n", "")
     found, why = _find(tmp_path, which=lambda n: "/usr/bin/wine", run=run)
     assert found is None
-    assert "Wine 9.0 is too old; 10.0 or newer is needed" in why
+    assert why == "too-old:9.0"
+    assert wine.explain(why) == "Wine 9.0 is too old; 10.0 or newer is needed"
 
 
 def test_find_with_nothing_says_no_wine(tmp_path):
-    assert _find(tmp_path) == (None, "no Wine found")
+    assert _find(tmp_path) == (None, "none")
 
 
 def _archive(tmp_path, extra=None):
@@ -108,7 +111,7 @@ def _archive(tmp_path, extra=None):
 
 def _pin_for(path, **kw):
     raw = path.read_bytes()
-    base = dict(url=path.as_uri(), size=len(raw),
+    base = dict(urls=(path.as_uri(),), size=len(raw),
                 sha256=hashlib.sha256(raw).hexdigest())
     base.update(kw)
     return _pin(**base)
@@ -126,7 +129,7 @@ def test_download_installs_from_a_file_url(tmp_path):
     pin = _pin_for(_archive(tmp_path))
     seen = []
     got = wine.download(data, pin, lambda m: None,
-                        progress=lambda d, t: seen.append((d, t)),
+                        progress=lambda ph, d, t: seen.append((d, t)) if ph == "download" else None,
                         opener=lambda url, timeout=None: open(url[len("file:///"):] if
                                sys.platform == "win32" else url[len("file://"):], "rb"))
     assert got.source == "downloaded" and got.version == (11, 0)
@@ -295,7 +298,7 @@ def test_find_with_no_pinned_file_returns_a_reason(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
     found, why = wine.find_wine(tmp_path, which=lambda n: None)
-    assert found is None and "wine.json" in why
+    assert found is None and why == "unreadable"
 
 
 def test_download_wraps_a_truncated_response(tmp_path):
@@ -325,7 +328,8 @@ def test_ensure_prefix_reports_a_timeout(tmp_path):
     seen = {}
 
     def run(argv, **kw):
-        seen.update(kw)
+        if argv[-1] != "-k":
+            seen.update(kw)
         raise subprocess.TimeoutExpired(argv, 300)
     with pytest.raises(WineError, match="15 minutes") as exc:
         wine.ensure_prefix(w, tmp_path, lambda m: None, run=run)
@@ -391,7 +395,7 @@ def test_an_interrupted_download_cleans_up_and_reraises(tmp_path, exc):
     data = tmp_path / "data"
     arc = _archive(tmp_path)
 
-    def progress(done, total):
+    def progress(phase, done, total):
         raise exc("stop")
     with pytest.raises(exc):
         wine.download(data, _pin_for(arc), lambda m: None, progress=progress,
@@ -416,3 +420,147 @@ def test_download_stops_at_the_pinned_size(tmp_path):
     with pytest.raises(WineError, match="larger than expected"):
         wine.download(data, pin, lambda m: None, opener=lambda u, timeout=None: Endless())
     assert _leftovers(data) == []
+
+
+def _w(source="system", command=("wine",)):
+    return Wine(command=command, version=(11, 0), source=source)
+
+
+def test_wine_env_drops_wine_variables_from_the_shell(tmp_path):
+    base = {"WINEARCH": "win32", "WINESERVER": "/x/ws", "WINELOADER": "/x/l",
+            "WINEDLLPATH": "/x/d", "WINEPREFIX": "/home/x/.wine"}
+    env = wine.wine_env(_w(), tmp_path, base=base)
+    for k in ("WINEARCH", "WINESERVER", "WINELOADER", "WINEDLLPATH"):
+        assert k not in env
+    assert env["WINEPREFIX"] == str(tmp_path / "prefix")
+
+
+def test_wine_env_restores_the_library_path_when_frozen(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    env = wine.wine_env(_w(), tmp_path, base={
+        "LD_LIBRARY_PATH": "/bundle", "LD_LIBRARY_PATH_ORIG": "/usr/lib/x"})
+    assert env["LD_LIBRARY_PATH"] == "/usr/lib/x"
+    env = wine.wine_env(_w(), tmp_path, base={"LD_LIBRARY_PATH": "/bundle"})
+    assert "LD_LIBRARY_PATH" not in env
+    monkeypatch.delattr(sys, "frozen")
+    env = wine.wine_env(_w(), tmp_path, base={"LD_LIBRARY_PATH": "/bundle"})
+    assert env["LD_LIBRARY_PATH"] == "/bundle"
+
+
+def test_ensure_prefix_skips_reg_add_when_user_reg_has_it(tmp_path):
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    (prefix / "system.reg").write_text("WINE REGISTRY Version 2\n")
+    (prefix / "user.reg").write_text(
+        "WINE REGISTRY Version 2\n\n[Software\\\\Wine\\\\X11 Driver] 1700000000\n"
+        "#time=1\n\"EmulateModeset\"=\"Y\"\n\n[Software\\\\Other] 1\n")
+
+    def run(argv, **kw):
+        raise AssertionError(f"run called: {argv}")
+    wine.ensure_prefix(_w(), tmp_path, lambda m: None, run=run)
+
+
+def test_ensure_prefix_does_not_take_the_key_from_another_section(tmp_path):
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    (prefix / "system.reg").write_text("x\n")
+    (prefix / "user.reg").write_text(
+        "[Software\\\\Other] 1\n\"EmulateModeset\"=\"Y\"\n")
+    calls = []
+    run = lambda argv, **kw: calls.append(argv) or subprocess.CompletedProcess(argv, 0, "", "")
+    wine.ensure_prefix(_w(), tmp_path, lambda m: None, run=run)
+    assert len(calls) == 1 and calls[0][2] == "add"
+
+
+def test_a_timed_out_wineboot_stops_the_wineserver(tmp_path):
+    calls = []
+
+    def run(argv, **kw):
+        calls.append((argv, kw["env"]))
+        if "wineboot" in argv:
+            raise subprocess.TimeoutExpired(argv, 900)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    w = _w("downloaded", ("/x/bin/wine",))
+    with pytest.raises(WineError):
+        wine.ensure_prefix(w, tmp_path, lambda m: None, run=run)
+    assert calls[1][0] == [str(Path("/x/bin/wineserver")), "-k"]
+    assert calls[1][1] == calls[0][1]
+    assert len(calls) == 2
+
+
+def test_download_tries_the_next_url_after_a_network_error(tmp_path):
+    data = tmp_path / "data"
+    arc = _archive(tmp_path)
+    pin = _pin_for(arc, urls=("file:///missing/a.tar.xz", arc.as_uri()))
+    opened = []
+
+    def opener(url, timeout=None):
+        opened.append(url)
+        if "missing" in url:
+            raise OSError("no route")
+        return open(arc, "rb")
+    got = wine.download(data, pin, lambda m: None, opener=opener)
+    assert got.source == "downloaded" and len(opened) == 2
+    assert _leftovers(data) == []
+
+
+def test_download_does_not_retry_a_checksum_mismatch(tmp_path):
+    data = tmp_path / "data"
+    arc = _archive(tmp_path)
+    pin = _pin_for(arc, urls=("file:///a.tar.xz", "file:///b.tar.xz"),
+                   sha256="0" * 64)
+    opened = []
+
+    def opener(url, timeout=None):
+        opened.append(url)
+        return open(arc, "rb")
+    with pytest.raises(WineError, match="checksum"):
+        wine.download(data, pin, lambda m: None, opener=opener)
+    assert opened == ["file:///a.tar.xz"]
+
+
+def test_download_reports_the_unpack_phase(tmp_path):
+    data = tmp_path / "data"
+    arc = _archive(tmp_path)
+    calls = []
+    wine.download(data, _pin_for(arc), lambda m: None,
+                  progress=lambda *a: calls.append(a), opener=_opener_for(arc))
+    unpack = [c for c in calls if c[0] == "unpack"]
+    assert unpack and unpack[-1][1] == unpack[-1][2] > 0
+    assert calls.index(unpack[0]) > max(i for i, c in enumerate(calls) if c[0] == "download")
+
+
+def test_download_removes_older_pinned_folders(tmp_path):
+    data = tmp_path / "data"
+    _own(data, "wine-10.0-amd64-wow64")
+    (data / "wine" / "keepme").mkdir()
+    arc = _archive(tmp_path)
+    wine.download(data, _pin_for(arc), lambda m: None, opener=_opener_for(arc))
+    assert not (data / "wine" / "wine-10.0-amd64-wow64").exists()
+    assert (data / "wine" / "keepme").is_dir()
+    assert (data / "wine" / FOLDER / "bin" / "wine").is_file()
+
+
+def test_find_wine_restores_an_interrupted_swap(tmp_path):
+    exe = _own(tmp_path)
+    old = exe.parents[1].with_name(FOLDER + ".old")
+    exe.parents[1].rename(old)
+    found, why = _find(tmp_path)
+    assert found is not None and found.source == "downloaded"
+    assert (tmp_path / "wine" / FOLDER / "bin" / "wine").is_file() and not old.exists()
+
+
+def test_find_wine_returns_codes(tmp_path):
+    assert _find(tmp_path) == (None, "none")
+    old = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "wine-9.0\n", "")
+    assert _find(tmp_path, which=lambda n: "/w", run=old) == (None, "too-old:9.0")
+    bad = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "")
+    assert _find(tmp_path, which=lambda n: "/w", run=bad) == (None, "unreadable")
+    assert wine.explain("none") == "no Wine found"
+
+
+def test_load_pinned_reads_the_old_url_key(tmp_path):
+    f = tmp_path / "w.json"
+    f.write_text(json.dumps({"version": "11.0", "url": "https://x/y.tar.xz",
+                             "size": 1, "sha256": "ab", "folder": FOLDER}))
+    assert wine.load_pinned(f).urls == ("https://x/y.tar.xz",)

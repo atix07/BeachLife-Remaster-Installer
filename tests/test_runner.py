@@ -726,3 +726,36 @@ def test_a_missing_tahoma_font_stops_the_linux_install(tmp_path, monkeypatch):
     assert ok is False
     assert any("tahomabd.ttf" in m for m in logged)
     assert not backup.exists(game)
+
+
+def test_get_wine_downloads_under_the_lock_and_returns_the_wine(tmp_path, monkeypatch):
+    import hashlib
+    import tarfile
+    from types import SimpleNamespace
+    from installer import platforms, wine
+    folder = "wine-11.0-amd64-wow64"
+    src = tmp_path / "src" / folder / "bin"
+    src.mkdir(parents=True)
+    (src / "wine").write_bytes(b"#!/bin/sh\n")
+    arc = tmp_path / "pack" / (folder + ".tar.xz")
+    arc.parent.mkdir()
+    with tarfile.open(arc, "w:xz") as tar:
+        tar.add(tmp_path / "src" / folder, arcname=folder)
+    raw = arc.read_bytes()
+    pin = wine.Pinned("11.0", (arc.as_uri(),), len(raw),
+                      hashlib.sha256(raw).hexdigest(), folder)
+    data = tmp_path / "data"
+    monkeypatch.setattr(platforms, "current",
+                        lambda: SimpleNamespace(NAME="linux", data_dir=lambda: data))
+    monkeypatch.setattr(wine, "load_pinned", lambda path=None: pin)
+    real = wine.download
+    monkeypatch.setattr(wine, "download", lambda d, p, log, progress=None, **kw:
+                        real(d, p, log, progress, opener=lambda u, timeout=None:
+                             open(arc, "rb")))
+    seen = []
+    got = runner.get_wine(lambda m: None, lambda *a: seen.append(a))
+    assert got.source == "downloaded" and (data / "wine" / folder / "bin" / "wine").is_file()
+    assert seen and seen[-1][0] == "unpack"
+    # a second call finds it and does not download again
+    monkeypatch.setattr(wine, "download", lambda *a, **k: 1 / 0)
+    assert runner.get_wine(lambda m: None) == got

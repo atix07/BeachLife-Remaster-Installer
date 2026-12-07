@@ -194,21 +194,17 @@ def _get_wine(log) -> int:
     if not _is_linux():
         log("Wine is only used on Linux.")
         return 1
-    data = platforms.current().data_dir()
     try:
-        found, _ = wine.find_wine(data)
-        if found is not None and found.source == "downloaded":
-            log(f"state: wine-ok {_dotted(found.version)}")
-            return 0
-        pinned = wine.load_pinned()
         last = [-1]
 
-        def progress(done, total):
+        def progress(phase, done, total):
+            if phase != "download":
+                return
             pct = done * 100 // total if total else 100
             if pct // 10 != last[0]:
                 last[0] = pct // 10
                 log(f"  {pct}%")
-        got = wine.download(data, pinned, log, progress)
+        got = runner.get_wine(log, progress)
     except KeyboardInterrupt:
         log("Cancelled.")
         return 1

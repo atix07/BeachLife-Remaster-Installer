@@ -109,9 +109,9 @@ def check(game_dir):
         return Blocked("no-display",
                        "No display found. Start the game from your desktop "
                        "session.")
-    found, reason = wine.find_wine(plat.data_dir())
+    found, code = wine.find_wine(plat.data_dir())
     if found is None:
-        return Blocked("no-wine", reason or
+        return Blocked("no-wine", wine.explain(code) or
                        "Wine 10.0 or newer is needed to run the game.")
     size = plat.screen_size()
     gamescope = None

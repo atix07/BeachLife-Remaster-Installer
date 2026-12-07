@@ -20,6 +20,7 @@ from pathlib import Path
 MIN_VERSION = (10, 0)
 CHUNK = 1 << 20
 PREFIX_TIMEOUT = 900          # seconds; a first wineboot measured 140 s
+_SECTION = "[Software\\\\Wine\\\\X11 Driver]"
 _VERSION = re.compile(r"^wine-(\d+)\.(\d+)")
 _REG_ADD = ["reg", "add", "HKCU\\Software\\Wine\\X11 Driver", "/v",
             "EmulateModeset", "/t", "REG_SZ", "/d", "Y", "/f"]
@@ -32,10 +33,14 @@ class WineError(Exception):
 @dataclass(frozen=True)
 class Pinned:
     version: str
-    url: str
+    urls: tuple          # mirrors, tried in order
     size: int
     sha256: str
     folder: str
+
+    @property
+    def url(self):
+        return self.urls[0]
 
 
 @dataclass(frozen=True)
@@ -55,7 +60,11 @@ def load_pinned(path=None):
     path = Path(path) if path else default_pinned_path()
     try:
         raw = json.loads(path.read_bytes().decode("utf-8"))
-        return Pinned(version=str(raw["version"]), url=str(raw["url"]),
+        urls = raw["urls"] if "urls" in raw else [raw["url"]]
+        if isinstance(urls, str) or not urls:
+            raise ValueError("urls must be a non-empty list")
+        return Pinned(version=str(raw["version"]),
+                      urls=tuple(str(u) for u in urls),
                       size=int(raw["size"]), sha256=str(raw["sha256"]).lower(),
                       folder=str(raw["folder"]))
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -71,31 +80,52 @@ def _dotted(version):
     return f"{version[0]}.{version[1]}"
 
 
+def explain(code):
+    """The sentence for a find_wine code. An unknown text passes through."""
+    if code == "none":
+        return "no Wine found"
+    if code == "unreadable":
+        return "Wine could not be checked: its version could not be read"
+    if code and code.startswith("too-old:"):
+        return (f"Wine {code[len('too-old:'):]} is too old; "
+                f"{_dotted(MIN_VERSION)} or newer is needed")
+    return code or ""
+
+
 def find_wine(data_dir, which=shutil.which, run=None, pinned=None):
-    """(Wine, "") or (None, reason). The own downloaded build wins."""
+    """(Wine, None) or (None, code): "none", "too-old:<x.y>" or "unreadable"
+    (`explain` words them). The own downloaded build wins."""
     try:
         pinned = pinned or load_pinned()
-    except WineError as exc:
-        return None, str(exc)
-    exe = Path(data_dir) / "wine" / pinned.folder / "bin" / "wine"
+    except WineError:
+        return None, "unreadable"
+    root = Path(data_dir) / "wine"
+    final = root / pinned.folder
+    aside = root / (pinned.folder + ".old")
+    if not final.exists() and aside.is_dir():
+        # a swap that was cut off: the build that worked goes back
+        try:
+            aside.rename(final)
+        except OSError:
+            pass
+    exe = final / "bin" / "wine"
     if exe.is_file():
         return Wine((str(exe),), parse_version("wine-" + pinned.version)
-                    or MIN_VERSION, "downloaded"), ""
+                    or MIN_VERSION, "downloaded"), None
     path = which("wine")
     if not path:
-        return None, "no Wine found"
+        return None, "none"
     run = run or subprocess.run
     try:
         out = run([path, "--version"], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
-        return None, f"{path} does not run"
+        return None, "unreadable"
     version = parse_version(out.stdout) if out.returncode == 0 else None
     if version is None:
-        return None, f"{path} did not report a Wine version"
+        return None, "unreadable"
     if version < MIN_VERSION:
-        return None, (f"Wine {_dotted(version)} is too old; "
-                      f"{_dotted(MIN_VERSION)} or newer is needed")
-    return Wine((path,), version, "system"), ""
+        return None, f"too-old:{_dotted(version)}"
+    return Wine((path,), version, "system"), None
 
 
 def _clean(*paths):
@@ -110,50 +140,100 @@ def _clean(*paths):
                 pass
 
 
+class _Mismatch(WineError):
+    """A wrong checksum or size: another mirror would not help."""
+
+
+class _Network(WineError):
+    """The fetch failed; the next mirror may work."""
+
+
+def _fetch(url, partial_file, pinned, progress, opener):
+    digest = hashlib.sha256()
+    done = 0
+    try:
+        with opener(url, timeout=60) as resp, open(partial_file, "wb") as out:
+            while True:
+                chunk = resp.read(CHUNK)
+                if not chunk:
+                    break
+                out.write(chunk)
+                digest.update(chunk)
+                done += len(chunk)
+                if done > pinned.size:
+                    raise _Mismatch("the Wine download is larger than "
+                                    f"expected ({pinned.size} bytes); stopped")
+                if progress:
+                    progress("download", done, pinned.size)
+    except (OSError, http.client.HTTPException) as exc:
+        raise _Network(f"the Wine download failed: {exc}")
+    if done != pinned.size:
+        raise _Network(f"the Wine download is incomplete: got {done} of "
+                       f"{pinned.size} bytes")
+    if digest.hexdigest() != pinned.sha256.lower():
+        raise _Mismatch("the Wine download does not match its checksum")
+
+
+def _unpack(partial_file, partial_dir, progress):
+    try:
+        with tarfile.open(partial_file, "r:xz") as tar:
+            members = tar.getmembers()
+            total = len(members)
+
+            def counted():
+                for n, member in enumerate(members, 1):
+                    yield member
+                    if progress:
+                        progress("unpack", n, total)
+            tar.extractall(partial_dir, members=counted(), filter="data")
+            if progress and not total:
+                progress("unpack", 0, 0)
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise WineError(f"the Wine archive could not be unpacked: {exc}")
+
+
+def _sweep_old_builds(root, keep):
+    """Older pinned builds (wine-*) go; other folders stay."""
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return
+    for p in entries:
+        if p.is_dir() and p.name.startswith("wine-") and p.name != keep:
+            _clean(p)
+
+
 def download(data_dir, pinned, log, progress=None, opener=urllib.request.urlopen):
+    """Fetch, verify and unpack the pinned Wine. `progress(phase, done,
+    total)`: phase "download" counts bytes, "unpack" counts archive members."""
     root = Path(data_dir) / "wine"
     downloads = root / "downloads"
-    name = pinned.url.rsplit("/", 1)[-1]
-    partial_file = downloads / (name + ".partial")
     partial_dir = root / ".partial"
     final = root / pinned.folder
     aside = root / (pinned.folder + ".old")
+    partial_file = None
     try:
-        _clean(partial_file, partial_dir)
         try:
             downloads.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise WineError(f"could not make the folder for Wine: {exc}")
         log(f"Downloading Wine {pinned.version} ({pinned.size // (1 << 20)} MB)")
-        digest = hashlib.sha256()
-        done = 0
-        try:
-            with opener(pinned.url, timeout=60) as resp, open(partial_file, "wb") as out:
-                while True:
-                    chunk = resp.read(CHUNK)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    digest.update(chunk)
-                    done += len(chunk)
-                    if done > pinned.size:
-                        raise WineError("the Wine download is larger than "
-                                        f"expected ({pinned.size} bytes); stopped")
-                    if progress:
-                        progress(done, pinned.size)
-        except (OSError, http.client.HTTPException) as exc:
-            raise WineError(f"the Wine download failed: {exc}")
-        if done != pinned.size:
-            raise WineError(f"the Wine download is incomplete: got {done} of "
-                            f"{pinned.size} bytes")
-        if digest.hexdigest() != pinned.sha256.lower():
-            raise WineError("the Wine download does not match its checksum")
+        failure = None
+        for url in pinned.urls:
+            partial_file = downloads / (url.rsplit("/", 1)[-1] + ".partial")
+            _clean(partial_file, partial_dir)
+            try:
+                _fetch(url, partial_file, pinned, progress, opener)
+                failure = None
+                break
+            except _Network as exc:
+                failure = exc
+                log(f"{exc}")
+                _clean(partial_file)
+        if failure is not None:
+            raise WineError(str(failure))
         log("Unpacking Wine")
-        try:
-            with tarfile.open(partial_file, "r:xz") as tar:
-                tar.extractall(partial_dir, filter="data")
-        except (tarfile.TarError, OSError, EOFError) as exc:
-            raise WineError(f"the Wine archive could not be unpacked: {exc}")
+        _unpack(partial_file, partial_dir, progress)
         built = partial_dir / pinned.folder
         if not (built / "bin" / "wine").is_file():
             raise WineError(f"the Wine archive has no {pinned.folder}/bin/wine")
@@ -176,16 +256,27 @@ def download(data_dir, pinned, log, progress=None, opener=urllib.request.urlopen
                     pass
             raise WineError(f"could not install Wine: {exc}")
         _clean(aside)
+        _sweep_old_builds(root, pinned.folder)
     finally:
         # any exit, including a cancelled progress callback or Ctrl-C
-        _clean(partial_file, partial_dir)
+        if partial_file is not None:
+            _clean(partial_file)
+        _clean(partial_dir)
     return Wine((str(final / "bin" / "wine"),),
                 parse_version("wine-" + pinned.version) or MIN_VERSION, "downloaded")
 
 
 def wine_env(wine, data_dir, base=None):
     env = dict(os.environ if base is None else base)
-    env.pop("WINDIR", None)
+    for name in ("WINDIR", "WINEARCH", "WINESERVER", "WINELOADER", "WINEDLLPATH"):
+        env.pop(name, None)
+    if getattr(sys, "frozen", False):
+        # the bundle's libraries are for the launcher, not for Wine
+        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if orig is None:
+            env.pop("LD_LIBRARY_PATH", None)
+        else:
+            env["LD_LIBRARY_PATH"] = orig
     env["WINEPREFIX"] = str(Path(data_dir) / "prefix")
     env["WINEDLLOVERRIDES"] = "mscoree=;mshtml=;winemenubuilder.exe=d"
     # fixme-all keeps Wine's err: lines for wine.log; the player's own wins
@@ -202,6 +293,27 @@ def _tail(out):
     return "\n".join(text.splitlines()[-10:])
 
 
+def _has_modeset(prefix):
+    """True when user.reg already holds EmulateModeset=Y."""
+    try:
+        text = (prefix / "user.reg").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    inside = False
+    for line in text.splitlines():
+        if line.startswith("["):
+            inside = line.startswith(_SECTION)
+        elif inside and line.strip() == '"EmulateModeset"="Y"':
+            return True
+    return False
+
+
+def _wineserver(wine):
+    if wine.source == "downloaded":
+        return str(Path(wine.command[0]).with_name("wineserver"))
+    return "wineserver"
+
+
 def ensure_prefix(wine, data_dir, log, run=subprocess.run):
     env = wine_env(wine, data_dir)
     prefix = Path(data_dir) / "prefix"
@@ -209,13 +321,19 @@ def ensure_prefix(wine, data_dir, log, run=subprocess.run):
     if not (prefix / "system.reg").is_file():
         steps.append(("create the Wine prefix (the first time can take a few "
                       "minutes)", [*wine.command, "wineboot", "--init"]))
-    steps.append(("set the display mode", [*wine.command, *_REG_ADD]))
+    if not _has_modeset(prefix):
+        steps.append(("set the display mode", [*wine.command, *_REG_ADD]))
     for what, argv in steps:
         log(f"Wine: {what}")
         try:
             out = run(argv, env=env, capture_output=True, text=True,
                       errors="replace", timeout=PREFIX_TIMEOUT)
         except subprocess.TimeoutExpired:
+            try:   # a stuck wineboot leaves its wineserver running
+                run([_wineserver(wine), "-k"], env=env, capture_output=True,
+                    text=True, errors="replace", timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                pass
             raise WineError(f"Wine did not finish trying to {what} in "
                             f"{PREFIX_TIMEOUT // 60} minutes; it may be stuck. "
                             f"Try again, or remove the folder {prefix} and "

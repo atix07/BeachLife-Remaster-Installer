@@ -531,3 +531,19 @@ def restore(game_dir, log, on_refused=None) -> bool:
     log("Restored. BLSprite.dat keeps a few MB of unused space, which the "
         "game ignores.")
     return True
+
+
+def get_wine(log, progress=None):
+    """The launcher's own Wine: the downloaded one when it is there, else
+    fetch the pinned build. Raises wine.WineError. `progress(phase, done,
+    total)` as wine.download. `wine` is imported here, not at module level:
+    the Windows window imports this module and must not load urllib."""
+    from installer import wine
+    plat = platforms.current()
+    if plat.NAME != "linux":
+        raise wine.WineError("Wine is only used on Linux.")
+    data = plat.data_dir()
+    found, _ = wine.find_wine(data)
+    if found is not None and found.source == "downloaded":
+        return found
+    return wine.download(data, wine.load_pinned(), log, progress)

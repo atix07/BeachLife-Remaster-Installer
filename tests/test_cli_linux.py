@@ -67,7 +67,7 @@ class Rig:
         monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (
             Wine((sys.executable, FAKE), (11, 0), "system"), ""))
         monkeypatch.setattr(cli.wine, "load_pinned", lambda path=None: Pinned(
-            "11.0", "https://example.invalid/w.tar.xz", 73144724, "0" * 64, FOLDER))
+            "11.0", ("https://example.invalid/w.tar.xz",), 73144724, "0" * 64, FOLDER))
 
     def _popen(self, argv, **kw):
         self.popen_calls.append((argv, kw))
@@ -261,7 +261,7 @@ def test_get_wine_reports_wine_ok(tmp_path, monkeypatch, capsys):
     r = Rig(tmp_path, monkeypatch)
     arc = _archive(tmp_path)
     raw = arc.read_bytes()
-    pin = Pinned("11.0", arc.as_uri(), len(raw), hashlib.sha256(raw).hexdigest(),
+    pin = Pinned("11.0", (arc.as_uri(),), len(raw), hashlib.sha256(raw).hexdigest(),
                  FOLDER)
     monkeypatch.setattr(cli.wine, "load_pinned", lambda path=None: pin)
     monkeypatch.setattr(cli.wine, "find_wine",
