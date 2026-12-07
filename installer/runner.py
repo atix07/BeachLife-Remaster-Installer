@@ -25,7 +25,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from installer import backup, editions, manifest, preflight, steps
+from installer import backup, disc, editions, manifest, preflight, steps
 
 # One constant, owned by steps.py: the manifest records the same version the
 # main-menu badge shows. Two copies used to be kept in step by hand.
@@ -225,6 +225,62 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
         files=list(backup.BACKED_UP)))
     log("Done.")
     return True
+
+
+UNPACK_TICKS = 8
+UNPACK_LABEL = "Unpacking the game from your disc"
+
+
+def install_from_disc(disc_path, game_dir, payload_dir, options, log, progress) -> bool:
+    """Unpack the game from the player's disc image or folder into `game_dir`,
+    then run `install`. The unpack counts as `UNPACK_TICKS` ticks ahead of the
+    install's own steps. Returns False, with the reason logged, on any failure.
+    """
+    game_dir, payload_dir = Path(game_dir), Path(payload_dir)
+    manifest_file = disc.manifest_path(payload_dir)
+    if not manifest_file.is_file():
+        log("payload is missing disc/english.json")
+        return False
+    try:
+        source = disc.open_source(disc_path)
+    except disc.DiscError as exc:
+        log(str(exc))
+        return False
+    with source:
+        try:
+            known = disc.load_manifest(manifest_file)
+        except disc.DiscError as exc:
+            log(str(exc))
+            return False
+        report = disc.recognise(source, known)
+        for message in report.messages:
+            log(message)
+        if not report.ok:
+            return False
+
+        total = UNPACK_TICKS + len(steps.build(game_dir, payload_dir, options))
+        last = [-1]
+
+        def unpack_progress(done, size):
+            tick = min(UNPACK_TICKS, done * UNPACK_TICKS // size) if size else 0
+            if tick != last[0]:
+                last[0] = tick
+                progress(tick, total, UNPACK_LABEL)
+
+        unpack_progress(0, 1)
+        try:
+            disc.unpack(source, game_dir, known, log, unpack_progress)
+        except disc.DiscError as exc:
+            log(str(exc))
+            log("Nothing has been installed.")
+            return False
+
+    log(f"The game is installed in {game_dir}.")
+    ok = install(game_dir, payload_dir, options, log,
+                 lambda i, n, label: progress(UNPACK_TICKS + i, UNPACK_TICKS + n, label))
+    if not ok:
+        log("The game itself is installed and original; only the remaster step failed.")
+    return ok
 
 
 def restore(game_dir, log) -> bool:

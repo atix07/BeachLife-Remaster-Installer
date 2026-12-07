@@ -11,7 +11,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from installer import preflight, runner, steps
+from installer import disc, preflight, runner, steps
 
 
 def default_payload_dir() -> Path:
@@ -55,6 +55,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-multicore", action="store_true",
                     help="do not install the multi-core renderer; the game "
                          "runs single-core as before")
+    ap.add_argument("--from-disc", default=None, metavar="PATH",
+                    help="install the game from your Beach Life disc image "
+                         "(.iso, .bin/.cue or a copied folder) into --game-dir "
+                         "first, then remaster it. With --check: only say "
+                         "whether the disc is recognised")
     ap.add_argument("--restore", action="store_true",
                     help="undo a previous install and exit")
     ap.add_argument("--check", action="store_true",
@@ -69,7 +74,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.from_disc and args.restore:
+        parser.error("--restore cannot be combined with --from-disc")
     payload = Path(args.payload_dir) if args.payload_dir \
         else default_payload_dir()
 
@@ -97,7 +105,29 @@ def main(argv=None) -> int:
             log_file.close()
 
 
+def _check_disc(args, payload, log) -> int:
+    """Recognise the disc against the payload's manifest; write nothing."""
+    try:
+        manifest_file = disc.manifest_path(payload)
+        if not manifest_file.is_file():
+            raise disc.DiscError("payload is missing disc/english.json")
+        known = disc.load_manifest(manifest_file)
+        with disc.open_source(args.from_disc) as source:
+            report = disc.recognise(source, known)
+    except disc.DiscError as exc:
+        log(str(exc))
+        log("state: disc-refused")
+        return 1
+    for message in report.messages:
+        log(message)
+    log("state: disc-ok" if report.ok else "state: disc-refused")
+    return 0 if report.ok else 1
+
+
 def _run(args, payload, log) -> int:
+    if args.check and args.from_disc:
+        return _check_disc(args, payload, log)
+
     if args.check:
         report = preflight.check(args.game_dir)
         for message in report.messages:
@@ -126,7 +156,11 @@ def _run(args, payload, log) -> int:
             return
         print(f"  ({i}/{total}) {label}", flush=True)
 
-    ok = runner.install(args.game_dir, payload, options, log, progress)
+    if args.from_disc:
+        ok = runner.install_from_disc(args.from_disc, args.game_dir, payload,
+                                      options, log, progress)
+    else:
+        ok = runner.install(args.game_dir, payload, options, log, progress)
     return 0 if ok else 1
 
 
