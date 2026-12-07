@@ -197,7 +197,7 @@ Wine prefix beside it, so your `~/.wine` is never touched.
 
 ```
 python -m installer.cli --from-disc /path/to/Beachlife.iso    # install from your disc
-python -m installer.cli --get-wine                            # download Wine (about 70 MB)
+python -m installer.cli --get-wine                            # download Wine (69 MB)
 python -m installer.cli --play                                # start the game
 ```
 
@@ -366,7 +366,9 @@ BeachLifeRemaster.exe --game-dir "..." --log-file install.log
 | `--payload-dir` | override the bundled payload (development) |
 
 `--play` cannot be combined with `--check`, `--restore` or `--from-disc`, and
-`--get-wine` only with `--play`; the command refuses those combinations.
+`--get-wine` only alone or with `--play` (not with `--game-dir` on its own,
+which would download Wine and never install); the command refuses those
+combinations.
 
 A windowed build has no console, so `--log-file` is the only way to see the
 output — and the right thing to attach to a bug report.

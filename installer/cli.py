@@ -104,6 +104,9 @@ def parse_args(argv=None):
     if args.play and (args.check or args.restore or args.from_disc):
         parser.error("--play cannot be combined with --check, --restore "
                      "or --from-disc")
+    if args.get_wine and not args.play and args.game_dir is not None:
+        parser.error("--get-wine with --game-dir would drop the install; "
+                     "use --get-wine alone, or with --play")
     if args.get_wine and (args.check or args.restore or args.from_disc):
         parser.error("--get-wine can only be combined with --play")
     if args.game_dir is None:
@@ -176,6 +179,8 @@ def _holds_the_game(game_dir) -> bool:
 
 
 _MIN_SCREEN = (1920, 1080)
+PLAY_CHECK_SECONDS = 5           # how long --play waits to see the game stay up
+_LOG_TAIL_LINES = 20
 _popen = subprocess.Popen        # tests replace it; nothing real starts
 
 
@@ -225,6 +230,9 @@ def _get_wine(log) -> int:
                 last[0] = pct // 10
                 log(f"  {pct}%")
         got = wine.download(data, pinned, log, progress)
+    except KeyboardInterrupt:
+        log("Cancelled.")
+        return 1
     except wine.WineError as exc:
         log("state: wine-failed")
         log(str(exc))
@@ -248,13 +256,43 @@ def _download_offer() -> str:
             "distribution.")
 
 
+def _windows_copy(game_dir, made) -> bool:
+    """Was this folder remastered for Windows (DDrawCompat in it)? A manifest
+    with no target (a stage 1 install) counts as Windows."""
+    if (made.options or {}).get("target") != "wine":
+        return True
+    try:
+        return any(p.name.lower() == "ddraw.dll" for p in Path(game_dir).iterdir())
+    except OSError:
+        return False
+
+
+def _log_tail(logfile):
+    try:
+        text = Path(logfile).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return text.splitlines()[-_LOG_TAIL_LINES:]
+
+
+def _stopped_at_once(found, code, logfile, log) -> int:
+    log(f"The game stopped right away (exit code {code}). Wine's log is "
+        f"{logfile}.")
+    for line in _log_tail(logfile):
+        log("  " + line)
+    if found.source == "system":
+        log("This Wine is the one from your system. Run again with "
+            "--play --get-wine to use the launcher's own Wine.")
+    return 1
+
+
 def _play(args, log) -> int:
     game_dir = Path(args.game_dir)
     try:
-        remastered = manifest.read(game_dir) is not None
+        made = manifest.read(game_dir)
     except manifest.ManifestError:
-        remastered = False
-    if not remastered:
+        made = None
+    if made is None:
         log(f"{game_dir} is not remastered yet. Install first.")
         return 1
     if not _is_linux():
@@ -267,6 +305,11 @@ def _play(args, log) -> int:
         log("Started.")
         return 0
 
+    if _windows_copy(game_dir, made):
+        log(f"{game_dir} was remastered for Windows. Run the installer on it "
+            "here first (without --play). Windows will then need its own "
+            "installer run again.")
+        return 1
     if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         log("No display found. Start the game from your desktop session.")
         return 1
@@ -289,15 +332,21 @@ def _play(args, log) -> int:
                 return 1
             gamescope = size
         wine.ensure_prefix(found, data, log)
-        wine.start(found, game_dir, data, gamescope=gamescope, popen=_popen)
+        proc = wine.start(found, game_dir, data, gamescope=gamescope,
+                          popen=_popen)
     except wine.WineError as exc:
         log(str(exc))
         return 1
     except OSError as exc:
         log(f"could not start the game: {exc}")
         return 1
-    log(f"Started. Wine's output goes to {Path(data) / 'logs' / 'wine.log'}.")
-    return 0
+    logfile = Path(data) / "logs" / "wine.log"
+    try:
+        code = proc.wait(timeout=PLAY_CHECK_SECONDS)
+    except subprocess.TimeoutExpired:
+        log(f"Started. Wine's output goes to {logfile}.")
+        return 0
+    return _stopped_at_once(found, code, logfile, log)
 
 
 def _run(args, payload, log) -> int:

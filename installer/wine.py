@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import tarfile
 import urllib.request
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from pathlib import Path
 
 MIN_VERSION = (10, 0)
 CHUNK = 1 << 20
+PREFIX_TIMEOUT = 900          # seconds; a first wineboot measured 140 s
 _VERSION = re.compile(r"^wine-(\d+)\.(\d+)")
 _REG_ADD = ["reg", "add", "HKCU\\Software\\Wine\\X11 Driver", "/v",
             "EmulateModeset", "/t", "REG_SZ", "/d", "Y", "/f"]
@@ -47,11 +49,6 @@ def default_pinned_path():
     if getattr(sys, "frozen", False):
         return Path(sys._MEIPASS) / "payload" / "wine.json"   # noqa: SLF001
     return Path(__file__).with_name("data") / "wine.json"
-
-
-def pinned_path(payload_dir):
-    """Where the frozen app finds wine.json: the payload carries a copy."""
-    return Path(payload_dir) / "wine.json"
 
 
 def load_pinned(path=None):
@@ -120,6 +117,7 @@ def download(data_dir, pinned, log, progress=None, opener=urllib.request.urlopen
     partial_file = downloads / (name + ".partial")
     partial_dir = root / ".partial"
     final = root / pinned.folder
+    aside = root / (pinned.folder + ".old")
     try:
         _clean(partial_file, partial_dir)
         try:
@@ -138,6 +136,9 @@ def download(data_dir, pinned, log, progress=None, opener=urllib.request.urlopen
                     out.write(chunk)
                     digest.update(chunk)
                     done += len(chunk)
+                    if done > pinned.size:
+                        raise WineError("the Wine download is larger than "
+                                        f"expected ({pinned.size} bytes); stopped")
                     if progress:
                         progress(done, pinned.size)
         except (OSError, http.client.HTTPException) as exc:
@@ -156,15 +157,28 @@ def download(data_dir, pinned, log, progress=None, opener=urllib.request.urlopen
         built = partial_dir / pinned.folder
         if not (built / "bin" / "wine").is_file():
             raise WineError(f"the Wine archive has no {pinned.folder}/bin/wine")
-        _clean(final)
+        moved = False
+        if final.exists():
+            # A working build stays until the new one is in place.
+            _clean(aside)
+            try:
+                final.rename(aside)
+            except OSError as exc:
+                raise WineError(f"could not replace the installed Wine: {exc}")
+            moved = True
         try:
             built.rename(final)
         except OSError as exc:
+            if moved:
+                try:
+                    aside.rename(final)
+                except OSError:
+                    pass
             raise WineError(f"could not install Wine: {exc}")
-    except WineError:
-        _clean(partial_file, partial_dir, final)
-        raise
-    _clean(partial_file, partial_dir)
+        _clean(aside)
+    finally:
+        # any exit, including a cancelled progress callback or Ctrl-C
+        _clean(partial_file, partial_dir)
     return Wine((str(final / "bin" / "wine"),),
                 parse_version("wine-" + pinned.version) or MIN_VERSION, "downloaded")
 
@@ -173,8 +187,9 @@ def wine_env(wine, data_dir, base=None):
     env = dict(os.environ if base is None else base)
     env.pop("WINDIR", None)
     env["WINEPREFIX"] = str(Path(data_dir) / "prefix")
-    env["WINEDLLOVERRIDES"] = "mscoree=;mshtml="
-    env["WINEDEBUG"] = "-all"
+    env["WINEDLLOVERRIDES"] = "mscoree=;mshtml=;winemenubuilder.exe=d"
+    # fixme-all keeps Wine's err: lines for wine.log; the player's own wins
+    env["WINEDEBUG"] = env.get("WINEDEBUG") or "fixme-all"
     if wine.source == "downloaded":
         bindir = str(Path(wine.command[0]).parent)
         old = env.get("PATH")
@@ -192,17 +207,19 @@ def ensure_prefix(wine, data_dir, log, run=subprocess.run):
     prefix = Path(data_dir) / "prefix"
     steps = []
     if not (prefix / "system.reg").is_file():
-        steps.append(("create the Wine prefix", [*wine.command, "wineboot", "--init"]))
+        steps.append(("create the Wine prefix (the first time can take a few "
+                      "minutes)", [*wine.command, "wineboot", "--init"]))
     steps.append(("set the display mode", [*wine.command, *_REG_ADD]))
     for what, argv in steps:
         log(f"Wine: {what}")
         try:
             out = run(argv, env=env, capture_output=True, text=True,
-                      errors="replace", timeout=300)
+                      errors="replace", timeout=PREFIX_TIMEOUT)
         except subprocess.TimeoutExpired:
-            raise WineError(f"Wine did not finish trying to {what} in 5 minutes; "
-                            "it may be stuck. Try again, or remove the prefix "
-                            "folder and start over.")
+            raise WineError(f"Wine did not finish trying to {what} in "
+                            f"{PREFIX_TIMEOUT // 60} minutes; it may be stuck. "
+                            f"Try again, or remove the folder {prefix} and "
+                            "start over.")
         except OSError as exc:
             raise WineError(f"could not {what}: {exc}")
         if out.returncode != 0:
@@ -220,8 +237,11 @@ def start(wine, game_dir, data_dir, gamescope=None, popen=subprocess.Popen):
     logs.mkdir(parents=True, exist_ok=True)
     logfile = open(logs / "wine.log", "ab")
     try:
-        popen(argv, env=wine_env(wine, data_dir), cwd=str(game_dir),
-              stdin=subprocess.DEVNULL, stdout=logfile, stderr=logfile,
-              start_new_session=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        logfile.write(f"--- {stamp} start: {argv}\n".encode("utf-8", "replace"))
+        logfile.flush()
+        return popen(argv, env=wine_env(wine, data_dir), cwd=str(game_dir),
+                     stdin=subprocess.DEVNULL, stdout=logfile, stderr=logfile,
+                     start_new_session=True)
     finally:
         logfile.close()

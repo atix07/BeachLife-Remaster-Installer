@@ -178,10 +178,15 @@ def test_wine_env_overrides_the_players_prefix(tmp_path):
         "WINEPREFIX": "/home/x/.wine", "WINEDLLOVERRIDES": "foo",
         "WINDIR": "C:\\x", "PATH": "/usr/bin", "WINEDEBUG": "+all"})
     assert env["WINEPREFIX"] == str(tmp_path / "prefix")
-    assert env["WINEDLLOVERRIDES"] == "mscoree=;mshtml="
-    assert env["WINEDEBUG"] == "-all"
+    assert env["WINEDLLOVERRIDES"] == "mscoree=;mshtml=;winemenubuilder.exe=d"
+    assert env["WINEDEBUG"] == "+all"            # the player's own is kept
     assert "WINDIR" not in env
     assert env["PATH"].startswith(str(Path("/x/bin")) + os.pathsep + "/usr/bin")
+
+
+def test_wine_env_logs_wines_errors_by_default(tmp_path):
+    w = Wine(command=("/usr/bin/wine",), version=(11, 0), source="system")
+    assert wine.wine_env(w, tmp_path, base={})["WINEDEBUG"] == "fixme-all"
 
 
 def test_wine_env_leaves_path_for_a_system_wine(tmp_path):
@@ -226,14 +231,16 @@ class _Popen:
     def __call__(self, argv, **kw):
         self.calls.append((argv, kw))
         self.closed_at_call = kw["stdout"].closed
-        return object()
+        self.proc = object()
+        return self.proc
 
 
 def test_start_is_detached_and_logged(tmp_path):
     w = Wine(command=("/usr/bin/wine",), version=(11, 0), source="system")
     game = tmp_path / "game"
     popen = _Popen()
-    wine.start(w, game, tmp_path / "data", popen=popen)
+    proc = wine.start(w, game, tmp_path / "data", popen=popen)
+    assert proc is popen.proc
     argv, kw = popen.calls[0]
     assert argv == ["/usr/bin/wine", "BeachLife.exe"]
     assert kw["start_new_session"] is True
@@ -244,6 +251,16 @@ def test_start_is_detached_and_logged(tmp_path):
     assert kw["stdout"].closed          # the parent's copy is closed afterwards
     assert "WINDIR" not in kw["env"]
     assert kw["env"]["WINEPREFIX"] == str(tmp_path / "data" / "prefix")
+
+
+def test_start_writes_a_header_line_to_the_log(tmp_path):
+    w = Wine(command=("/usr/bin/wine",), version=(11, 0), source="system")
+    for _ in range(2):
+        wine.start(w, tmp_path / "game", tmp_path / "data", popen=_Popen())
+    lines = (tmp_path / "data" / "logs" / "wine.log").read_text().splitlines()
+    assert len(lines) == 2
+    assert all(l.startswith("--- 20") and "['/usr/bin/wine', 'BeachLife.exe']" in l
+               for l in lines)
 
 
 def test_start_through_gamescope(tmp_path):
@@ -310,6 +327,92 @@ def test_ensure_prefix_reports_a_timeout(tmp_path):
     def run(argv, **kw):
         seen.update(kw)
         raise subprocess.TimeoutExpired(argv, 300)
-    with pytest.raises(WineError, match="5 minutes"):
+    with pytest.raises(WineError, match="15 minutes") as exc:
         wine.ensure_prefix(w, tmp_path, lambda m: None, run=run)
-    assert seen["timeout"] == 300 and seen["errors"] == "replace"
+    assert str(tmp_path / "prefix") in str(exc.value)
+    assert seen["timeout"] == wine.PREFIX_TIMEOUT == 900
+    assert seen["errors"] == "replace"
+
+
+def test_ensure_prefix_says_the_first_time_takes_a_while(tmp_path, monkeypatch):
+    w, _ = _fake(monkeypatch, tmp_path)
+    lines = []
+    wine.ensure_prefix(w, tmp_path / "data", lines.append)
+    assert any("a few minutes" in l for l in lines)
+
+
+def _build(tmp_path, folder=FOLDER):
+    exe = _own(tmp_path, folder)
+    exe.write_bytes(b"working build")
+    return exe
+
+
+def test_a_failed_download_keeps_a_working_build(tmp_path):
+    exe = _build(tmp_path)
+    pin = _pin(url="https://example.invalid/w.tar.xz", size=10, sha256="0" * 64)
+
+    def opener(url, timeout=None):
+        raise OSError("no network")
+    with pytest.raises(WineError):
+        wine.download(tmp_path, pin, lambda m: None, opener=opener)
+    assert exe.read_bytes() == b"working build"
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_successful_download_replaces_a_build_and_drops_the_old_one(tmp_path):
+    exe = _build(tmp_path / "data")
+    arc = _archive(tmp_path)
+    wine.download(tmp_path / "data", _pin_for(arc), lambda m: None,
+                  opener=_opener_for(arc))
+    assert exe.read_bytes() == b"#!/bin/sh\n"
+    assert not list((tmp_path / "data" / "wine").glob("*.old"))
+
+
+def test_a_failed_rename_puts_the_old_build_back(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    exe = _build(data)
+    arc = _archive(tmp_path)
+    real = Path.rename
+
+    def rename(self, target):
+        if self.name == FOLDER and self.parent.name == ".partial":
+            raise OSError("disk full")
+        return real(self, target)
+    monkeypatch.setattr(Path, "rename", rename)
+    with pytest.raises(WineError, match="could not install Wine"):
+        wine.download(data, _pin_for(arc), lambda m: None, opener=_opener_for(arc))
+    assert exe.read_bytes() == b"working build"
+    assert _leftovers(data) == []
+    assert not list((data / "wine").glob("*.old"))
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, RuntimeError])
+def test_an_interrupted_download_cleans_up_and_reraises(tmp_path, exc):
+    data = tmp_path / "data"
+    arc = _archive(tmp_path)
+
+    def progress(done, total):
+        raise exc("stop")
+    with pytest.raises(exc):
+        wine.download(data, _pin_for(arc), lambda m: None, progress=progress,
+                      opener=_opener_for(arc))
+    assert _leftovers(data) == []
+
+
+def test_download_stops_at_the_pinned_size(tmp_path):
+    class Endless:
+        reads = 0
+
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+        def read(self, n):
+            Endless.reads += 1
+            assert Endless.reads < 5, "kept reading past the pinned size"
+            return b"x" * 100
+
+    data = tmp_path / "data"
+    pin = _pin(size=150, sha256="0" * 64)
+    with pytest.raises(WineError, match="larger than expected"):
+        wine.download(data, pin, lambda m: None, opener=lambda u, timeout=None: Endless())
+    assert _leftovers(data) == []

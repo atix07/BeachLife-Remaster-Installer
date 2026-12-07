@@ -5,8 +5,8 @@ tmp_path: the platform is a stub, Wine is tests/fakewine.py and Popen is a
 recorder.
 """
 import hashlib
-import io
 import json
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -21,6 +21,20 @@ FAKE = str(Path(__file__).with_name("fakewine.py"))
 FOLDER = "wine-11.0-amd64-wow64"
 
 
+class FakeProc:
+    """The game's process: still running, unless `code` is set."""
+
+    def __init__(self, code=None):
+        self.code = code
+        self.waited = []
+
+    def wait(self, timeout=None):
+        self.waited.append(timeout)
+        if self.code is None:
+            raise subprocess.TimeoutExpired("game", timeout)
+        return self.code
+
+
 class Rig:
     """A stub platform plus the recorders the tests read."""
 
@@ -32,6 +46,7 @@ class Rig:
         self.found = None
         self.screen = screen
         self.popen_calls = []
+        self.exit_code = None            # set: the game exits at once with it
         self.lines = []
         self.platform = SimpleNamespace(
             NAME=name, DEFAULT_TARGET="wine" if name == "linux" else "windows",
@@ -53,15 +68,12 @@ class Rig:
 
     def _popen(self, argv, **kw):
         self.popen_calls.append((argv, kw))
-        return object()
+        return FakeProc(self.exit_code)
 
-    def remaster(self, folder=None):
+    def remaster(self, folder=None, target="wine"):
+        options = {"target": target} if target else {}
         manifest.write(folder or self.game, manifest.Manifest(
-            version="1", installed_at="now", source_md5="x"))
-
-    def run(self, *argv, capsys=None):
-        code = cli.main(list(argv))
-        return code
+            version="1", installed_at="now", source_md5="x", options=options))
 
     def wine_calls(self):
         if not self.log.exists():
@@ -161,9 +173,68 @@ def test_play_ignores_the_players_wineprefix(rig, capsys, monkeypatch):
     assert rig.popen_calls[0][1]["env"]["WINEPREFIX"] == str(rig.data / "prefix")
 
 
+def test_play_that_exits_at_once_fails_with_its_code_and_log(rig, capsys):
+    rig.remaster()
+    rig.exit_code = 3
+    log = rig.data / "logs"
+    log.mkdir(parents=True)
+    (log / "wine.log").write_text(
+        "\n".join(f"line {i}" for i in range(30)) + "\n", encoding="utf-8")
+    code, out = play(rig, capsys)
+    assert code == 1
+    assert "stopped right away (exit code 3)" in out
+    assert str(log / "wine.log") in out
+    assert "line 29" in out and "line 11" in out and "line 10" not in out
+    assert "start: [" in out          # the header line start() wrote
+    assert "Started." not in out
+
+
+def test_play_that_keeps_running_says_started(rig, capsys, monkeypatch):
+    rig.remaster()
+    seen = []
+    orig = FakeProc.wait
+    monkeypatch.setattr(FakeProc, "wait",
+                        lambda self, timeout=None: seen.append(timeout)
+                        or orig(self, timeout))
+    code, out = play(rig, capsys)
+    assert code == 0 and "Started." in out
+    assert seen == [cli.PLAY_CHECK_SECONDS] == [5]
+
+
+def test_play_advises_the_own_wine_only_for_a_system_wine(rig, capsys, monkeypatch):
+    rig.remaster()
+    rig.exit_code = 1
+    code, out = play(rig, capsys)
+    assert code == 1 and "--play --get-wine" in out
+    monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (
+        Wine((sys.executable, FAKE), (11, 0), "downloaded"), ""))
+    code, out = play(rig, capsys)
+    assert code == 1 and "stopped right away" in out
+    assert "--get-wine" not in out
+
+
+def test_play_refuses_a_windows_copy(rig, capsys):
+    for target in ("windows", None):          # None: a stage 1 manifest
+        rig.remaster(target=target)
+        code, out = play(rig, capsys)
+        assert code == 1
+        assert "remastered for Windows" in out
+        assert "run the installer" in out.lower()
+        assert "Windows will then need its own installer run again" in out
+        assert rig.popen_calls == []
+
+
+def test_play_refuses_a_folder_holding_ddraw_dll(rig, capsys):
+    rig.remaster()
+    (rig.game / "DDraw.DLL").write_bytes(b"x")
+    code, out = play(rig, capsys)
+    assert code == 1 and "remastered for Windows" in out
+    assert rig.popen_calls == []
+
+
 def test_play_on_windows_starts_the_exe(tmp_path, monkeypatch, capsys):
     r = Rig(tmp_path, monkeypatch, name="windows")
-    r.remaster()
+    r.remaster(target=None)
     code, out = play(r, capsys)
     assert code == 0 and "Started." in out
     argv, kw = r.popen_calls[0]
@@ -215,6 +286,16 @@ def test_get_wine_failure_says_so(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert code == 1
     assert "state: wine-failed" in out and "no network" in out
+
+
+def test_get_wine_cancelled_says_so(rig, monkeypatch, capsys):
+    monkeypatch.setattr(cli.wine, "find_wine", lambda data, **kw: (None, ""))
+
+    def interrupt(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli.wine, "download", interrupt)
+    code = cli._get_wine(print)
+    assert code == 1 and "Cancelled." in capsys.readouterr().out
 
 
 def test_get_wine_on_windows_is_refused(tmp_path, monkeypatch, capsys):
@@ -320,6 +401,15 @@ def test_combinations_the_cli_cannot_honour_are_refused(rig, argv):
     with pytest.raises(SystemExit) as exc:
         cli.parse_args(argv + ["--game-dir", str(rig.game)])
     assert exc.value.code == 2
+
+
+def test_get_wine_with_a_plain_game_dir_is_refused(rig, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args(["--get-wine", "--game-dir", str(rig.game), "--res",
+                        "2560x1440"])
+    assert exc.value.code == 2
+    assert "--get-wine with --game-dir" in capsys.readouterr().err
+    assert cli.parse_args(["--get-wine"]).game_dir is None
 
 
 def test_get_wine_with_play_is_accepted(rig):
