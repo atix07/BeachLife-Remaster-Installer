@@ -36,6 +36,8 @@ def test_current_matches_the_system():
     ({"XDG_DATA_HOME": "/xdg"}, Path("/xdg") / "beachlife-remaster"),
     ({}, Path("/h") / ".local" / "share" / "beachlife-remaster"),
     ({"XDG_DATA_HOME": ""}, Path("/h") / ".local" / "share" / "beachlife-remaster"),
+    ({"XDG_DATA_HOME": "share"}, Path("/h") / ".local" / "share" / "beachlife-remaster"),
+    ({"XDG_DATA_HOME": "~/data"}, Path("/h") / ".local" / "share" / "beachlife-remaster"),
 ])
 def test_linux_data_dir_follows_xdg(env, expected):
     assert linux.data_dir(env=env, home="/h") == expected

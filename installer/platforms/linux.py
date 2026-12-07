@@ -39,8 +39,8 @@ def tool_fonts_dir(payload_dir):
 
 def data_dir(env=None, home=None) -> Path:
     env = os.environ if env is None else env
-    base = env.get("XDG_DATA_HOME")
-    root = Path(base) if base else _home(home) / ".local" / "share"
+    base = env.get("XDG_DATA_HOME")        # XDG: a relative value is ignored
+    root = Path(base) if base and base.startswith("/") else _home(home) / ".local" / "share"
     return root / "beachlife-remaster"
 
 
