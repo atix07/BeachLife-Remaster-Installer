@@ -122,7 +122,10 @@ def download(data_dir, pinned, log, progress=None, opener=urllib.request.urlopen
     final = root / pinned.folder
     try:
         _clean(partial_file, partial_dir)
-        downloads.mkdir(parents=True, exist_ok=True)
+        try:
+            downloads.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise WineError(f"could not make the folder for Wine: {exc}")
         log(f"Downloading Wine {pinned.version} ({pinned.size // (1 << 20)} MB)")
         digest = hashlib.sha256()
         done = 0

@@ -348,7 +348,7 @@ BeachLifeRemaster.exe --game-dir "..." --log-file install.log
 
 | flag | what it does |
 | --- | --- |
-| `--game-dir` | the folder `BeachLife.exe` is in (required) |
+| `--game-dir` | the folder `BeachLife.exe` is in. Required, except: with `--from-disc` it defaults to the system's game folder, with `--play` to the game found there, and `--get-wine` alone needs none |
 | `--res` | in-game resolution: `1280x720`, `1366x768`, `1920x1080`, `2560x1440`. The menus are always 1920×1080 |
 | `--no-controls` | keep the original keys only — no WASD/QE/123 |
 | `--no-cursors` | keep the original 32 px mouse cursors |
@@ -356,10 +356,17 @@ BeachLifeRemaster.exe --game-dir "..." --log-file install.log
 | `--hud-scale` | the largest in-game HUD size: `auto`, `1.25` or `1`. Left out: the value `BeachLife.ini` had before the remaster was installed, else `auto` |
 | `--no-multicore` | do not install the multi-core renderer; the game runs single-core as before |
 | `--scaling` | how the picture is scaled to your screen: `smooth` (default), `sharp` or `pixel` |
+| `--target` | `windows` (with DDrawCompat) or `wine` (without it); the default follows your system |
+| `--from-disc` | install the game from your own disc (`.iso`, or the folder or drive holding its files) into `--game-dir` first |
+| `--play` | start the remastered game (Linux: through Wine) |
+| `--get-wine` | Linux: download the Wine build the game runs on |
 | `--restore` | undo a previous install and exit |
 | `--check` | report what would happen, writing nothing |
 | `--log-file` | also write the log to a file |
 | `--payload-dir` | override the bundled payload (development) |
+
+`--play` cannot be combined with `--check`, `--restore` or `--from-disc`, and
+`--get-wine` only with `--play`; the command refuses those combinations.
 
 A windowed build has no console, so `--log-file` is the only way to see the
 output — and the right thing to attach to a bug report.

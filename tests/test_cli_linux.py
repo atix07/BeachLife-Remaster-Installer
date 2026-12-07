@@ -137,6 +137,8 @@ def test_play_small_screen_without_gamescope_refuses(rig, capsys):
     assert ("This screen is 1920x1000. Beach Life needs 1920x1080, or gamescope "
             "to scale it: install gamescope and run this again.") in out
     assert rig.popen_calls == []
+    assert rig.wine_calls() == []          # refused before any wineboot
+    assert not (rig.data / "prefix").exists()
 
 
 def test_play_unknown_screen_starts_anyway(rig, capsys):
@@ -306,3 +308,43 @@ def test_install_on_windows_says_nothing_about_gamescope(tmp_path, monkeypatch, 
     r = Rig(tmp_path, monkeypatch, name="windows", screen=(1280, 800))
     code, out, _ = _install(r, monkeypatch, capsys)
     assert code == 0 and "gamescope" not in out
+
+
+@pytest.mark.parametrize("argv", [
+    ["--play", "--check"], ["--play", "--restore"],
+    ["--play", "--from-disc", "d.iso"],
+    ["--get-wine", "--check"], ["--get-wine", "--restore"],
+    ["--get-wine", "--from-disc", "d.iso"],
+])
+def test_combinations_the_cli_cannot_honour_are_refused(rig, argv):
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args(argv + ["--game-dir", str(rig.game)])
+    assert exc.value.code == 2
+
+
+def test_get_wine_with_play_is_accepted(rig):
+    assert cli.parse_args(["--get-wine", "--play"]).game_dir
+
+
+def test_play_on_windows_reports_a_failed_start(tmp_path, monkeypatch, capsys):
+    r = Rig(tmp_path, monkeypatch, name="windows")
+    r.remaster()
+
+    def boom(argv, **kw):
+        raise OSError(740, "The requested operation requires elevation")
+    monkeypatch.setattr(cli, "_popen", boom)
+    code, out = play(r, capsys)
+    assert code == 1
+    assert "could not start" in out and "elevation" in out
+
+
+def test_get_wine_with_an_unusable_data_dir_fails_cleanly(tmp_path, monkeypatch, capsys):
+    real = wine.find_wine
+    r = Rig(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli.wine, "find_wine",
+                        lambda data, **kw: real(data, pinned=cli.wine.load_pinned(),
+                                                which=lambda n: None))
+    r.data.write_bytes(b"i am a file")
+    code = cli.main(["--get-wine"])
+    out = capsys.readouterr().out
+    assert code == 1 and "state: wine-failed" in out

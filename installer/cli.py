@@ -3,6 +3,7 @@ r"""Headless entry point. The GUI is a shell over this, not a parallel path.
     python -m installer.cli --game-dir "C:\Games\Beach Life"
     python -m installer.cli --game-dir "..." --check
     python -m installer.cli --game-dir "..." --restore
+    python -m installer.cli --play                       # Linux: starts it through Wine
 
 Everything the GUI can do is here, which is what makes the install testable
 without driving a window.
@@ -100,6 +101,11 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.from_disc and args.restore:
         parser.error("--restore cannot be combined with --from-disc")
+    if args.play and (args.check or args.restore or args.from_disc):
+        parser.error("--play cannot be combined with --check, --restore "
+                     "or --from-disc")
+    if args.get_wine and (args.check or args.restore or args.from_disc):
+        parser.error("--get-wine can only be combined with --play")
     if args.game_dir is None:
         plat = platforms.current()
         if args.from_disc:
@@ -107,7 +113,7 @@ def parse_args(argv=None):
         elif args.play:
             found = plat.find_game()
             args.game_dir = str(found or plat.default_game_dir())
-        elif not (args.get_wine and not (args.check or args.restore)):
+        elif not args.get_wine:
             parser.error("--game-dir is required")
     return args
 
@@ -253,7 +259,11 @@ def _play(args, log) -> int:
         return 1
     if not _is_linux():
         exe = game_dir / preflight.EXE_NAME
-        _popen([str(exe)], cwd=str(game_dir))
+        try:
+            _popen([str(exe)], cwd=str(game_dir))
+        except OSError as exc:
+            log(f"could not start {exe}: {exc}")
+            return 1
         log("Started.")
         return 0
 
@@ -267,7 +277,6 @@ def _play(args, log) -> int:
         log(_download_offer())
         return 1
     try:
-        wine.ensure_prefix(found, data, log)
         size = platforms.current().screen_size()
         gamescope = None
         if size is None:
@@ -279,6 +288,7 @@ def _play(args, log) -> int:
                     "and run this again.")
                 return 1
             gamescope = size
+        wine.ensure_prefix(found, data, log)
         wine.start(found, game_dir, data, gamescope=gamescope, popen=_popen)
     except wine.WineError as exc:
         log(str(exc))
