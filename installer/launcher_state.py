@@ -42,10 +42,16 @@ class View:
     can_restore: bool = False
 
 
+MENU_REMOVED = "removed"
+
+
 @dataclass
 class Settings:
     game_dir: str | None = None
     shortcut_target: str | None = None
+    # Linux: MENU_REMOVED once the player removed the menu entry; neither a
+    # start nor a run writes it back until Add menu entry.
+    menu_entry: str | None = None
 
 
 def load_settings(data_dir) -> Settings:

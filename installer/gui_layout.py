@@ -217,6 +217,8 @@ FILE_ROWS = (("repair", "Repair"), ("uninstall", "Uninstall remaster"),
 # Linux adds the menu entry the launcher wrote (spec 3), and says what Wine
 # runs the game.
 MENU_ROW = ("remove entry", "Remove menu entry")
+ADD_MENU_ROW = ("add entry", "Add menu entry")     # once the player removed it
+MENU_ADDED = "Menu entry added."
 MENU_REMOVED = "Menu entry removed."
 NO_MENU_ENTRY = "There was no menu entry to remove."
 # Options on Linux: a saved resolution the screen cannot hold.

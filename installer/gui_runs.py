@@ -591,11 +591,32 @@ class RunsMixin:
                 return path
         return None
 
+    def _menu_removed(self):
+        """Linux: the player removed the menu entry (the settings say so)."""
+        if not self._linux() or self.config_dir is None:
+            return False
+        return (launcher_state.load_settings(self.config_dir).menu_entry
+                == launcher_state.MENU_REMOVED)
+
+    def _set_menu_removed(self, removed):
+        """Remember (or forget) that the player removed the menu entry."""
+        if self.config_dir is None:
+            return
+        try:
+            s = launcher_state.load_settings(self.config_dir)
+            s.menu_entry = launcher_state.MENU_REMOVED if removed else None
+            launcher_state.save_settings(self.config_dir, s)
+        except Exception as exc:                       # noqa: BLE001
+            self.log(f"Could not save the launcher settings: {exc}")
+
     def _shortcut(self):
         """Worker thread, after a successful install of the frozen build (or
-        on start, see `_shortcut_on_start`): the Start-menu shortcut to this
-        launcher, its target remembered in the settings. Never fatal: a
-        failure costs a line in the log."""
+        on start, see `_shortcut_on_start`; Add menu entry): the Start-menu
+        shortcut to this launcher, its target remembered in the settings;
+        its path, else None. A menu entry the player removed (Linux) is not
+        written back. Never fatal: a failure costs a line in the log."""
+        if self._menu_removed():
+            return None
         target = Path(sys.executable)
         try:
             link = platforms.current().ensure_shortcut(
@@ -608,15 +629,16 @@ class RunsMixin:
             except Exception:                          # noqa: BLE001
                 reason = None
             self.log(reason or "Could not make the Start-menu shortcut.")
-            return
+            return None
         if self.config_dir is None:
-            return
+            return link
         try:
             s = launcher_state.load_settings(self.config_dir)
             s.shortcut_target = str(target)
             launcher_state.save_settings(self.config_dir, s)
         except Exception as exc:                       # noqa: BLE001
             self.log(f"Could not save the launcher settings: {exc}")
+        return link
 
     def _made_options(self, made):
         """The options the installed remaster was made with (its manifest's,

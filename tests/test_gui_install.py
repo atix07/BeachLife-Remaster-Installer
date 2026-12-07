@@ -994,3 +994,63 @@ def test_get_wine_is_a_run_with_its_own_texts():
     assert gui_layout.UNPACKING == "Unpacking Wine…"
     assert gui_layout.FAILED["get-wine"] == (
         "The Wine download failed. Nothing was installed.")
+
+
+# --- M5: a menu entry the player removed stays removed (Linux) ---------------------
+
+def _row_label(win, name):
+    return win.canvas.itemcget(win.named[name].text_id, "text")
+
+
+@pytest.fixture
+def linux_menu(platform, views, monkeypatch, tmp_path):
+    """The frozen window on Linux (classify takes the window's probe)."""
+    frozen(monkeypatch, tmp_path)
+    platform.NAME = "linux"
+    platform.screen_size = lambda: (1920, 1080)
+    platform.removes = []
+    platform.remove_shortcut = lambda: platform.removes.append(1) or True
+    monkeypatch.setattr(gui.launcher_state, "classify",
+                        lambda game_dir, wine_probe=None:
+                        views.table.get(str(game_dir)) or original())
+    return platform
+
+
+def test_a_removed_menu_entry_is_not_written_back(make, views, rec,
+                                                  linux_menu):
+    launcher_state.save_settings(linux_menu.data, launcher_state.Settings(
+        shortcut_target="/old/place/BeachLifeRemaster", menu_entry="removed"))
+    views.table[FOUND] = ready()
+    win = make(FOUND)
+    time.sleep(0.2)
+    win.process_messages()
+    assert linux_menu.shortcuts == []           # not on start
+    win.run("repair")
+    assert wait(win, lambda: not win.busy)
+    assert settle(win)
+    assert linux_menu.shortcuts == []           # nor after a run
+
+
+def test_remove_then_add_the_menu_entry(make, views, linux_menu):
+    launcher_state.save_settings(linux_menu.data, launcher_state.Settings(
+        shortcut_target=sys.executable))        # the start leaves it alone
+    views.table[FOUND] = ready()
+    win = make(FOUND)
+    win.show_panel("files")
+    assert _row_label(win, "remove entry") == "Remove menu entry"
+    win.named["remove entry"].invoke()
+    assert linux_menu.removes == [1]
+    assert launcher_state.load_settings(linux_menu.data).menu_entry == "removed"
+    assert "remove entry" not in win.named
+    assert _row_label(win, "add entry") == "Add menu entry"
+    win.named["add entry"].invoke()
+    assert len(linux_menu.shortcuts) == 1
+    assert launcher_state.load_settings(linux_menu.data).menu_entry is None
+    assert _row_label(win, "remove entry") == "Remove menu entry"
+    assert "add entry" not in win.named
+
+
+def test_the_menu_flag_round_trips_in_the_settings(tmp_path):
+    s = launcher_state.Settings(menu_entry="removed")
+    launcher_state.save_settings(tmp_path, s)
+    assert launcher_state.load_settings(tmp_path).menu_entry == "removed"

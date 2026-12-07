@@ -1,13 +1,14 @@
 """The frosted panels, for `gui.LauncherWindow`: Options (and its
 pre-selection from the manifest or the live INI), Game files and About.
 """
+import sys
 from pathlib import Path
 
 from installer import platforms, steps
 from installer import gui_widgets as W
-from installer.gui_layout import (ABOUT_LINE, ACTS_GAP, ADVANCED,
+from installer.gui_layout import (ABOUT_LINE, ACTS_GAP, ADD_MENU_ROW, ADVANCED,
     APPLY_UNWRITABLE, CONTROLS_LABEL, CURSORS_LABEL, FILE_ROWS, LICENCES,
-    LICENCES_TITLE, MENU_REMOVED, MENU_ROW, MULTICORE_LABEL, NO_MENU_ENTRY,
+    LICENCES_TITLE, MENU_ADDED, MENU_REMOVED, MENU_ROW, MULTICORE_LABEL, NO_MENU_ENTRY,
     OPTIONS_NOTE, PANEL, PANELS, PANEL_PAD_X, PANEL_PAD_Y, PANEL_TITLE_H,
     PILLS, RESTART_LABEL, ROW_H, SITE_LABEL, SITE_URL, SIZE, SMALL_BUTTON_H,
     TOO_LARGE, ABOUT_LINUX, WRAPPER_LABEL, _fit, _is_dir)
@@ -209,8 +210,10 @@ class PanelsMixin:
                 "uninstall": self.can_restore and not self.busy,
                 "open folder": bool(game) and _is_dir(game)}
         linux = self._linux()
-        rows = FILE_ROWS + (MENU_ROW,) if linux else FILE_ROWS
+        menu = ADD_MENU_ROW if self._menu_removed() else MENU_ROW
+        rows = FILE_ROWS + (menu,) if linux else FILE_ROWS
         commands = {"remove entry": self.remove_menu_entry,
+                    "add entry": self.add_menu_entry,
                     "repair": lambda: self.run("repair"),
                     "uninstall": lambda: self.run("uninstall"),
                     "change folder": self.browse,
@@ -240,13 +243,24 @@ class PanelsMixin:
                            fill=W.MUTED, anchor="nw")
 
     def remove_menu_entry(self):
-        """Linux: remove the menu entry and icon the launcher wrote."""
+        """Linux: remove the menu entry and icon the launcher wrote, and
+        remember it: no start or run writes them back (`_shortcut`)."""
         try:
             removed = platforms.current().remove_shortcut()
         except Exception as exc:                       # noqa: BLE001
             self.log(f"Could not remove the menu entry: {exc}")
             removed = False
+        self._set_menu_removed(True)
         self.files_note = MENU_REMOVED if removed else NO_MENU_ENTRY
+        self._redraw()
+
+    def add_menu_entry(self):
+        """Linux, after Remove menu entry: write the entry again (the
+        frozen build's; from source there is no launcher to point at) and
+        forget the removal."""
+        self._set_menu_removed(False)
+        added = getattr(sys, "frozen", False) and self._shortcut()
+        self.files_note = MENU_ADDED if added else ""
         self._redraw()
 
     def _game_line(self):
