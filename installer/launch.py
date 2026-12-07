@@ -81,6 +81,15 @@ def small_screen_advice(size=_ASK):
     size = small_screen(size)
     if not size or shutil.which("gamescope"):
         return None
+    return gamescope_advice(size)
+
+
+def gamescope_advice(size):
+    """`small_screen_advice`'s words for a screen `size` under 1920x1080
+    (else None), with no look for gamescope itself: for a caller that
+    already knows it is missing (the window, from `View.facts`)."""
+    if not size or (size[0] >= MIN_SCREEN[0] and size[1] >= MIN_SCREEN[1]):
+        return None
     return (f"This screen is {size[0]}x{size[1]}. Beach Life's menus need "
             "1920x1080, so on this screen the game starts through gamescope. "
             "Install it before playing: Debian/Ubuntu `sudo apt install "

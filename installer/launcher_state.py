@@ -153,10 +153,14 @@ def _blocked_view(result, made, facts) -> View:
                     "(about 70 MB).", "get-wine", made=made, blocked=result,
                     facts=facts)
     if code == "small-screen":
-        advice = launch.small_screen_advice(facts.get("screen", launch._ASK))
-        return View(Kind.BLOCKED, "This screen needs gamescope",
-                    advice or result.detail, "none", made=made,
-                    blocked=result, facts=facts)
+        # One line; the install commands are in Details (the window's "How
+        # to install it" opens them).
+        screen = facts.get("screen")
+        detail = (f"This screen is {screen[0]}x{screen[1]}. Beach Life needs "
+                  "1920x1080, or gamescope to fit it." if screen
+                  else result.detail)
+        return View(Kind.BLOCKED, "This screen needs gamescope", detail,
+                    "none", made=made, blocked=result, facts=facts)
     if code == "windows-copy":
         return View(Kind.BLOCKED, "Remastered for Windows",
                     "Install again here to play it on Linux. Windows will "

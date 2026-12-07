@@ -11,10 +11,11 @@ from installer import launch, launcher_state
 from installer import gui_widgets as W
 from installer.launcher_state import Kind, View
 from installer.gui_layout import (CHECKING, CHECKING_DISC, DOCK, DOCK_DETAIL_Y,
-    CHECK_AGAIN, DOCK_PAD_LEFT, DOCK_PAD_RIGHT, DOCK_TITLE_Y, DOTS, MAIN_H,
-    MAIN_LABELS, STARTING_BAR_H, STARTING_BAR_Y,
-    MAIN_MIN_W, MAIN_PAD_X, MAIN_RADIUS, NO_GAME_DETAIL, PILLS, PILL_PANEL,
-    RECHECK_EVERY, REMASTERED, SIZE, _fit, _fit_clause, _fit_end)
+    CHECK_AGAIN, DOCK_PAD_LEFT, DOCK_PAD_RIGHT, DOCK_TITLE_Y, DOTS,
+    HOW_TO_INSTALL, MAIN_H, MAIN_LABELS, MAIN_MIN_W, MAIN_PAD_X, MAIN_RADIUS,
+    NEEDS_GAMESCOPE, NO_GAME_DETAIL, PILLS, PILL_PANEL, STARTING_BAR_H,
+    RECHECK_EVERY, REMASTERED, SIZE, STARTING_BAR_Y, _fit, _fit_clause,
+    _fit_end)
 
 
 class DockMixin:
@@ -223,12 +224,14 @@ class DockMixin:
                 # with (after an Apply, that is what was applied).
                 self._preselect_made(view.made)
                 self._shortcut_on_start()
+            self._log_advice(kind, view)
             if log:
                 for message in ((view.report.messages if view.report
                                  is not None else []) + list(view.log)):
                     self._append_log(message)
         else:
             self.disc_view = view
+            self._log_advice(kind, view)
         self._show_state()
 
     def _active(self):
@@ -279,18 +282,32 @@ class DockMixin:
         return (n.title, detail, "amber"), main, link
 
     @staticmethod
-    def _with_advice(v, detail):
-        """Before an install on Linux: a screen under 1920x1080 with no
-        gamescope adds the advice to the detail (the screen and gamescope
-        were read on the worker, `View.facts`). The install is never
-        refused for it. Elsewhere `detail` as it was."""
-        screen = v.facts.get("screen")
-        if (v.kind in (Kind.ORIGINAL, Kind.DISC_READY) and screen
-                and not v.facts.get("gamescope")):
-            advice = launch.small_screen_advice(screen)
+    def _gamescope_advice(v):
+        """Linux: the gamescope advice (`launch.gamescope_advice`, with the
+        install commands) for a View on a screen under 1920x1080 with no
+        gamescope: before an install (ORIGINAL, DISC_READY; never refused
+        for it) and after one (BLOCKED "small-screen"). Decided from
+        `View.facts` alone (read on the worker); None elsewhere."""
+        if v is None or v.facts.get("gamescope"):
+            return None
+        small = (v.kind in (Kind.ORIGINAL, Kind.DISC_READY)
+                 or (v.kind is Kind.BLOCKED and v.blocked is not None
+                     and v.blocked.code == "small-screen"))
+        return launch.gamescope_advice(v.facts.get("screen")) if small else None
+
+    def _show_details(self):
+        """Open Details (the advice links): never closes them."""
+        if not self.details_open:
+            self.toggle_details()
+
+    def _log_advice(self, kind, view):
+        """The gamescope advice into Details once per change of the
+        `kind` ("folder" or "disc") check's advice."""
+        advice = self._gamescope_advice(view)
+        if advice != self._advice_logged.get(kind):
+            self._advice_logged[kind] = advice
             if advice:
-                return f"{advice} {detail}".strip()
-        return detail
+                self._append_log(advice)
 
     def _state_dock(self, v):
         """(dock state, main button, link) for View `v` itself."""
@@ -301,15 +318,19 @@ class DockMixin:
                         None)
             return (CHECKING, game, "grey"), None, None
         dot = DOTS.get(v.kind, "amber")
+        advice = None
+        if self._gamescope_advice(v):
+            advice = (HOW_TO_INSTALL if v.kind is Kind.BLOCKED
+                      else NEEDS_GAMESCOPE, self._show_details)
         if self.source == "disc":
-            detail = self._with_advice(v, v.detail or self.disc_path or "")
+            detail = v.detail or self.disc_path or ""
             live = v.kind is Kind.DISC_READY
             return ((v.title, detail, dot),
-                    ("INSTALL", lambda: self.run("install-disc"), live), None)
+                    ("INSTALL", lambda: self.run("install-disc"), live),
+                    advice)
         detail = v.detail or (NO_GAME_DETAIL if v.kind is Kind.NO_GAME
                               else game)
-        detail = self._with_advice(v, detail)
-        link = None
+        link = advice
         if v.kind is Kind.OUTDATED and v.made is not None:
             link = (f"Play {v.made.version}", self.play)
         elif v.action == "get-wine":

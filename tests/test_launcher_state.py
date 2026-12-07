@@ -464,14 +464,14 @@ def test_no_wine_offers_the_download(linux):
     assert "wine" not in v.facts
 
 
-def test_small_screen_names_gamescope(linux, monkeypatch):
+def test_small_screen_names_gamescope(linux):
+    """I3: one line for the dock; the install commands go to Details."""
     linux.screen = (1280, 800)
     linux.blocked = launch.Blocked("small-screen", "x")
-    monkeypatch.setattr(ls.launch, "small_screen_advice",
-                        lambda *a, **k: "Install gamescope.")
     v = ls.classify(linux.game, linux.probe)
     assert (v.title, v.detail, v.action) == (
-        "This screen needs gamescope", "Install gamescope.", "none")
+        "This screen needs gamescope", "This screen is 1280x800. Beach Life "
+        "needs 1920x1080, or gamescope to fit it.", "none")
     assert v.facts["screen"] == (1280, 800)
     assert v.facts["gamescope"] is False
 

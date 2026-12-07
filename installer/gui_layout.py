@@ -107,6 +107,11 @@ ELEVATION_REFUSED = ("Windows did not allow it. Run the launcher as "
 GET_WINE = "DOWNLOAD WINE"
 CHECK_AGAIN = "Check again"
 INSTALL_HERE = "INSTALL HERE"
+# Linux, a screen under 1920x1080 with no gamescope: the dock's link that
+# opens Details (the advice with the install commands), after an install
+# and before one.
+HOW_TO_INSTALL = "How to install it"
+NEEDS_GAMESCOPE = "Needs gamescope"
 # The dock's main button for each View.action ("none" greys it).
 MAIN_LABELS = {"install-remaster": "INSTALL REMASTER", "install": "INSTALL",
                "play": "PLAY", "update": "UPDATE",

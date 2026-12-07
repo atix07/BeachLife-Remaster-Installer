@@ -181,3 +181,16 @@ def test_start_on_windows_calls_start_game_once(rig):
     out = launch.start(launch.Ready(rig.game, None, None), print)
     assert out == launch.Started(None)
     assert rig.started == [rig.game]
+
+
+def test_gamescope_advice_is_small_screen_advices_words(rig):
+    """I3: the window takes the words from `View.facts` (no look for
+    gamescope on the Tk thread); the CLI's `small_screen_advice` keeps
+    looking for itself."""
+    assert launch.gamescope_advice((1280, 800)) == launch.small_screen_advice(
+        (1280, 800))
+    assert "sudo apt install gamescope" in launch.gamescope_advice((1280, 800))
+    for size in (None, (1920, 1080), (2560, 1440)):
+        assert launch.gamescope_advice(size) is None
+    rig.which = "/usr/bin/gamescope"
+    assert launch.small_screen_advice((1280, 800)) is None

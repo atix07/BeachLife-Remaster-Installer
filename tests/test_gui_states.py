@@ -953,48 +953,22 @@ def _no_gamescope(view, screen=(1366, 768), gamescope=False):
     return view
 
 
-def test_a_small_screen_without_gamescope_warns_before_install(
-        make, views, linux, monkeypatch):
-    monkeypatch.setattr(launch.shutil, "which", lambda n: None)
-    views[FOUND] = _no_gamescope(original())
-    win = make(FOUND)
-    title, detail, dot = win.dock_state
-    assert title == "Not remastered yet"
-    assert "This screen is 1366x768" in detail and "gamescope" in detail
-    assert dot == "amber"
-    assert main(win) == ("INSTALL REMASTER", True)     # never refused for this
-    views.disc_view = _no_gamescope(disc_ready())
-    win.source, win.disc_path = "disc", ISO
-    win.disc_view = views.disc_view
-    state = win._state_dock(win.disc_view)[0]
-    assert "This screen is 1366x768" in state[1] and state[2] == "amber"
-    main_spec = win._state_dock(win.disc_view)[1]
-    assert (main_spec[0], main_spec[2]) == ("INSTALL", True)
-
-
 def test_no_warning_with_gamescope_a_big_screen_or_on_windows(
         make, views, linux, monkeypatch):
     monkeypatch.setattr(launch.shutil, "which", lambda n: "/usr/bin/gamescope")
     views[FOUND] = _no_gamescope(original(), gamescope=True)
     win = make(FOUND)
-    assert win.dock_state[1] == ORIGINAL_DETAIL
+    assert dock(win)[1] == ORIGINAL_DETAIL and "play-old" not in win.named
     monkeypatch.setattr(launch.shutil, "which", lambda n: None)
     views[FOUND] = _no_gamescope(original(), screen=(1920, 1080))
     win.refresh()
     assert settle(win)
-    assert win.dock_state[1] == ORIGINAL_DETAIL
+    assert dock(win)[1] == ORIGINAL_DETAIL and "play-old" not in win.named
     views[FOUND] = original()                    # no facts: as on Windows
     win.refresh()
     assert settle(win)
-    assert win.dock_state[1] == ORIGINAL_DETAIL
-
-
-def test_the_blocked_small_screen_dock_carries_the_advice(make, views, linux):
-    v = small_screen()
-    v.detail = launch.small_screen_advice((1366, 768)) or "Install gamescope."
-    views[TARGET] = v
-    win = make(TARGET)
-    assert win.dock_state[1] == v.detail and win.dock_state[2] == "amber"
+    assert dock(win)[1] == ORIGINAL_DETAIL and "play-old" not in win.named
+    assert not any("sudo apt install gamescope" in l for l in win.log_lines)
 
 
 # --- the real classify on a faked Linux (the final fix wave) ---------------------
@@ -1065,3 +1039,78 @@ def test_play_finding_wine_gone_paints_a_sentence(make, real_linux, monkeypatch)
         win.process_messages()
         time.sleep(0.01)
     assert dock(win)[0] == "No Wine found."
+
+
+# I3: the small-screen advice, one line in the dock and the commands in Details
+
+APT = "Debian/Ubuntu `sudo apt install gamescope`"
+
+
+def _apt_lines(win):
+    return [l for l in win.log_lines if APT in l]
+
+
+def test_after_an_install_a_small_screen_paints_one_line_and_a_link(
+        make, real_linux):
+    from installer import wine
+    real_linux.screen = (1280, 800)
+    real_linux.found = (wine.Wine(("wine",), (11, 0), "system"), None)
+    win = make(real_linux.game)
+    assert dock(win) == ("This screen needs gamescope",
+                         "This screen is 1280x800. Beach Life needs "
+                         "1920x1080, or gamescope to fit it.")
+    assert main(win) == ("PLAY", False)
+    assert label(win, "play-old") == "How to install it"
+    assert len(_apt_lines(win)) == 1         # in Details on the first check
+    assert not win.details_open
+    win.named["play-old"].invoke()
+    assert win.details_open
+    win.named["play-old"].invoke()           # opens, never closes
+    assert win.details_open
+    # the focus re-check (every return to the window) adds nothing
+    win.refresh()
+    assert settle(win)
+    assert len(_apt_lines(win)) == 1
+
+
+def _original_on_linux(real_linux, monkeypatch):
+    from installer import manifest
+    manifest.remove(real_linux.game)
+    monkeypatch.setattr(launcher_state.preflight, "check",
+                        lambda g: preflight.Report(
+                            state=preflight.State.FRESH, game_dir=str(g),
+                            messages=["Beach Life v1.1, original."]))
+
+
+def test_before_an_install_a_small_screen_keeps_the_detail_and_links_details(
+        make, views, real_linux, monkeypatch):
+    _original_on_linux(real_linux, monkeypatch)
+    real_linux.screen = (1280, 800)
+    win = make(real_linux.game)
+    assert win.view.kind is Kind.ORIGINAL
+    assert dock(win) == ("Not remastered yet", ORIGINAL_DETAIL)
+    assert main(win) == ("INSTALL REMASTER", True)     # never refused for it
+    assert label(win, "play-old") == "Needs gamescope"
+    assert len(_apt_lines(win)) == 1
+    win.named["play-old"].invoke()
+    assert win.details_open
+    # the disc image's dock says the same, and its advice is the same text
+    views.disc_view = disc_ready()
+    views.disc_view.facts.update(launcher_state._linux_facts())
+    win.set_disc(ISO)
+    assert settle(win)
+    assert dock(win)[1] == DISC_DETAIL
+    assert main(win) == ("INSTALL", True)
+    assert label(win, "play-old") == "Needs gamescope"
+
+
+def test_the_advice_is_logged_again_when_it_changes(make, real_linux,
+                                                    monkeypatch):
+    _original_on_linux(real_linux, monkeypatch)
+    real_linux.screen = (1280, 800)
+    win = make(real_linux.game)
+    real_linux.screen = (1366, 768)
+    win.refresh()
+    assert settle(win)
+    assert len(_apt_lines(win)) == 2
+    assert "This screen is 1366x768" in _apt_lines(win)[-1]
