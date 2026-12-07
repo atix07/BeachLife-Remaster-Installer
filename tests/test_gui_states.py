@@ -7,6 +7,7 @@ administrator, and the command line.
 reads or writes the real settings file. Skipped where Tk cannot open a
 display.
 """
+import sys
 import threading
 import time
 import types
@@ -25,7 +26,10 @@ from installer.launcher_state import Kind, Settings, View
 
 FOUND = r"C:\Program Files (x86)\Eidos Interactive\Beach Life"
 TARGET = r"C:\Games\Beach Life"
-ISO = r"D:\Downloads\Beachlife.iso"
+# the tile names the image by its file name, which the window takes with the
+# system's own path rules: a path of the system the test runs on
+ISO = (r"D:\Downloads\Beachlife.iso" if sys.platform == "win32"
+       else "/home/player/Downloads/Beachlife.iso")
 
 ORIGINAL_DETAIL = ("Your original files are backed up first, and one click "
                    "puts them back.")
@@ -91,6 +95,8 @@ def platform(monkeypatch, tmp_path):
     folder and the elevation stubbed."""
     real = gui.platforms.current()
     fake = types.SimpleNamespace(**{n: getattr(real, n) for n in real.INTERFACE})
+    fake.NAME = "windows"      # these tests are the Windows window's; the Linux
+    # ones set NAME = "linux" on top
     fake.found = None
     fake.find_game = lambda: fake.found
     fake.default_game_dir = lambda: Path(TARGET)
@@ -772,7 +778,7 @@ def test_a_drive_is_named_by_its_letter(make, views):
     win = make("")
     win.set_disc("D:\\")
     assert settle(win)
-    assert "✓ D:\ · Beach Life, English disc" in tile_text(win, "disc")
+    assert "✓ D:\\ · Beach Life, English disc" in tile_text(win, "disc")
 
 
 # --- the Linux states (stage 4, Task 5) ------------------------------------------

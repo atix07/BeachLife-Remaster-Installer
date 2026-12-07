@@ -7,7 +7,13 @@ import fs_retry
 
 
 def _err(winerror):
-    return OSError(None, "x", None, winerror)
+    """An OSError as Windows raises it. `OSError(None, msg, None, winerror)`
+    sets `.winerror` only on Windows; on Linux the attribute is set by hand,
+    so the retry's Windows branch is what these tests exercise on both."""
+    exc = OSError(None, "x", None, winerror)
+    if getattr(exc, "winerror", None) != winerror:
+        exc.winerror = winerror
+    return exc
 
 
 def _flaky(monkeypatch, errors):

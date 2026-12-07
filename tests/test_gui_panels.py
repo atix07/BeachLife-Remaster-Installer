@@ -577,7 +577,9 @@ def test_change_game_folder_opens_the_chooser(make, game, tmp_path, monkeypatch)
     assert asked and win._game() == str(other)
 
 
-def test_open_game_folder(make, game, monkeypatch):
+def test_open_game_folder(make, game, monkeypatch, platform):
+    from installer.platforms import windows
+    platform.open_folder = windows.open_folder   # Windows: Explorer
     opened = []
     monkeypatch.setattr(os, "startfile", opened.append, raising=False)
     win = make(game, ready(game))

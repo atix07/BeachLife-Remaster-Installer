@@ -95,6 +95,64 @@ def _restore_windir():
         os.environ["WINDIR"] = before
 
 
+_DIALOGS = {
+    "messagebox": ("showinfo", "showwarning", "showerror", "askquestion",
+                   "askokcancel", "askyesno", "askyesnocancel",
+                   "askretrycancel"),
+    "filedialog": ("askopenfilename", "askopenfilenames", "askopenfile",
+                   "askopenfiles", "asksaveasfilename", "asksaveasfile",
+                   "askdirectory"),
+}
+
+
+@pytest.fixture(autouse=True)
+def _no_real_dialogs(monkeypatch):
+    """No test may open a real dialog: on a desktop it blocks the run for
+    good (a hang on Linux's Xvfb, an open window on Windows). Every Tk dialog
+    function raises instead; a test that expects a dialog replaces the one it
+    needs with its own stand-in (monkeypatch, after this)."""
+    if "tkinter" not in sys.modules:
+        try:
+            import tkinter  # noqa: F401
+        except ImportError:
+            yield
+            return
+    import tkinter.filedialog
+    import tkinter.messagebox
+
+    def refuse(module, name):
+        def dialog(*args, **kwargs):
+            raise AssertionError(
+                f"the test opened a real dialog: tkinter.{module}.{name}")
+        return dialog
+
+    for module, names in _DIALOGS.items():
+        target = getattr(tkinter, module)
+        for name in names:
+            monkeypatch.setattr(target, name, refuse(module, name))
+    yield
+
+
+@pytest.fixture
+def as_windows(monkeypatch):
+    """The platform layer as Windows has it, for a test of Windows behaviour
+    that must also run on Linux (on Windows it is the real one, unchanged).
+    Only what the platform decides by name is Windows's here: `NAME`, and the
+    advice for an unwritable folder; the rest is the running system's, so a
+    test never reaches the Windows API from Linux."""
+    from installer import platforms
+    real = platforms.current()
+    if sys.platform == "win32":
+        return real
+    import types
+    from installer.platforms import windows
+    fake = types.SimpleNamespace(**{n: getattr(real, n) for n in real.INTERFACE})
+    fake.NAME = "windows"
+    fake.unwritable_advice = windows.unwritable_advice
+    monkeypatch.setattr(platforms, "current", lambda: fake)
+    return fake
+
+
 def pytest_collection_modifyitems(config, items):
     """`linux_only` / `windows_only` tests are skipped on the other system."""
     on_windows = sys.platform == "win32"

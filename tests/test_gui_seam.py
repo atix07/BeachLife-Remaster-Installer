@@ -151,7 +151,10 @@ def test_a_game_started_after_the_check_is_refused_by_the_runner(
     monkeypatch.setattr(gui.launcher_state, "check_run", then_start)
     win = window(game)
     win.run("repair")
-    assert wait(win, lambda: not win.busy and win.note is not None)
+    # the refusal re-checks the folder: the dock says "Checking the game
+    # folder…" until that answer is drawn (slower on a mounted drive)
+    assert wait(win, lambda: not win.busy and win.note is not None
+                and not win.refreshing)
     assert win.screen == "home"
     assert dock(win)[0] == "Close the game first"
     assert gui_layout.FAILED["repair"] not in " ".join(dock(win))

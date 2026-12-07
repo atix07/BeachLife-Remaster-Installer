@@ -79,8 +79,11 @@ class Patches:
 
 
 def _platform(found, data):
+    from installer.platforms import windows
     real = gui.platforms.current()
     fake = types.SimpleNamespace(**{n: getattr(real, n) for n in real.INTERFACE})
+    fake.NAME = "windows"      # the shots are the Windows window's, on any system
+    fake.unwritable_advice = windows.unwritable_advice
     fake.find_game = lambda: Path(found) if found else None
     fake.data_dir = lambda: data
     fake.default_game_dir = lambda: Path(GAME)

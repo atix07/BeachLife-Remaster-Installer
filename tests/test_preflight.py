@@ -339,14 +339,15 @@ def test_disk_space_requirement_scales_with_the_archive(tmp_path, pristine_bytes
     assert big >= 50 << 20
 
 
-def test_program_files_is_flagged(tmp_path, pristine_bytes):
+def test_program_files_is_flagged(tmp_path, pristine_bytes, as_windows):
     game = make_game_dir(tmp_path, pristine_bytes, name="Program Files")
     r = preflight.check(game)
     assert r.ok, "it is a warning, not a refusal"
     assert any("VirtualStore" in m for m in r.messages)
 
 
-def test_a_read_only_folder_is_reported(tmp_path, pristine_bytes, monkeypatch):
+def test_a_read_only_folder_is_reported(tmp_path, pristine_bytes, monkeypatch,
+                                        as_windows):
     game = make_game_dir(tmp_path, pristine_bytes)
 
     def deny(*args, **kwargs):
@@ -366,7 +367,8 @@ def test_a_recognised_build_reports_its_version(tmp_path, pristine_bytes):
     assert preflight.check(game).version_hint == pytest.approx(1.1, abs=1e-4)
 
 
-def test_an_unwritable_folder_blocks_the_install(tmp_path, pristine_bytes, monkeypatch):
+def test_an_unwritable_folder_blocks_the_install(tmp_path, pristine_bytes,
+                                                 monkeypatch, as_windows):
     """It used to be a warning, and the install started anyway.
 
     The real report: preflight printed "This folder is not writable", the
@@ -409,7 +411,8 @@ def test_the_reason_of_a_good_folder_is_its_first_line(tmp_path,
     assert preflight.Report(preflight.State.FRESH, "x").reason == ""
 
 
-def test_the_advisories_are_kept_apart(tmp_path, pristine_bytes, monkeypatch):
+def test_the_advisories_are_kept_apart(tmp_path, pristine_bytes, monkeypatch,
+                                       as_windows):
     """M5: the warnings the window shows beside the state, not only in
     Details: low disk space first, then the Program Files note."""
     game = make_game_dir(tmp_path, pristine_bytes, name="Program Files")

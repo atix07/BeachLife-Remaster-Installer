@@ -556,6 +556,7 @@ def test_windows_shortcut_extras(tmp_path, monkeypatch):
     assert windows.shortcut_failure() is None
 
 
+@pytest.mark.windows_only       # the link's path is built with ntpath: a Windows folder
 def test_windows_remove_shortcut(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     lnk = (tmp_path / "Microsoft" / "Windows" / "Start Menu" / "Programs"

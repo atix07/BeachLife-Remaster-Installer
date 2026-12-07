@@ -341,7 +341,10 @@ def discrig(monkeypatch, tmp_path):
     return payload
 
 
-def test_check_disc_ready(discrig):
+def test_check_disc_ready(discrig, monkeypatch):
+    # on Windows the facts are the disc's alone (Linux adds the screen's)
+    monkeypatch.setattr(ls.platforms, "current",
+                        lambda: SimpleNamespace(NAME="windows"))
     v = ls.check_disc("D:\\", "E:\\Games\\Beach Life", discrig)
     assert v.kind is ls.Kind.DISC_READY
     assert v.title == "Ready to install"

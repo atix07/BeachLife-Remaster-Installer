@@ -78,6 +78,8 @@ def platform(monkeypatch, tmp_path):
     target, and the Start-menu shortcut recorded."""
     real = gui.platforms.current()
     fake = types.SimpleNamespace(**{n: getattr(real, n) for n in real.INTERFACE})
+    fake.NAME = "windows"      # these tests are the Windows window's; the Linux
+    # ones set NAME = "linux" on top
     fake.find_game = lambda: None
     fake.default_game_dir = lambda: Path(TARGET)
     fake.data = tmp_path / "data"

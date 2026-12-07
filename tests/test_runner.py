@@ -451,7 +451,8 @@ def test_a_payload_without_ble_patches_is_refused(tmp_path):
 
 
 @needs_pristine
-def test_a_read_only_folder_fails_cleanly_not_with_a_raw_oserror(tmp_path, monkeypatch):
+def test_a_read_only_folder_fails_cleanly_not_with_a_raw_oserror(tmp_path, monkeypatch,
+                                                                as_windows):
     """The real bug report: [WinError 5] escaped as "Unexpected error".
 
     backup.create() runs before the step loop, so its failure had no

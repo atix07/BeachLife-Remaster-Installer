@@ -495,6 +495,7 @@ def test_word_spacing_ratio(built):
         print(f"tier {t}: GuiFont8 line width ratio {r:.2f}")
 
 
+@builds_tiers                       # its game_copy is the built tiers
 @pytest.mark.parametrize("stale", [False, True])
 def test_font_current_survives_a_failed_removal(game_copy, monkeypatch, stale):
     import fs_retry

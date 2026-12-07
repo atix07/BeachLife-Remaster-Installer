@@ -136,7 +136,9 @@ def test_ctypes_is_only_reached_on_the_windows_path():
     out = subprocess.run([sys.executable, "-c", code], cwd=ROOT,
                          capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == "DejaVu Sans"
+    # Nunito where libfontconfig is there to take the app font (real Linux),
+    # the fallback where it is not (this faked platform on Windows)
+    assert out.stdout.strip() in ("Nunito", "DejaVu Sans")
 
 
 def _tables(path):

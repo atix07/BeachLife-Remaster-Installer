@@ -32,6 +32,8 @@ def platform(monkeypatch, tmp_path):
     in tmp: no test reads or writes the real settings file."""
     real = gui.platforms.current()
     fake = types.SimpleNamespace(**{n: getattr(real, n) for n in real.INTERFACE})
+    fake.NAME = "windows"      # these tests are the Windows window's; the Linux
+    # ones set NAME = "linux" on top
     fake.found = None
     fake.find_game = lambda: fake.found
     fake.data_dir = lambda: tmp_path / "launcher-data"
@@ -584,7 +586,7 @@ def test_launcher_runs_system_programs_by_full_path(tmp_path, monkeypatch):
     """Elevated, a bare "powershell.exe" is looked up in the installer's own
     folder first; both programs come from the Windows folder by full path
     (security review of v1.2)."""
-    import os
+    import ntpath       # the Windows module builds Windows paths, here too
     seen = []
 
     def run(args, **k):
@@ -597,5 +599,5 @@ def test_launcher_runs_system_programs_by_full_path(tmp_path, monkeypatch):
     wdir = windows.windows_dir().lower()
     assert len(seen) == 2
     for exe, name in zip(seen, ("powershell.exe", "explorer.exe")):
-        assert os.path.isabs(exe) and exe.lower().startswith(wdir)
+        assert ntpath.isabs(exe) and exe.lower().startswith(wdir)
         assert exe.lower().endswith(name)
