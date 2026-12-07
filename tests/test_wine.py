@@ -298,7 +298,8 @@ def test_find_with_no_pinned_file_returns_a_reason(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
     found, why = wine.find_wine(tmp_path, which=lambda n: None)
-    assert found is None and why == "unreadable"
+    assert found is None and why.startswith("pinned-unreadable:")
+    assert "wine.json" in wine.explain(why)
 
 
 def test_download_wraps_a_truncated_response(tmp_path):
@@ -555,7 +556,7 @@ def test_find_wine_returns_codes(tmp_path):
     old = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "wine-9.0\n", "")
     assert _find(tmp_path, which=lambda n: "/w", run=old) == (None, "too-old:9.0")
     bad = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "")
-    assert _find(tmp_path, which=lambda n: "/w", run=bad) == (None, "unreadable")
+    assert _find(tmp_path, which=lambda n: "/w", run=bad) == (None, "no-version:/w")
     assert wine.explain("none") == "no Wine found"
 
 
@@ -564,3 +565,20 @@ def test_load_pinned_reads_the_old_url_key(tmp_path):
     f.write_text(json.dumps({"version": "11.0", "url": "https://x/y.tar.xz",
                              "size": 1, "sha256": "ab", "folder": FOLDER}))
     assert wine.load_pinned(f).urls == ("https://x/y.tar.xz",)
+
+
+def test_explain_keeps_each_cases_own_sentence(tmp_path):
+    def boom(argv, **kw):
+        raise OSError("nope")
+    code = _find(tmp_path, which=lambda n: "/w", run=boom)[1]
+    assert code == "unrunnable:/w" and wine.explain(code) == "/w does not run"
+    bad = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "junk", "")
+    code = _find(tmp_path, which=lambda n: "/w", run=bad)[1]
+    assert wine.explain(code) == "/w did not report a Wine version"
+    f = tmp_path / "w.json"
+    f.write_text("{")
+    with pytest.raises(WineError) as exc:
+        wine.load_pinned(f)
+    code = "pinned-unreadable:" + str(exc.value)
+    assert wine.explain(code) == str(exc.value)
+    assert wine.explain(code).startswith(f"the pinned Wine description {f} is unreadable: ")

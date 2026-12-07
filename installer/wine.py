@@ -84,21 +84,27 @@ def explain(code):
     """The sentence for a find_wine code. An unknown text passes through."""
     if code == "none":
         return "no Wine found"
-    if code == "unreadable":
-        return "Wine could not be checked: its version could not be read"
-    if code and code.startswith("too-old:"):
-        return (f"Wine {code[len('too-old:'):]} is too old; "
+    kind, _, rest = (code or "").partition(":")
+    if kind == "too-old":
+        return (f"Wine {rest} is too old; "
                 f"{_dotted(MIN_VERSION)} or newer is needed")
+    if kind == "unrunnable":
+        return f"{rest} does not run"
+    if kind == "no-version":
+        return f"{rest} did not report a Wine version"
+    if kind == "pinned-unreadable":
+        return rest
     return code or ""
 
 
 def find_wine(data_dir, which=shutil.which, run=None, pinned=None):
-    """(Wine, None) or (None, code): "none", "too-old:<x.y>" or "unreadable"
-    (`explain` words them). The own downloaded build wins."""
+    """(Wine, None) or (None, code): "none", "too-old:<x.y>",
+    "unrunnable:<path>", "no-version:<path>" or "pinned-unreadable:<message>"
+    (the kind is the text before the first colon; `explain` words them). The own downloaded build wins."""
     try:
         pinned = pinned or load_pinned()
-    except WineError:
-        return None, "unreadable"
+    except WineError as exc:
+        return None, f"pinned-unreadable:{exc}"
     root = Path(data_dir) / "wine"
     final = root / pinned.folder
     aside = root / (pinned.folder + ".old")
@@ -119,10 +125,10 @@ def find_wine(data_dir, which=shutil.which, run=None, pinned=None):
     try:
         out = run([path, "--version"], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
-        return None, "unreadable"
+        return None, f"unrunnable:{path}"
     version = parse_version(out.stdout) if out.returncode == 0 else None
     if version is None:
-        return None, "unreadable"
+        return None, f"no-version:{path}"
     if version < MIN_VERSION:
         return None, f"too-old:{_dotted(version)}"
     return Wine((path,), version, "system"), None
