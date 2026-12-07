@@ -962,6 +962,18 @@ def test_a_failed_get_wine_says_nothing_was_installed(make, views, get_wine):
     assert "the checksum did not match" in "\n".join(win.log_lines)
 
 
+def test_a_failed_get_wine_says_the_download_failed_once(make, views, get_wine):
+    """M4: "The Wine download failed: the Wine download failed: …"."""
+    from installer import wine
+    views.table[FOUND] = _no_wine_view()
+    win = make(FOUND)
+    get_wine.error = wine.WineError("the Wine download failed: no network")
+    win.run("get-wine")
+    assert wait(win, lambda: win.screen == "failed")
+    lines = [line for line in win.log_lines if "no network" in line]
+    assert lines == ["The Wine download failed: no network"]
+
+
 def test_a_refused_get_wine_shows_the_reason(make, views, get_wine):
     views.table[FOUND] = _no_wine_view()
     win = make(FOUND)
@@ -970,7 +982,9 @@ def test_a_refused_get_wine_shows_the_reason(make, views, get_wine):
     win.run("get-wine")
     assert wait(win, lambda: win.screen == "home" and not win.busy)
     assert win.note is not None
-    assert "Another launcher" in (win.note.title + win.note.detail)
+    # M1: the Wine wording, not the folder's
+    assert win.note.title == "Another launcher is downloading Wine."
+    assert win.dock_state[0] == "Another launcher is downloading Wine."
     assert win.dock_dot is not None and win.dock_state[2] == "amber"
 
 

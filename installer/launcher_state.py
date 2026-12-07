@@ -300,11 +300,13 @@ class Refusal:
 
 
 def _refusal(code, reason=""):
-    """The player-facing Refusal for `code` (`reason` for "refused")."""
+    """The player-facing Refusal for `code` (`reason` for "refused" and
+    "busy")."""
     if code == "running":
         return Refusal("running", runner.RUNNING)
     if code == "busy":
-        return Refusal("busy", runner.BUSY)
+        # the runner's own words: a folder's, or the Wine download's
+        return Refusal("busy", reason or runner.BUSY)
     if code == "unwritable":
         plat = platforms.current()
         return Refusal("unwritable", UNWRITABLE, plat.unwritable_advice(),

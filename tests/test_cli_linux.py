@@ -293,7 +293,8 @@ def test_get_wine_while_another_launcher_downloads_says_so(rig, monkeypatch, cap
     with lock.hold(cli.platforms.current().data_dir() / "wine" / "lock", "x"):
         code = cli._get_wine(print)
     out = capsys.readouterr().out
-    assert code == 1 and "Another launcher is downloading Wine." in out
+    assert code == 1 and out.count("Another launcher is downloading Wine.") == 1
+    assert "state: wine-busy" in out
     assert "Traceback" not in out
 
 

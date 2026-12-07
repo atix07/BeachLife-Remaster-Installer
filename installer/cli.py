@@ -208,9 +208,8 @@ def _get_wine(log) -> int:
     except KeyboardInterrupt:
         log("Cancelled.")
         return 1
-    except runner.RefusedRun as exc:
-        log("state: wine-busy")
-        log(exc.refused.reason)
+    except runner.RefusedRun:
+        log("state: wine-busy")      # the runner logged why
         return 1
     except wine.WineError as exc:
         log("state: wine-failed")

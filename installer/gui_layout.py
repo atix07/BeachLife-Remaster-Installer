@@ -147,6 +147,7 @@ BUSY_LABELS = {"install": "Installing the remaster…",
                "apply-reinstall": "Applying your options…",
                "get-wine": "Downloading Wine…"}
 UNPACKING = "Unpacking Wine…"
+WINE_FAILED = "The Wine download failed: "     # Details, before the reason
 # What a failure leaves, per run. A reinstall (repair, update, a full Apply)
 # restores the original files first and again on a failure, so it ends on
 # the original game, never the previous remaster.

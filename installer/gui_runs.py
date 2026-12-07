@@ -25,7 +25,8 @@ from installer.gui_layout import (BACKDROP_EVERY, BUSY_BAR_H, BUSY_BAR_Y,
     FAILED_BAR_H, FAILED_BAR_Y, FAILED_DETAIL_Y, FAILED_DISC_KEPT,
     FAILED_TITLE_Y, FROST_BLUR, GET_WINE, PANEL, PANEL_PAD_X, PANEL_PAD_Y,
     PANEL_RADIUS, PANEL_TITLE_H, RUNS, SIZE, SMALL_BUTTON_H, START_FAILED,
-    STARTING, TITLE, UNINSTALL_ASK, UNPACKING, _eta, _headline, _overlaps)
+    STARTING, TITLE, UNINSTALL_ASK, UNPACKING, WINE_FAILED, _eta, _headline,
+    _overlaps)
 
 
 class RunsMixin:
@@ -421,8 +422,12 @@ class RunsMixin:
                     refused(exc.refused)
                     return False
                 except Exception as exc:               # noqa: BLE001
-                    # wine.WineError (one sentence), or anything else
-                    self.log(f"The Wine download failed: {exc}")
+                    # wine.WineError (one sentence), or anything else; a
+                    # network error already says the download failed
+                    reason = str(exc)
+                    if reason.lower().startswith(WINE_FAILED.lower()):
+                        reason = reason[len(WINE_FAILED):]
+                    self.log(f"{WINE_FAILED}{reason}")
                     return False
                 return True
             self._start(work, kind)      # no folder, so no pre-check
