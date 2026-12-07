@@ -80,6 +80,45 @@ def test_a_payload_without_the_manifest_says_so(tmp_path):
     assert not (tmp_path / "game").exists()
 
 
+def test_a_disc_refused_before_the_unpack_is_a_refusal(tmp_path):
+    iso, _ = build_disc(tmp_path / "d", {"BeachLife.exe": b"MZ"})
+    got = []
+    assert runner.install_from_disc(iso, tmp_path / "game", make_payload(tmp_path),
+                                    steps.Options(), quiet, lambda *a: None,
+                                    on_refused=got.append) is False
+    assert [r.code for r in got] == ["refused"]
+    assert "disc/english.json" in got[0].reason
+
+
+@needs_pristine
+def test_an_unrecognised_disc_is_a_refusal(tmp_path):
+    iso, payload, _ = disc_and_payload(tmp_path)
+    other, _ = build_disc(tmp_path / "other", {"BeachLife.exe": b"MZ", "Data/x": b"1"})
+    got = []
+    assert runner.install_from_disc(other, tmp_path / "game", payload,
+                                    steps.Options(), quiet, lambda *a: None,
+                                    on_refused=got.append) is False
+    assert [r.code for r in got] == ["refused"]
+
+
+@needs_pristine
+def test_a_remaster_refused_after_the_unpack_is_a_failure(tmp_path,
+                                                         monkeypatch):
+    """The unpack changed the target (the game is there now), so the
+    remaster step's own refusal is not "nothing changed"."""
+    iso, payload, _ = disc_and_payload(tmp_path)
+    monkeypatch.setattr(runner.platforms.current(), "game_running",
+                        lambda g, processes=None: True)
+    got, logged = [], []
+    assert runner.install_from_disc(iso, tmp_path / "game", payload,
+                                    steps.Options(), logged.append,
+                                    lambda *a: None,
+                                    on_refused=got.append) is False
+    assert got == []
+    assert (tmp_path / "game" / "BeachLife.exe").is_file()
+    assert any("only the remaster step failed" in m for m in logged)
+
+
 def test_a_non_empty_target_is_refused_before_writing(tmp_path):
     iso, man = build_disc(tmp_path / "d", {"BeachLife.exe": b"MZ", "Data/a": b"1"})
     payload = make_payload(tmp_path)

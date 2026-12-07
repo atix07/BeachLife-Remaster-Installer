@@ -219,9 +219,9 @@ WRAPPER_LABEL = "Install DDrawCompat (untick for dgVoodoo2)"
 # open, DDrawCompat's row slides in under the multi-core row.
 ADVANCED = {False: "Advanced ▸", True: "Advanced ▾"}
 ACTS_GAP = 9                   # .panel .acts { gap: .8cqw }
-# Apply on a folder this launcher cannot write: preflight's words, then the
-# platform's advice ("Use Restart as administrator, …" on Windows).
-APPLY_UNWRITABLE = "This folder cannot be written to."
+# Apply on a folder this launcher cannot write (launcher_state.check_run),
+# then the platform's advice ("Use Restart as administrator, …" on Windows).
+APPLY_UNWRITABLE = launcher_state.UNWRITABLE
 RESTART_LABEL = "Restart as administrator"
 
 # Game files: (name, label), top to bottom.
@@ -387,22 +387,6 @@ def _is_dir(path) -> bool:
         return False
 
 
-def _writable(folder) -> bool:
-    """Whether this process can write in `folder`, by trying: os.access()
-    lies on Windows (preflight probes the same way). The probe file is
-    removed again."""
-    probe = Path(folder) / f".remaster-write-test-{os.getpid()}"
-    try:
-        probe.write_bytes(b"")
-    except (OSError, ValueError):
-        return False
-    try:
-        probe.unlink()
-    except OSError:
-        pass
-    return True
-
-
 _registered = None
 
 
@@ -427,6 +411,10 @@ class LauncherWindow:
         self.messages = queue.Queue()
         self.busy = False
         self.playing = False         # PLAY is starting the game
+        self.prechecking = False     # a run's check_run is out on the worker
+        # A run refused before it changed anything (launcher_state.Refusal):
+        # the home dock says why, in amber, until the next run or choice.
+        self.note = None
         self.log_lines = []
         self.report = None
         self.can_restore = False
@@ -800,14 +788,16 @@ class LauncherWindow:
         elif self.screen == "failed":
             self.back_home()
 
-    def back_home(self, keep_details=False):
+    def back_home(self, keep_details=False, note=None):
         """BACK after a failure (and the end of every successful run): the
         frame again, the folder re-checked quietly (keeping what the player
         picked). The dock says "Checking" until the answer comes, never the
-        failure's or the old state's. BACK closes Details; a success keeps
-        it open when the player opened it."""
+        failure's or the old state's; then `note` over it, when a run was
+        refused. BACK closes Details; a success keeps it open when the
+        player opened it."""
         if self.details_open and not keep_details:
             self.toggle_details()
+        self.note = note
         self.screen = "home"
         self.refresh()
         self._show_state()
@@ -1055,7 +1045,9 @@ class LauncherWindow:
 
     def _remastered(self):
         """The folder holds a remaster this launcher may change (not one
-        made by a newer launcher)."""
+        made by a newer launcher). BLOCKED counts (the game running, say):
+        Apply and Repair stay live there, and pressing one is refused by
+        the pre-run check with "Close the game first" on the dock."""
         v = self.view
         return v is not None and v.made is not None and v.kind in REMASTERED
 
@@ -1302,7 +1294,23 @@ class LauncherWindow:
         return None
 
     def _dock_for(self, v):
-        """(dock state, main button, link) for View `v` (None: checking)."""
+        """(dock state, main button, link) for View `v` (None: checking),
+        with a refused run's note over it: its reason in amber, and its
+        Restart as administrator in place of the state's button when it
+        offers one (otherwise the state's buttons stay live)."""
+        state, main, link = self._state_dock(v)
+        n = self.note
+        if n is None or v is None or self.source in self._checking:
+            return state, main, link
+        detail = n.detail or (self.disc_path or "" if self.source == "disc"
+                              else self._game())
+        if n.action == "restart-elevated":
+            main = (MAIN_LABELS["restart-elevated"], self.restart_elevated,
+                    True)
+        return (n.title, detail, "amber"), main, link
+
+    def _state_dock(self, v):
+        """(dock state, main button, link) for View `v` itself."""
         game = self._game()
         if v is None or self.source in self._checking:
             if self.source == "disc":
@@ -1419,8 +1427,9 @@ class LauncherWindow:
         if v.kind is Kind.ORIGINAL:
             start = self._line(0, 0, left, FOUND_IT, self.body_bold, TILE_OK,
                                tag, bold=True)
-        message = (v.report.messages[0] if v.report is not None
-                   and v.report.messages else v.title)
+        # preflight's line for this state (its refusal when it refused, not
+        # the first message: that is "original and unmodified" even then)
+        message = (v.report.reason if v.report is not None else "") or v.title
         widths = [width - self.px(start - left), width]
         path = _fit_lines(self.body_font, game, widths) if game else []
         if len(path) > 1:
@@ -1754,6 +1763,8 @@ class LauncherWindow:
                     self._on_view(*payload)
                 elif kind == "play":
                     self._on_play(*payload)
+                elif kind == "precheck":
+                    self._on_precheck(*payload)
                 elif kind == "done":
                     self.busy = False
                     self.finish(*payload)
@@ -1767,10 +1778,16 @@ class LauncherWindow:
                 self.log_scroll += 1     # reading back: keep the same lines
             self._render_log()
 
-    def finish(self, ok, kind):
+    def finish(self, ok, kind, refused=None):
         """A run is over: a success re-checks the folder (the dock then says
-        what it is now, PLAY after an install); a failure says so."""
+        what it is now, PLAY after an install); a failure says so. A run the
+        runner refused (`refused`, a runner.Refused: nothing was changed)
+        is no failure: the home dock says why, as a refused pre-check
+        does, and never "back to the original version"."""
         target, self._installed_to = self._installed_to, None
+        if not ok and refused is not None:
+            self._refused(kind, launcher_state.explain(refused), home=True)
+            return
         kept = any(DISC_KEPT in line for line in self.log_lines[self._run_from:])
         if target and (ok or kept):
             # The disc install made a game there (remastered, or original
@@ -1802,6 +1819,7 @@ class LauncherWindow:
         folder = str(folder)
         self.dir_var.set(folder)
         self.source = "folder"
+        self.note = None
         if save:
             self._save_folder(folder)
         self._preselect(folder)
@@ -1868,6 +1886,7 @@ class LauncherWindow:
         self.disc_path = str(path)
         self.disc_view = None
         self.source = "disc"
+        self.note = None
         if self.disc_target is None:
             self.disc_target = str(platforms.current().default_game_dir())
         disc, target = self.disc_path, self.disc_target
@@ -1889,13 +1908,13 @@ class LauncherWindow:
     def use_folder_tile(self):
         """A click on the left tile: the found game, back in the dock."""
         if self.view is not None and self.view.kind is Kind.ORIGINAL:
-            self.source = "folder"
+            self.source, self.note = "folder", None
             self._show_state()
 
     def use_disc_tile(self):
         """A click on the right tile: the checked disc, back in the dock."""
         if self.disc_view is not None and self.disc_view.kind is Kind.DISC_READY:
-            self.source = "disc"
+            self.source, self.note = "disc", None
             self._show_state()
 
     def browse_target(self):
@@ -1906,6 +1925,7 @@ class LauncherWindow:
         if not chosen:
             return
         self.disc_target = os.path.normpath(chosen)
+        self.note = None
         v = self.disc_view
         if v is not None and v.kind is Kind.DISC_READY:
             self.disc_view = dataclasses.replace(
@@ -1951,12 +1971,20 @@ class LauncherWindow:
         - "apply-reinstall": `runner.install` with `options` (Options'
           Apply when the change needs a full reinstall);
         - "uninstall": `runner.restore`, after asking.
+
+        Every run is checked first, on the worker (`launcher_state.
+        check_run`: the game running, a folder this process cannot write,
+        nothing to repair or undo); a refused one stays on the home screen
+        with the reason in the dock (`_refused`). Each `work` takes the
+        runner's `on_refused`, so a refusal the runner finds itself is
+        shown the same way, not as a failure.
         """
         if kind not in RUNS:
             raise ValueError(f"no run {kind!r}; one of {RUNS}")
-        if self.busy:
+        if self.busy or self.playing or self.prechecking:
             return
         game, payload = self._game(), cli.default_payload_dir()
+        target = None
         if kind == "install-disc":
             v = self.disc_view
             if v is None or v.kind is not Kind.DISC_READY:
@@ -1965,55 +1993,97 @@ class LauncherWindow:
             target = str(v.facts.get("target") or self.disc_target)
             opts = options if options is not None else self._options()
 
-            def work():
+            def work(refused):
                 return runner.install_from_disc(disc, target, payload, opts,
-                                                self.log, self._progress_post)
-            self._installed_to = target
-            self._start(work, kind)
+                                                self.log, self._progress_post,
+                                                on_refused=refused)
+        elif not game:
             return
-        if not game:
-            return
-        if kind == "uninstall":
+        elif kind == "uninstall":
             if not self.can_restore or not messagebox.askyesno(
                     TITLE, UNINSTALL_ASK, parent=self.root):
                 return
 
-            def work():
-                return runner.restore(game, self.log)
-            self._start(work, kind)
-            return
-        if kind == "apply":
+            def work(refused):
+                return runner.restore(game, self.log, on_refused=refused)
+        elif kind == "apply":
             if options is None:
                 return
             opts = options
 
-            def work():
+            def work(refused):
                 return runner.reconfigure(game, payload, opts, self.log,
-                                          self._progress_post)
-            self._start(work, kind)
-            return
-        if kind in ("repair", "update"):
-            made = self.view.made if self.view is not None else None
-            if made is None:
-                return
-            opts = self._made_options(made)
-        elif kind == "apply-reinstall" and options is not None:
-            opts = options
+                                          self._progress_post,
+                                          on_refused=refused)
         else:
-            opts = self._options()
+            if kind in ("repair", "update"):
+                made = self.view.made if self.view is not None else None
+                if made is None:
+                    return
+                opts = self._made_options(made)
+            elif kind == "apply-reinstall" and options is not None:
+                opts = options
+            else:
+                opts = self._options()
 
-        def work():
-            return runner.install(game, payload, opts, self.log,
-                                  self._progress_post)
+            def work(refused):
+                return runner.install(game, payload, opts, self.log,
+                                      self._progress_post, on_refused=refused)
+        self._precheck(kind, game, target, work)
+
+    def _precheck(self, kind, game, target, work):
+        """`launcher_state.check_run` on the worker (it probes the folder
+        and the process list); its answer comes back as ("precheck", ...)
+        and the run starts, or is refused, on the Tk thread."""
+        self.prechecking = True
+        self.note = None
+        self.apply_refused = False
+
+        def check():
+            try:
+                refusal = launcher_state.check_run(kind, game or None,
+                                                   target=target)
+            except Exception:                          # noqa: BLE001
+                refusal = None
+            self.messages.put(("precheck", (kind, refusal, work, target)))
+
+        threading.Thread(target=check, daemon=True).start()
+
+    def _on_precheck(self, kind, refusal, work, target):
+        self.prechecking = False
+        if refusal is not None:
+            self._refused(kind, refusal)
+            return
+        if kind == "install-disc":
+            self._installed_to = target
         self._start(work, kind)
+
+    def _refused(self, kind, refusal, home=False):
+        """A run refused before it changed anything: the home screen (from
+        the busy one when the runner refused it), the reason in the dock in
+        amber, and Restart as administrator where the refusal offers it.
+        Options' Apply also shows it in the panel."""
+        self._append_log(f"Not started: {refusal.title} {refusal.detail}"
+                         .rstrip())
+        if (kind in ("apply", "apply-reinstall") and refusal.code ==
+                "unwritable" and not home):
+            self.apply_refused = self.panel == "options"
+        if home:
+            self.back_home(keep_details=True, note=refusal)
+            return
+        self.note = refusal
+        self._show_state()
+        if self.apply_refused:
+            self._focus_first("restart", "Apply")
 
     def apply(self):
         """Options' Apply: the least the change needs (`runner.apply_kind`
         against the manifest): nothing (the panel closes), a reconfigure
         (seconds), or a full reinstall. The target stays the one the game
-        was made for. A folder this launcher cannot write gets the reason
-        and, where there is one, Restart as administrator instead."""
-        if self.busy or not self._can_apply():
+        was made for. A folder this launcher cannot write (the run's
+        pre-check) gets the reason and, where there is one, Restart as
+        administrator instead."""
+        if self.busy or self.prechecking or not self._can_apply():
             return
         v = self.view
         old = dict(v.made.options or {})
@@ -2027,17 +2097,13 @@ class LauncherWindow:
         if what == "none":
             self.close_panel()
             return
-        if not _writable(self._game()):
-            self.apply_refused = True
-            self._redraw()
-            self._focus_first("restart", "Apply")
-            return
-        self.apply_refused = False
         self.run("apply" if what == "reconfigure" else "apply-reinstall", new)
 
     def _start(self, work, kind):
-        """`work` on the worker thread; the busy screen meanwhile. The worker
-        only posts to the queue: the log, the progress, then ("done", ...)."""
+        """`work(on_refused)` on the worker thread; the busy screen
+        meanwhile. The worker only posts to the queue: the log, the
+        progress, then ("done", (ok, kind, the runner's Refused or
+        None))."""
         if self.busy:
             return
         self.busy = True
@@ -2047,14 +2113,16 @@ class LauncherWindow:
         frozen = bool(getattr(sys, "frozen", False))
 
         def wrapped():
+            refusals = []
             try:
-                ok = bool(work())
+                ok = bool(work(refusals.append))
             except Exception as exc:                       # noqa: BLE001
                 self.log(f"Unexpected error: {exc}")
                 ok = False
             if ok and frozen and kind != "uninstall":
                 self._shortcut()
-            self.messages.put(("done", (ok, kind)))
+            self.messages.put(("done", (ok, kind,
+                                        refusals[0] if refusals else None)))
 
         threading.Thread(target=wrapped, daemon=True).start()
 

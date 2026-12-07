@@ -97,11 +97,23 @@ class Report:
     version_hint: float | None = None
     edition: str | None = None
     messages: list[str] = field(default_factory=list)
+    # The sentence that refused a recognised game (the unwritable folder's),
+    # which is NOT messages[0]: that is still the state's own line ("Beach
+    # Life v1.1, original and unmodified.").
+    refusal: str = ""
 
     @property
     def ok(self) -> bool:
         """Whether installing is allowed. Warnings do not clear this flag."""
         return self.state in (State.FRESH, State.REINSTALL)
+
+    @property
+    def reason(self) -> str:
+        """The one line that says what this folder is, or why it is refused:
+        chosen by the state, never by the messages' order."""
+        if self.refusal:
+            return self.refusal
+        return self.messages[0] if self.messages else ""
 
 
 def md5_of(path) -> str:
@@ -377,6 +389,43 @@ def _under_program_files(game_dir: Path) -> bool:
     return "\\program files" in low or low.startswith("program files")
 
 
+def writable(folder) -> bool:
+    """Whether this process can write in `folder`, by trying: os.access()
+    lies on Windows. A folder that does not exist yet (a disc install's
+    target) counts when it could be made: a folder is made and removed in
+    its nearest existing parent (a player may make folders in C:\\, not
+    files). The probe is unique and removed on every path -- the folder is
+    left as it was found. The one write probe: preflight, the launcher's
+    pre-run check and the window all ask this."""
+    folder = Path(folder)
+    name = f".remaster-write-test-{os.getpid()}"
+    try:
+        if folder.is_dir():
+            probe = folder / name
+            probe.write_bytes(b"")
+            try:
+                probe.unlink()
+            except OSError:
+                pass
+            return True
+        if folder.exists():
+            return False                 # a file where the folder would go
+        parent = folder.parent
+        while not parent.is_dir():
+            if parent.parent == parent:
+                return False
+            parent = parent.parent
+        probe = parent / name
+        probe.mkdir()
+        try:
+            probe.rmdir()
+        except OSError:
+            pass
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def _advisories(game_dir: Path, r: Report) -> None:
     """Warnings, and the one condition that turns a good state into a refusal.
 
@@ -394,22 +443,13 @@ def _advisories(game_dir: Path, r: Report) -> None:
             f"{needed / 1e9:.1f} GB is needed, mostly for a one-time backup "
             f"of the sprite archive.")
 
-    # os.access() lies on Windows, so probe for real. Unique name, and
-    # removed on every path -- preflight must leave the folder as it found it.
-    probe = game_dir / f".remaster-write-test-{os.getpid()}"
-    try:
-        probe.write_bytes(b"")
-    except OSError:
+    if not writable(game_dir):
         r.state = State.NOT_WRITABLE
-        r.messages.append(
+        r.refusal = (
             "This folder cannot be written to, so the install would fail "
             "part way through. Close the game if it is running. "
             + platforms.current().unwritable_advice())
-    else:
-        try:
-            probe.unlink()
-        except OSError:
-            pass
+        r.messages.append(r.refusal)
 
     if _under_program_files(game_dir):
         r.messages.append(

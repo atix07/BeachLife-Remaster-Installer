@@ -141,6 +141,88 @@ def test_install_and_restore_refuse_while_running(world):
     assert listing(world.game) == before
 
 
+# --- refused (nothing changed) against failed (rolled back) ---------------------
+
+def test_a_run_while_the_game_runs_is_refused_not_failed(world):
+    first_install(world)
+    world.running = True
+    before = listing(world.game)
+    got = []
+    assert runner.install(world.game, world.payload, steps.Options(), quiet,
+                          lambda *a: None, on_refused=got.append) is False
+    assert runner.restore(world.game, quiet, on_refused=got.append) is False
+    assert runner.reconfigure(world.game, world.payload, steps.Options(),
+                              quiet, lambda *a: None,
+                              on_refused=got.append) is False
+    assert got == [runner.Refused("running", runner.RUNNING)] * 3
+    assert listing(world.game) == before
+
+
+@pytest.mark.parametrize("state, code", [
+    (preflight.State.NOT_WRITABLE, "unwritable"),
+    (preflight.State.UNKNOWN_BUILD, "refused")])
+def test_a_preflight_refusal_is_refused(world, monkeypatch, state, code):
+    monkeypatch.setattr(runner.preflight, "check", lambda g, b: preflight.Report(
+        state=state, game_dir=str(g),
+        messages=["Beach Life v1.1, original and unmodified.", "Why not."],
+        refusal="Why not."))
+    before = listing(world.game)
+    got = []
+    assert go_refused(world, got) is False
+    assert got == [runner.Refused(code, "Why not.")]
+    assert listing(world.game) == before
+
+
+def go_refused(w, got, **opts):
+    return runner.install(w.game, w.payload, steps.Options(**opts), quiet,
+                          lambda *a: None, on_refused=got.append)
+
+
+def test_an_unwritable_folder_found_by_the_backup_is_refused(world,
+                                                             monkeypatch):
+    """Preflight passed, but the first write (backup.create) is denied:
+    nothing was changed, so it is a refusal."""
+    def deny(game_dir, log):
+        raise PermissionError(13, "Access is denied")
+    monkeypatch.setattr(runner.backup, "create", deny)
+    got = []
+    assert go_refused(world, got) is False
+    assert [r.code for r in got] == ["unwritable"]
+
+
+def test_a_failed_step_is_a_failure_not_a_refusal(world, monkeypatch):
+    first_install(world)
+
+    def boom(*a, **k):
+        def bad():
+            raise RuntimeError("step exploded")
+        return [steps.Step("bad", bad)]
+    monkeypatch.setattr(steps, "build", boom)
+    got = []
+    assert go_refused(world, got) is False
+    assert got == []
+
+
+def test_a_half_restore_is_a_failure_not_a_refusal(world, monkeypatch):
+    first_install(world)
+
+    def half(game_dir, log):
+        raise PermissionError(13, "Access is denied")
+    monkeypatch.setattr(runner.backup, "restore", half)
+    got = []
+    assert runner.restore(world.game, quiet, on_refused=got.append) is False
+    assert got == []
+
+
+def test_nothing_to_restore_or_reconfigure_is_refused(world):
+    got = []
+    assert runner.restore(world.game, quiet, on_refused=got.append) is False
+    assert runner.reconfigure(world.game, world.payload, steps.Options(),
+                              quiet, lambda *a: None,
+                              on_refused=got.append) is False
+    assert [r.code for r in got] == ["refused", "refused"]
+
+
 def test_manifest_remove(tmp_path):
     manifest.remove(tmp_path)                      # nothing there: fine
     manifest.write(tmp_path, manifest.Manifest("v", "t", "m"))

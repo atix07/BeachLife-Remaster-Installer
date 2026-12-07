@@ -41,6 +41,27 @@ CARRY_DIR = ".remaster/carry"
 CARRIED = ("BeachLife.ini", "BeachLifeRender.ini")
 RUNNING = "Close the game first"
 
+
+@dataclasses.dataclass(frozen=True)
+class Refused:
+    """A run that stopped before it changed anything, and why; handed to a
+    run's `on_refused`. A run that started changing the folder and was
+    rolled back is a failure instead, and calls nothing: the caller can
+    tell "refused, nothing changed" from "failed" without reading the log.
+    `code`: "running", "unwritable" or "refused" (any other reason)."""
+    code: str
+    reason: str
+
+
+def _refuse(on_refused, log, code, reason, logged=False):
+    """Log `reason` (unless it is already logged) and tell the caller."""
+    if not logged:
+        log(reason)
+    if on_refused is not None:
+        on_refused(Refused(code, reason))
+    return False
+
+
 _loaded: dict[str, object] = {}
 
 
@@ -221,19 +242,24 @@ def _roll_back(game_dir, payload_dir, log) -> None:
     _clear_radar_cache(payload_dir, log)
 
 
-def install(game_dir, payload_dir, options, log, progress) -> bool:
-    """Install the remaster. Returns False and rolls back on any failure."""
+def install(game_dir, payload_dir, options, log, progress,
+            on_refused=None) -> bool:
+    """Install the remaster. Returns False and rolls back on any failure.
+    A refusal before anything is changed (the game running, preflight's
+    verdict, a folder that cannot be written) also calls `on_refused`."""
     game_dir, payload_dir = Path(game_dir), Path(payload_dir)
 
     if platforms.current().game_running(game_dir):
-        log(RUNNING)
-        return False
+        return _refuse(on_refused, log, "running", RUNNING)
 
     report = preflight.check(game_dir, steps.ble_dir(payload_dir))
     for message in report.messages:
         log(message)
     if not report.ok:
-        return False
+        code = ("unwritable" if report.state is preflight.State.NOT_WRITABLE
+                else "refused")
+        return _refuse(on_refused, log, code,
+                       report.reason or report.state.value, logged=True)
 
     # On Linux the tools read their fonts through %WINDIR%\Fonts. They are
     # imported once per process and read WINDIR at import, so it is set before
@@ -242,9 +268,11 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
     if fonts is not None:
         for name in ("arial.ttf", "arialbd.ttf", "tahomabd.ttf"):
             if not (fonts / "Fonts" / name).is_file():
-                log(f"The installer's fonts are missing from {fonts}.")
+                missing = f"The installer's fonts are missing from {fonts}."
+                log(missing)
                 log(f"  not found: {name}")
-                return False
+                return _refuse(on_refused, log, "refused", missing,
+                               logged=True)
         os.environ["WINDIR"] = str(fonts)
 
     # Everything before the step loop can fail too -- creating .remaster in a
@@ -271,13 +299,22 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
             log(f"  saved your original exe as {PRISTINE_EXE}")
     except PermissionError as exc:
         log(f"Could not write to the game folder: {exc}")
-        log(_UNFINISHED if touched else "Nothing has been changed. "
+        if touched:
+            log(_UNFINISHED)
+            return False
+        log("Nothing has been changed. "
             + platforms.current().unwritable_advice())
-        return False
+        return _refuse(on_refused, log, "unwritable",
+                       f"Could not write to the game folder: {exc}",
+                       logged=True)
     except OSError as exc:
         log(f"Could not prepare the backup: {exc}")
-        log(_UNFINISHED if touched else "Nothing has been changed.")
-        return False
+        if touched:
+            log(_UNFINISHED)
+            return False
+        log("Nothing has been changed.")
+        return _refuse(on_refused, log, "refused",
+                       f"Could not prepare the backup: {exc}", logged=True)
 
     # From here on the folder may differ from the original, so any failure
     # rolls back the same way.
@@ -350,22 +387,22 @@ def apply_kind(old: dict, new: steps.Options) -> str:
     return "none"
 
 
-def reconfigure(game_dir, payload_dir, options, log, progress) -> bool:
+def reconfigure(game_dir, payload_dir, options, log, progress,
+                on_refused=None) -> bool:
     """Apply a resolution / HUD size / picture scaling / multi-core change to
     an installed game without a reinstall. Returns False, changing the
-    manifest not at all, when it cannot."""
+    manifest not at all, when it cannot; `on_refused` is called when it
+    stopped before changing anything."""
     game_dir, payload_dir = Path(game_dir), Path(payload_dir)
     try:
         current = manifest.read(game_dir)
     except manifest.ManifestError as exc:
-        log(str(exc))
-        return False
+        return _refuse(on_refused, log, "refused", str(exc))
     if current is None:
-        log("This game is not remastered yet; install it first.")
-        return False
+        return _refuse(on_refused, log, "refused",
+                       "This game is not remastered yet; install it first.")
     if platforms.current().game_running(game_dir):
-        log(RUNNING)
-        return False
+        return _refuse(on_refused, log, "running", RUNNING)
 
     # A reconfigure never changes the target; that is a reinstall.
     options = dataclasses.replace(options, target=current.options.get(
@@ -413,32 +450,37 @@ UNPACK_TICKS = 8
 UNPACK_LABEL = "Unpacking the game from your disc"
 
 
-def install_from_disc(disc_path, game_dir, payload_dir, options, log, progress) -> bool:
+def install_from_disc(disc_path, game_dir, payload_dir, options, log, progress,
+                      on_refused=None) -> bool:
     """Unpack the game from the player's disc image or folder into `game_dir`,
     then run `install`. The unpack counts as `UNPACK_TICKS` ticks ahead of the
     install's own steps. Returns False, with the reason logged, on any failure.
+    A refusal before the unpack calls `on_refused`; once the unpack has run,
+    the target holds the game, so the remaster step's own refusal is a
+    failure (DISC_KEPT).
     """
     game_dir, payload_dir = Path(game_dir), Path(payload_dir)
     manifest_file = disc.manifest_path(payload_dir)
     if not manifest_file.is_file():
-        log("payload is missing disc/english.json")
-        return False
+        return _refuse(on_refused, log, "refused",
+                       "payload is missing disc/english.json")
     try:
         source = disc.open_source(disc_path)
     except disc.DiscError as exc:
-        log(str(exc))
-        return False
+        return _refuse(on_refused, log, "refused", str(exc))
     with source:
         try:
             known = disc.load_manifest(manifest_file)
         except disc.DiscError as exc:
-            log(str(exc))
-            return False
+            return _refuse(on_refused, log, "refused", str(exc))
         report = disc.recognise(source, known)
         for message in report.messages:
             log(message)
         if not report.ok:
-            return False
+            return _refuse(on_refused, log, "refused",
+                           report.messages[0] if report.messages
+                           else "This is not the Beach Life disc.",
+                           logged=bool(report.messages))
 
         total = UNPACK_TICKS + len(steps.build(game_dir, payload_dir, options))
         last = [-1]
@@ -465,15 +507,16 @@ def install_from_disc(disc_path, game_dir, payload_dir, options, log, progress) 
     return ok
 
 
-def restore(game_dir, log) -> bool:
-    """Put the game back as it was before the install."""
+def restore(game_dir, log, on_refused=None) -> bool:
+    """Put the game back as it was before the install. `on_refused` is
+    called when it stopped before changing anything."""
     game_dir = Path(game_dir)
     if platforms.current().game_running(game_dir):
-        log(RUNNING)
-        return False
+        return _refuse(on_refused, log, "running", RUNNING)
     if not backup.exists(game_dir):
-        log(f"No backup in {backup.backup_root(game_dir)} -- nothing to undo.")
-        return False
+        return _refuse(on_refused, log, "refused",
+                       f"No backup in {backup.backup_root(game_dir)} -- "
+                       f"nothing to undo.")
     # The manifest goes first, as in _roll_back: a restore that stops half
     # way must not leave a manifest (and PLAY) on a mixed folder. The carry
     # folder stays: a later install may still use the player's INIs.

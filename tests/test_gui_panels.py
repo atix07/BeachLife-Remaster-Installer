@@ -16,7 +16,7 @@ import pytest
 
 tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
-from installer import gui, preflight, steps
+from installer import gui, launcher_state, preflight, steps
 from installer.launcher_state import Kind, View
 
 LICENCES = ["DDrawCompat: ISC", "Nunito: OFL", "Liberation Sans: OFL",
@@ -88,33 +88,37 @@ def views(monkeypatch):
     monkeypatch.setattr(gui.launcher_state, "classify", classify)
     monkeypatch.setattr(gui.backup, "exists",
                         lambda game: backups.get(str(game), False))
-    return types.SimpleNamespace(table=table, backups=backups)
+    ns = types.SimpleNamespace(table=table, backups=backups, refusal=None)
+    monkeypatch.setattr(gui.launcher_state, "check_run",
+                        lambda kind, game_dir, target=None: ns.refusal)
+    return ns
 
 
 class Runner:
-    """The runner, recorded: each call reports `steps`, waits on `gate` when
-    one is set, and returns `result`."""
+    """The runner, recorded: each call waits on `gate` when one is set,
+    reports a step, and returns `result`."""
 
     def __init__(self):
         self.calls = []
         self.result = True
         self.gate = None
 
-    def _go(self, name, args, log, progress):
+    def _go(self, name, args, log, progress, on_refused=None):
         self.calls.append((name, args))
-        progress(1, 2, "Step one")
-        log("did a thing")
         if self.gate is not None:
             self.gate.wait(10)
+        progress(1, 2, "Step one")
+        log("did a thing")
         return self.result
 
-    def install(self, game, payload, options, log, progress):
+    def install(self, game, payload, options, log, progress, on_refused=None):
         return self._go("install", (str(game), options), log, progress)
 
-    def reconfigure(self, game, payload, options, log, progress):
+    def reconfigure(self, game, payload, options, log, progress,
+                    on_refused=None):
         return self._go("reconfigure", (str(game), options), log, progress)
 
-    def restore(self, game, log):
+    def restore(self, game, log, on_refused=None):
         return self._go("restore", (str(game),), log, lambda *a: None)
 
 
@@ -341,7 +345,8 @@ def test_apply_reconfigures_with_the_busy_dock(make, game, rec):
     win.named["hud"].invoke()
     rec.gate = threading.Event()
     win.named["Apply"].invoke()
-    assert win.busy and win.screen == "installing" and win.kind == "apply"
+    assert wait(win, lambda: win.busy)
+    assert win.screen == "installing" and win.kind == "apply"
     assert text(win, win.step_id) == gui.BUSY_LABELS["apply"]
     assert wait(win, lambda: rec.calls)
     name, (where, options) = rec.calls[0]
@@ -382,7 +387,7 @@ def test_apply_reinstalls_when_controls_change(make, game, rec):
     win.show_panel("options")
     win.named["controls"].invoke()
     win.named["Apply"].invoke()
-    assert win.kind == "apply-reinstall"
+    assert wait(win, lambda: win.kind == "apply-reinstall")
     assert wait(win, lambda: not win.busy and rec.calls)
     name, (where, options) = rec.calls[0]
     assert name == "install" and where == str(game)
@@ -399,18 +404,26 @@ def test_apply_on_an_older_remaster_reinstalls(make, game, rec):
     win.show_panel("options")
     win.named["resolution"].invoke()
     win.named["Apply"].invoke()
-    assert win.kind == "apply-reinstall"
+    assert wait(win, lambda: win.kind == "apply-reinstall")
     assert wait(win, lambda: not win.busy and rec.calls)
     assert rec.calls[0][0] == "install"
 
 
+def unwritable(views, elevate=True):
+    views.refusal = launcher_state.Refusal(
+        "unwritable", "This folder cannot be written to.",
+        "Use Restart as administrator, or move the game out of Program Files.",
+        "restart-elevated" if elevate else "none")
+
+
 def test_apply_on_an_unwritable_folder_offers_restart(make, game, rec,
-                                                      platform, monkeypatch):
-    monkeypatch.setattr(gui, "_writable", lambda folder: False)
+                                                      platform, views):
+    unwritable(views)
     win = make(game, ready(game))
     win.show_panel("options")
     win.named["resolution"].invoke()
     win.named["Apply"].invoke()
+    assert wait(win, lambda: win.apply_refused)
     assert not win.busy and rec.calls == []
     assert "Apply" not in win.named
     restart = win.named["restart"]
@@ -423,23 +436,24 @@ def test_apply_on_an_unwritable_folder_offers_restart(make, game, rec,
 
 
 def test_apply_on_an_unwritable_folder_without_elevation(make, game, rec,
-                                                         platform, monkeypatch):
+                                                         platform, views):
     platform.can_elevate = lambda: False
-    monkeypatch.setattr(gui, "_writable", lambda folder: False)
+    unwritable(views, elevate=False)
     win = make(game, ready(game))
     win.show_panel("options")
     win.named["resolution"].invoke()
     win.named["Apply"].invoke()
+    assert wait(win, lambda: win.apply_refused)
     assert not win.busy and rec.calls == []
     assert "restart" not in win.named
     assert any(t.startswith("This folder cannot be written to.")
                for t in texts(win))
 
 
-def test_writable_probes_the_folder(game, tmp_path):
-    assert gui._writable(game)
-    assert list(game.iterdir()) == []           # the probe is gone again
-    assert not gui._writable(tmp_path / "missing")
+def test_the_window_has_no_write_probe_of_its_own():
+    """The probe runs on the worker (launcher_state.check_run, through
+    preflight.writable), never on the Tk thread."""
+    assert not hasattr(gui, "_writable")
 
 
 # --- Game files ------------------------------------------------------------------
@@ -463,7 +477,7 @@ def test_repair_reinstalls_with_the_saved_options(make, game, rec):
     win = make(game, ready(game), backup=True)
     win.show_panel("files")
     win.named["repair"].invoke()
-    assert win.kind == "repair"
+    assert wait(win, lambda: win.kind == "repair")
     assert wait(win, lambda: not win.busy and rec.calls)
     name, (_, options) = rec.calls[0]
     assert name == "install" and options.resolution == "2560x1440"

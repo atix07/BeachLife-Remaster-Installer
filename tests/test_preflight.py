@@ -387,6 +387,53 @@ def test_an_unwritable_folder_blocks_the_install(tmp_path, pristine_bytes, monke
         "it should still say the build was recognised")
 
 
+def test_an_unwritable_original_names_the_refusal_not_the_state(
+        tmp_path, pristine_bytes, monkeypatch):
+    """I1: the recognition line comes first in `messages`; the refusal is
+    its own field, and `reason` picks it by the state."""
+    game = make_game_dir(tmp_path, pristine_bytes)
+    monkeypatch.setattr(preflight, "writable", lambda folder: False)
+    r = preflight.check(game)
+    assert r.state is preflight.State.NOT_WRITABLE
+    assert r.messages[0] == "Beach Life v1.1, original and unmodified."
+    assert r.refusal.startswith("This folder cannot be written to")
+    assert r.reason == r.refusal
+    assert r.refusal in r.messages              # the CLI still prints it
+
+
+def test_the_reason_of_a_good_folder_is_its_first_line(tmp_path,
+                                                      pristine_bytes):
+    r = preflight.check(make_game_dir(tmp_path, pristine_bytes))
+    assert r.ok and r.refusal == ""
+    assert r.reason == "Beach Life v1.1, original and unmodified."
+    assert preflight.Report(preflight.State.FRESH, "x").reason == ""
+
+
+def test_writable_probes_the_folder(tmp_path):
+    folder = tmp_path / "game"
+    folder.mkdir()
+    assert preflight.writable(folder)
+    assert list(folder.iterdir()) == []         # the probe is gone again
+
+
+def test_writable_for_a_folder_still_to_make(tmp_path):
+    """A disc install's target: it counts when it could be made (a folder
+    probe in the nearest existing parent), and nothing is left."""
+    assert preflight.writable(tmp_path / "Games" / "Beach Life")
+    assert list(tmp_path.iterdir()) == []
+    (tmp_path / "a-file").write_bytes(b"")
+    assert not preflight.writable(tmp_path / "a-file")
+
+
+def test_writable_says_no_when_the_probe_is_refused(tmp_path, monkeypatch):
+    def deny(*a, **k):
+        raise PermissionError(13, "Access is denied")
+    monkeypatch.setattr(preflight.Path, "write_bytes", deny)
+    monkeypatch.setattr(preflight.Path, "mkdir", deny)
+    assert not preflight.writable(tmp_path)
+    assert not preflight.writable(tmp_path / "missing")
+
+
 def test_linux_unwritable_advice_and_no_virtualstore(tmp_path, pristine_bytes,
                                                      monkeypatch):
     from installer import platforms

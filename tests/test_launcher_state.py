@@ -153,8 +153,12 @@ def test_unreadable_manifest(rig):
 
 
 def test_not_writable_elevate(rig):
-    rig.report = preflight.Report(preflight.State.NOT_WRITABLE, str(rig.game),
-                                  messages=["Cannot write here.", "more"])
+    # preflight's real order: the state's own line first, the refusal after
+    rig.report = preflight.Report(
+        preflight.State.NOT_WRITABLE, str(rig.game),
+        messages=["Beach Life v1.1, original and unmodified.",
+                  "Cannot write here."],
+        refusal="Cannot write here.")
     rig.elevate = True
     v = ls.classify(rig.game)
     assert (v.kind, v.title, v.action) == (
@@ -163,8 +167,11 @@ def test_not_writable_elevate(rig):
 
 def test_not_writable_no_elevate(rig):
     rig.report = preflight.Report(preflight.State.NOT_WRITABLE, str(rig.game),
-                                  messages=["Cannot write here."])
-    assert ls.classify(rig.game).action == "choose-folder"
+                                  messages=["Found a backup.",
+                                            "Cannot write here."],
+                                  refusal="Cannot write here.")
+    v = ls.classify(rig.game)
+    assert (v.title, v.action) == ("Cannot write here.", "choose-folder")
 
 
 def test_refused_otherwise(rig):
@@ -191,6 +198,99 @@ def test_classify_never_raises(rig, monkeypatch):
     assert v.kind is ls.Kind.REFUSED
     assert v.title == "Could not check this folder: boom"
     assert v.action == "choose-folder"
+
+
+# the pre-run check: refused, nothing changed, why, and what to press
+
+WRITES = ("install", "repair", "update", "uninstall", "apply",
+          "apply-reinstall", "install-disc")
+
+
+@pytest.fixture
+def run_rig(rig, monkeypatch):
+    rig.running = False
+    rig.can_write = True
+    rig.platform.game_running = lambda g, processes=None: rig.running
+    rig.platform.unwritable_advice = lambda: "Use Restart as administrator."
+    monkeypatch.setattr(ls.preflight, "writable", lambda f: rig.can_write)
+    monkeypatch.setattr(ls.backup, "exists", lambda g: True)
+    make(rig)
+    return rig
+
+
+@pytest.mark.parametrize("kind", WRITES)
+def test_a_run_on_a_good_folder_is_not_refused(run_rig, kind):
+    assert ls.check_run(kind, run_rig.game, target=run_rig.game) is None
+
+
+@pytest.mark.parametrize("kind", WRITES)
+def test_a_running_game_refuses_every_run(run_rig, kind):
+    run_rig.running = True
+    r = ls.check_run(kind, run_rig.game, target=run_rig.game)
+    assert (r.code, r.title, r.action) == ("running", "Close the game first",
+                                           "none")
+
+
+@pytest.mark.parametrize("kind", WRITES)
+@pytest.mark.parametrize("elevate, action", [(True, "restart-elevated"),
+                                             (False, "none")])
+def test_an_unwritable_folder_refuses_every_run(run_rig, kind, elevate,
+                                                action):
+    run_rig.can_write, run_rig.elevate = False, elevate
+    r = ls.check_run(kind, run_rig.game, target=run_rig.game)
+    assert (r.code, r.title, r.action) == (
+        "unwritable", "This folder cannot be written to.", action)
+    assert r.detail == "Use Restart as administrator."
+
+
+def test_the_disc_install_checks_its_target(run_rig, tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ls.preflight, "writable",
+                        lambda f: seen.append(Path(f)) or True)
+    target = tmp_path / "Games" / "Beach Life"
+    assert ls.check_run("install-disc", None, target=target) is None
+    assert seen == [target]
+
+
+@pytest.mark.parametrize("kind", ["repair", "update", "apply",
+                                  "apply-reinstall"])
+def test_a_run_on_a_remaster_needs_one(run_rig, kind):
+    manifest.remove(run_rig.game)
+    r = ls.check_run(kind, run_rig.game)
+    assert r.code == "not-remastered" and r.action == "none"
+    path = manifest.path_for(run_rig.game)
+    path.write_text("{")
+    r = ls.check_run(kind, run_rig.game)
+    assert (r.code, r.title) == ("refused", ls.DAMAGED)
+
+
+def test_uninstall_needs_a_backup(run_rig, monkeypatch):
+    monkeypatch.setattr(ls.backup, "exists", lambda g: False)
+    r = ls.check_run("uninstall", run_rig.game)
+    assert r.code == "refused" and "nothing to undo" in r.title.lower()
+
+
+def test_check_run_never_raises(run_rig):
+    def boom(g, processes=None):
+        raise RuntimeError("boom")
+    run_rig.platform.game_running = boom
+    # the runner is the last word; a check that cannot run lets it decide
+    assert ls.check_run("repair", run_rig.game) is None
+
+
+@pytest.mark.parametrize("code, reason, title, action", [
+    ("running", "Close the game first", "Close the game first", "none"),
+    ("unwritable", "Could not write: [WinError 5]",
+     "This folder cannot be written to.", "restart-elevated"),
+    ("refused", "Only Beach Life v1.1 is supported.",
+     "Only Beach Life v1.1 is supported.", "none"),
+])
+def test_the_runners_refusal_in_the_players_words(run_rig, code, reason,
+                                                  title, action):
+    from installer import runner
+    run_rig.elevate = True
+    r = ls.explain(runner.Refused(code, reason))
+    assert (r.code, r.title, r.action) == (code, title, action)
 
 
 # the disc

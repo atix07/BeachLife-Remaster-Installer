@@ -7,7 +7,8 @@ from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
 
-from installer import disc, launch, manifest, platforms, preflight, steps
+from installer import (backup, disc, launch, manifest, platforms, preflight,
+                       runner, steps)
 
 SETTINGS_NAME = "launcher.json"
 DISC_NAME = "Beach Life, English disc"
@@ -156,7 +157,9 @@ def _classify(game_dir) -> View:
         return View(Kind.ORIGINAL, "Not remastered yet",
                     "Your original files are backed up first, and one click "
                     "puts them back.", "install-remaster", report=report)
-    title = report.messages[0] if report.messages else report.state.value
+    # By the state, not the messages' order: for an unwritable folder the
+    # first line is still "original and unmodified".
+    title = report.reason or report.state.value
     if (report.state is preflight.State.NOT_WRITABLE
             and platforms.current().can_elevate()):
         return _refused(title, "restart-elevated", report=report)
@@ -168,6 +171,76 @@ def classify(game_dir) -> View:
         return _classify(game_dir)
     except Exception as exc:
         return _refused(f"Could not check this folder: {exc}")
+
+
+# --- before a run: refused, nothing changed, why, and what to press -------------
+
+UNWRITABLE = "This folder cannot be written to."
+NOT_REMASTERED = "This game is not remastered yet; install it first."
+NOTHING_TO_UNDO = "No backup of the original game here; nothing to undo."
+# The runs that need a remaster to work on.
+ON_A_REMASTER = ("repair", "update", "apply", "apply-reinstall")
+
+
+@dataclass
+class Refusal:
+    """A run refused before it changed anything: what the home dock says
+    (`title`, `detail`; an empty detail keeps the folder's) and what its
+    button offers (`action`: "restart-elevated", or "none" for the state's
+    own button). `code`: "running", "unwritable", "not-remastered" or
+    "refused"."""
+    code: str
+    title: str
+    detail: str = ""
+    action: str = "none"
+
+
+def _refusal(code, reason=""):
+    """The player-facing Refusal for `code` (`reason` for "refused")."""
+    if code == "running":
+        return Refusal("running", runner.RUNNING)
+    if code == "unwritable":
+        plat = platforms.current()
+        return Refusal("unwritable", UNWRITABLE, plat.unwritable_advice(),
+                       "restart-elevated" if plat.can_elevate() else "none")
+    return Refusal(code, reason)
+
+
+def explain(refused: "runner.Refused") -> Refusal:
+    """The runner's own refusal (a run it stopped before any change), in
+    the dock's words."""
+    try:
+        return _refusal(refused.code, refused.reason)
+    except Exception:                                  # noqa: BLE001
+        return Refusal("refused", refused.reason)
+
+
+def check_run(kind, game_dir, target=None) -> Refusal | None:
+    """Before a run that writes (the window's RUNS), on the worker: the
+    game running, the run's subject missing (a remaster to repair, update
+    or apply; a backup to uninstall), a folder this process cannot write.
+    "install-disc" checks its `target`, which may not exist yet. None when
+    the run may start; the runner still has the last word (the game can
+    start in between). Never raises: a check that cannot run lets the run
+    decide."""
+    try:
+        folder = Path(target if kind == "install-disc" else game_dir)
+        plat = platforms.current()
+        if plat.game_running(folder):
+            return _refusal("running")
+        if kind in ON_A_REMASTER:
+            try:
+                if manifest.read(folder) is None:
+                    return Refusal("not-remastered", NOT_REMASTERED)
+            except manifest.ManifestError:
+                return Refusal("refused", DAMAGED, WAY_OUT)
+        if kind == "uninstall" and not backup.exists(folder):
+            return Refusal("refused", NOTHING_TO_UNDO)
+        if not preflight.writable(folder):
+            return _refusal("unwritable")
+    except Exception:                                  # noqa: BLE001
+        return None
+    return None
 
 
 def check_disc(disc_path, target_dir, payload_dir) -> View:

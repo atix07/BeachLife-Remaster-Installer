@@ -108,12 +108,21 @@ def views(monkeypatch):
     monkeypatch.setattr(gui.launcher_state, "check_disc",
                         lambda disc, target, payload: disc_ready(target))
     monkeypatch.setattr(gui.backup, "exists", lambda game: False)
-    return types.SimpleNamespace(table=table, calls=table_calls)
+    ns = types.SimpleNamespace(table=table, calls=table_calls, refusal=None,
+                               checked=[])
+
+    def check_run(kind, game_dir, target=None):
+        ns.checked.append((kind, game_dir, target, threading.current_thread()))
+        return ns.refusal
+    monkeypatch.setattr(gui.launcher_state, "check_run", check_run)
+    return ns
 
 
 class Runner:
     """The runner, recorded: each call logs `lines`, reports `steps`, waits
-    on `gate` when one is set, runs `then` and returns `result`."""
+    on `gate` when one is set, runs `then` and returns `result`; with
+    `refuse` (a runner.Refused) it refuses instead, as the runner does
+    before changing anything."""
 
     def __init__(self):
         self.calls = []
@@ -122,9 +131,14 @@ class Runner:
         self.lines = ["did a thing"]
         self.gate = None
         self.then = None
+        self.refuse = None
 
-    def _go(self, name, args, log, progress):
+    def _go(self, name, args, log, progress, on_refused=None):
         self.calls.append((name, args, threading.current_thread()))
+        if self.refuse is not None:
+            log(self.refuse.reason)
+            on_refused(self.refuse)
+            return False
         for step in self.steps:
             progress(*step)
         for line in self.lines:
@@ -135,15 +149,18 @@ class Runner:
             self.then()
         return self.result
 
-    def install(self, game, payload, options, log, progress):
-        return self._go("install", (str(game), options), log, progress)
+    def install(self, game, payload, options, log, progress, on_refused=None):
+        return self._go("install", (str(game), options), log, progress,
+                        on_refused)
 
-    def install_from_disc(self, disc, target, payload, options, log, progress):
+    def install_from_disc(self, disc, target, payload, options, log, progress,
+                          on_refused=None):
         return self._go("install_from_disc", (str(disc), str(target), options),
-                        log, progress)
+                        log, progress, on_refused)
 
-    def restore(self, game, log):
-        return self._go("restore", (str(game),), log, lambda *a: None)
+    def restore(self, game, log, on_refused=None):
+        return self._go("restore", (str(game),), log, lambda *a: None,
+                        on_refused)
 
 
 @pytest.fixture
@@ -216,7 +233,8 @@ def test_the_busy_screen_follows_mockup_3(make, views, rec):
     rec.steps = [(41, 52, "Building the 1.25x HUD")]
     rec.gate = threading.Event()
     win.named["main"].invoke()
-    assert wait(win, lambda: "41" in text(win, win.step_count_id))
+    assert wait(win, lambda: started(win)
+                and "41" in text(win, win.step_count_id))
     assert win.busy and win.screen == "installing"
     # the tiles, pills, chip and logo are gone; a loading screen is behind
     for name in ("Options", "Game files", "About", "main", "folder-choose",
@@ -257,7 +275,7 @@ def test_backdrop_cycles_loading_screens_without_repeats(make, views, rec,
                         lambda *a, **k: built.append(1) or frosted(*a, **k))
     rec.steps, rec.lines, rec.gate = [], [], threading.Event()
     win.run("install")
-    assert started(win)
+    assert wait(win, lambda: started(win))
     names = [win.backdrop_name]
     for i in range(1, 25):
         win.messages.put(("progress", (i, 24, f"step {i}")))
@@ -310,7 +328,7 @@ def test_the_eta(make, views, rec, i, n, elapsed, eta):
     win.clock = lambda: now[0]
     rec.steps, rec.lines, rec.gate = [], [], threading.Event()
     win.run("install")
-    assert started(win)
+    assert wait(win, lambda: started(win))
     now[0] += elapsed
     win.messages.put(("progress", (i, n, "Building")))
     win.process_messages()
@@ -448,13 +466,82 @@ def test_a_disc_failure_says_what_is_left(make, views, rec, monkeypatch,
     assert win._game() == (TARGET if kept else "")       # noqa: SLF001
 
 
-def test_a_running_game_is_a_failure_with_its_reason(make, views, rec,
-                                                     monkeypatch):
-    views.table[FOUND] = original()
+@pytest.mark.parametrize("kind, view", [
+    ("install", original), ("update", outdated), ("repair", ready),
+    ("uninstall", ready), ("apply-reinstall", ready)])
+def test_a_run_the_runner_refuses_is_no_failure(make, views, rec,
+                                                monkeypatch, kind, view):
+    """I3: the runner refused (the game started after the pre-check):
+    nothing changed, so no failed screen and no "back to the original
+    version"; the home dock says "Close the game first" in amber and its
+    button stays live."""
+    views.table[FOUND] = view()
     win = make(FOUND)
-    rec.lines = ["did a thing", runner.RUNNING]
-    _fail(win, rec, "install", monkeypatch)
-    assert "Close the game first" in text(win, win.log_text_id)
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    rec.refuse = runner.Refused("running", runner.RUNNING)
+    win.run(kind, steps.Options()) if kind.startswith("apply") else win.run(kind)
+    assert wait(win, lambda: rec.calls and not win.busy and not win.refreshing)
+    assert win.screen == "home"
+    shown = f"{text(win, win.dock_title_id)} {text(win, win.dock_detail_id)}"
+    assert text(win, win.dock_title_id) == "Close the game first"
+    assert "back to the original" not in shown and "failed" not in shown
+    assert win.dock_dot.colour == W.AMBER
+    assert win.named["main"].enabled
+    assert win.named["main"].label != "BACK"
+    assert "Options" in win.named
+
+
+def test_a_refused_run_never_starts(make, views, rec):
+    """The pre-check's refusal: the runner is never called, the screen
+    never changes, and the check ran off the Tk thread."""
+    views.table[FOUND] = ready()
+    views.refusal = launcher_state.Refusal("running", "Close the game first")
+    win = make(FOUND)
+    win.run("repair")
+    assert wait(win, lambda: win.note is not None)
+    assert rec.calls == [] and win.screen == "home" and not win.busy
+    assert text(win, win.dock_title_id) == "Close the game first"
+    (kind, game, _, thread), = views.checked
+    assert (kind, game) == ("repair", FOUND)
+    assert thread is not threading.main_thread()
+    # the next run clears the note and is checked again
+    views.refusal = None
+    win.run("repair")
+    assert wait(win, lambda: rec.calls)
+    assert win.note is None
+
+
+def test_a_refusal_with_a_restart_puts_it_in_the_dock(make, views, rec):
+    views.table[FOUND] = ready()
+    views.refusal = launcher_state.Refusal(
+        "unwritable", "This folder cannot be written to.",
+        "Use Restart as administrator, or move the game out of Program "
+        "Files.", "restart-elevated")
+    win = make(FOUND)
+    win.run("update")
+    assert wait(win, lambda: win.note is not None)
+    assert text(win, win.dock_title_id) == "This folder cannot be written to."
+    assert text(win, win.dock_detail_id).startswith("Use Restart as")
+    assert win.named["main"].label == "RESTART AS ADMINISTRATOR"
+    # another folder: the note is gone
+    win.set_folder(TARGET)
+    assert win.note is None
+
+
+def test_the_disc_install_is_checked_against_its_target(make, views, rec):
+    win = make("")
+    win.set_disc(ISO)
+    assert settle(win)
+    views.refusal = launcher_state.Refusal("unwritable", "This folder cannot "
+                                           "be written to.", "",
+                                           "restart-elevated")
+    win.named["main"].invoke()
+    assert wait(win, lambda: win.note is not None)
+    (kind, _, target, _), = views.checked
+    assert (kind, target) == ("install-disc", TARGET)
+    assert rec.calls == []
+    assert text(win, win.dock_title_id) == "This folder cannot be written to."
+    assert text(win, win.dock_detail_id) == ISO
 
 
 def test_an_unknown_run_is_refused(make):
@@ -715,7 +802,7 @@ def test_details_keeps_its_glass_when_the_backdrop_changes(make, views, rec):
     win = make(FOUND)
     rec.steps, rec.lines, rec.gate = [], [], threading.Event()
     win.run("install")
-    assert started(win)
+    assert wait(win, lambda: started(win))
     win.toggle_details()
     glass = [i for i in tagged(win, "details") if win.canvas.type(i) == "image"]
     for i in range(1, 9):

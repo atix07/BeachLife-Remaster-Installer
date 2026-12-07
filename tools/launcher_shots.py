@@ -135,7 +135,7 @@ class FakeRunner:
         self.stop, self.n, self.label, self.fail = stop, n, label, fail
         self.gate = threading.Event()
 
-    def install(self, game, payload, options, log, progress):
+    def install(self, game, payload, options, log, progress, on_refused=None):
         log(f"Installing the remaster into {game}")
         for i in range(1, self.stop + 1):
             progress(i, self.n, self.label if i == self.stop else f"Step {i}")
@@ -213,6 +213,8 @@ def take(name, out_path, scale, master):
     p.set(gui.launcher_state, "classify",
           lambda game: view(game) if game else no_game(game))
     p.set(gui.launcher_state, "check_disc", disc_ready)
+    p.set(gui.launcher_state, "check_run",
+          lambda kind, game_dir, target=None: None)
     p.set(gui.backup, "exists", lambda game: view in (ready, outdated))
     p.set(gui, "_is_dir", lambda path: bool(path))
     p.set(gui, "_scale_for", lambda root, area: scale)
