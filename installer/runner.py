@@ -33,6 +33,13 @@ from installer import (backup, disc, editions, manifest, platforms, preflight,
 REMASTER_VERSION = steps.REMASTER_VERSION
 PRISTINE_EXE = "BeachLife-backup.exe"
 
+# The player's settings, kept across a reinstall. backup.restore puts the
+# original INIs back, so they are copied here first and put back after it.
+# The folder outlives a failed run, so a later run still finds them.
+CARRY_DIR = ".remaster/carry"
+CARRIED = ("BeachLife.ini", "BeachLifeRender.ini")
+RUNNING = "Close the game first"
+
 _loaded: dict[str, object] = {}
 
 
@@ -150,9 +157,47 @@ def _clear_radar_cache(payload_dir, log):
         log(f"Removed the minimap cache ({freed // 2 ** 20} MB in the temp folder).")
 
 
+def _carry_save(game_dir):
+    """Copy the player's INIs into CARRY_DIR, unless a failed run left them
+    there already (those are the player's; the folder's are the original)."""
+    carry = game_dir / CARRY_DIR
+    if carry.is_dir() and any(carry.iterdir()):
+        return
+    if not manifest.path_for(game_dir).is_file():
+        return
+    carry.mkdir(parents=True, exist_ok=True)
+    live = platforms.current().live_ini(game_dir)[0]
+    for name in CARRIED:
+        src = live if name == "BeachLife.ini" else game_dir / name
+        if Path(src).is_file():
+            shutil.copy2(src, carry / name)
+
+
+def _carry_back(game_dir):
+    carry = game_dir / CARRY_DIR
+    if carry.is_dir():
+        for name in CARRIED:
+            if (carry / name).is_file():
+                shutil.copy2(carry / name, game_dir / name)
+
+
+def _write_owned_keys(game_dir, options) -> None:
+    """Write the keys the installer owns (resolution, HudScale) to the
+    VirtualStore copy of BeachLife.ini too, when there is one: that is the
+    file an unelevated game reads."""
+    copy = platforms.current().live_ini(game_dir)[1]
+    if copy is not None and Path(copy).is_file():
+        steps.set_resolution(copy, options.resolution)
+        steps.set_hud_scale(copy, options.hud_scale)
+
+
 def install(game_dir, payload_dir, options, log, progress) -> bool:
     """Install the remaster. Returns False and rolls back on any failure."""
     game_dir, payload_dir = Path(game_dir), Path(payload_dir)
+
+    if platforms.current().game_running(game_dir):
+        log(RUNNING)
+        return False
 
     report = preflight.check(game_dir, steps.ble_dir(payload_dir))
     for message in report.messages:
@@ -180,7 +225,9 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
         if backup.exists(game_dir):
             # Start from a known state; see the module docstring.
             log("Found a previous install; restoring the original files first...")
+            _carry_save(game_dir)
             backup.restore(game_dir, log)
+            _carry_back(game_dir)
         else:
             log("Backing up the files this will change...")
             backup.create(game_dir, log)
@@ -213,6 +260,7 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
             log("Rolling back; your game is being restored...")
             try:
                 backup.restore(game_dir, log)
+                manifest.remove(game_dir)
                 log("Rolled back. Your game is as it was.")
             except Exception as rollback_error:        # noqa: BLE001
                 log(f"ROLLBACK FAILED: {rollback_error}")
@@ -223,6 +271,12 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
 
     _clear_radar_cache(payload_dir, log)
 
+    try:
+        _write_owned_keys(game_dir, options)
+    except OSError as exc:
+        log(f"Could not update the game's saved settings copy: {exc}")
+    shutil.rmtree(game_dir / CARRY_DIR, ignore_errors=True)
+
     manifest.write(game_dir, manifest.Manifest(
         version=REMASTER_VERSION,
         installed_at=datetime.datetime.now().isoformat(timespec="seconds"),
@@ -232,6 +286,7 @@ def install(game_dir, payload_dir, options, log, progress) -> bool:
                  "controls": options.controls,
                  "cursors": options.cursors,
                  "wrapper": options.wrapper,
+                 "multicore": options.multicore,
                  "hud_scale": options.hud_scale,
                  "display_filter": options.display_filter,
                  "target": options.target},
@@ -300,6 +355,9 @@ def install_from_disc(disc_path, game_dir, payload_dir, options, log, progress) 
 def restore(game_dir, log) -> bool:
     """Put the game back as it was before the install."""
     game_dir = Path(game_dir)
+    if platforms.current().game_running(game_dir):
+        log(RUNNING)
+        return False
     if not backup.exists(game_dir):
         log(f"No backup in {backup.backup_root(game_dir)} -- nothing to undo.")
         return False

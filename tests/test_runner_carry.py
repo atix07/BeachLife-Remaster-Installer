@@ -1,0 +1,148 @@
+"""A reinstall keeps the player's settings, a failed one is honest, and
+nothing runs while the game does.
+
+Everything is faked (preflight, the platform, the plan), so these run
+without the game and on Linux.
+"""
+import types
+
+import pytest
+
+from installer import backup, manifest, preflight, runner, steps
+
+ORIGINAL = b"[Sound]\r\nMusic=10\r\n[Video]\r\nResWidth=800\r\nResHeight=600\r\n"
+PLAYERS = (b"[Sound]\r\nMusic=3\r\n[Video]\r\nResWidth=1920\r\n"
+           b"ResHeight=1080\r\n")
+
+
+def quiet(_msg):
+    pass
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    """A game folder, a fake platform and a fake preflight."""
+    game = tmp_path / "game"
+    game.mkdir()
+    (game / "BeachLife.exe").write_bytes(b"exe")
+    (game / "BeachLife.ini").write_bytes(ORIGINAL)
+    w = types.SimpleNamespace(game=game, running=False, vs=None,
+                              payload=tmp_path / "payload", seen=[])
+    w.payload.mkdir()
+
+    def live_ini(game_dir):
+        ini = game / "BeachLife.ini"
+        return (w.vs, w.vs) if w.vs is not None else (ini, None)
+
+    plat = types.SimpleNamespace(
+        tool_fonts_dir=lambda payload: None,
+        unwritable_advice=lambda: "",
+        game_running=lambda game_dir: w.running,
+        live_ini=live_ini)
+    monkeypatch.setattr(runner.platforms, "current", lambda: plat)
+    monkeypatch.setattr(runner.preflight, "check", lambda g, b: preflight.Report(
+        state=preflight.State.FRESH, game_dir=str(g), md5="m", edition="English"))
+    monkeypatch.setattr(runner, "_clear_radar_cache", lambda *a: None)
+    monkeypatch.setattr(runner.steps, "ble_dir", lambda p: p)
+
+    def build(game_dir, payload, options, **kw):
+        def config():
+            w.seen.append((game / "BeachLife.ini").read_bytes())
+            steps.set_resolution(game / "BeachLife.ini", options.resolution)
+        return [steps.Step("config", config)]
+    monkeypatch.setattr(steps, "build", build)
+    return w
+
+
+def go(w, **opts):
+    return runner.install(w.game, w.payload, steps.Options(**opts), quiet,
+                          lambda *a: None)
+
+
+def first_install(w):
+    assert go(w, resolution="1920x1080")
+    (w.game / "BeachLife.ini").write_bytes(PLAYERS)
+
+
+def test_reinstall_carries_the_players_ini(world):
+    first_install(world)
+    (world.game / "BeachLifeRender.ini").write_bytes(b"[Render]\r\nThreads=3\r\n")
+
+    assert go(world, resolution="2560x1440")
+
+    ini = (world.game / "BeachLife.ini").read_bytes()
+    assert b"Music=3" in ini and b"ResWidth=2560" in ini
+    assert (world.game / "BeachLifeRender.ini").read_bytes() == \
+        b"[Render]\r\nThreads=3\r\n"
+    assert not (world.game / runner.CARRY_DIR).exists()
+    assert manifest.read(world.game).options["multicore"] is True
+
+
+def test_carry_reads_the_virtualstore_copy(world, tmp_path):
+    first_install(world)
+    vs = tmp_path / "vs.ini"
+    vs.write_bytes(PLAYERS.replace(b"Music=3", b"Music=7"))
+    world.vs = vs
+
+    assert go(world, resolution="2560x1440")
+
+    assert b"Music=7" in (world.game / "BeachLife.ini").read_bytes()
+    assert b"ResWidth=2560" in vs.read_bytes()
+    assert b"Music=7" in vs.read_bytes()
+
+
+def test_failed_reinstall_removes_the_manifest_and_keeps_the_carry(
+        world, monkeypatch):
+    first_install(world)
+    good = steps.build
+
+    def boom(*a, **k):
+        def bad():
+            raise RuntimeError("step exploded")
+        return [steps.Step("bad", bad)]
+    monkeypatch.setattr(steps, "build", boom)
+
+    assert go(world) is False
+    assert manifest.read(world.game) is None
+    # backup.create saw ORIGINAL on the first install
+    assert (world.game / "BeachLife.ini").read_bytes() == ORIGINAL
+    carried = world.game / runner.CARRY_DIR / "BeachLife.ini"
+    assert carried.read_bytes() == PLAYERS
+
+    monkeypatch.setattr(steps, "build", good)
+    assert go(world, resolution="2560x1440")
+    assert b"Music=3" in (world.game / "BeachLife.ini").read_bytes()
+    assert not (world.game / runner.CARRY_DIR).exists()
+    assert manifest.read(world.game) is not None
+
+
+def test_fresh_install_carries_nothing(world):
+    assert go(world)
+    assert world.seen == [ORIGINAL]
+    assert not (world.game / runner.CARRY_DIR).exists()
+
+
+def listing(root):
+    return sorted((str(p.relative_to(root)), p.stat().st_size)
+                  for p in root.rglob("*") if p.is_file())
+
+
+def test_install_and_restore_refuse_while_running(world):
+    first_install(world)
+    world.running = True
+    before = listing(world.game)
+    logged = []
+
+    assert runner.install(world.game, world.payload, steps.Options(),
+                          logged.append, lambda *a: None) is False
+    assert runner.RUNNING in logged
+    assert runner.restore(world.game, logged.append) is False
+    assert logged.count(runner.RUNNING) == 2
+    assert listing(world.game) == before
+
+
+def test_manifest_remove(tmp_path):
+    manifest.remove(tmp_path)                      # nothing there: fine
+    manifest.write(tmp_path, manifest.Manifest("v", "t", "m"))
+    manifest.remove(tmp_path)
+    assert manifest.read(tmp_path) is None

@@ -52,6 +52,11 @@ def write(game_dir, m: Manifest) -> None:
         raise
 
 
+def remove(game_dir) -> None:
+    """Delete the manifest, if there is one."""
+    path_for(game_dir).unlink(missing_ok=True)
+
+
 def read(game_dir) -> Manifest | None:
     """The manifest, or None if there is none. Raises if it is unreadable."""
     path = path_for(game_dir)
