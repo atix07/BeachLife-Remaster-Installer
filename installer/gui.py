@@ -223,6 +223,9 @@ ACTS_GAP = 9                   # .panel .acts { gap: .8cqw }
 # then the platform's advice ("Use Restart as administrator, …" on Windows).
 APPLY_UNWRITABLE = launcher_state.UNWRITABLE
 RESTART_LABEL = "Restart as administrator"
+# A BLOCKED folder (or a run refused because the game was running) is
+# checked again when the window gets the focus back, at most this often.
+RECHECK_EVERY = 2.0
 
 # Game files: (name, label), top to bottom.
 FILE_ROWS = (("repair", "Repair"), ("uninstall", "Uninstall remaster"),
@@ -432,6 +435,7 @@ class LauncherWindow:
         self._step = (0, 0)          # the run's last (i, n)
         self._run_t0 = 0.0           # the run's start, on `clock`
         self._run_from = 0           # the run's first line in log_lines
+        self._focus_checked = None   # `clock` at the last focus re-check
         self.named = {}
         self.focusables = []
         self.focus_index = None
@@ -522,6 +526,7 @@ class LauncherWindow:
                           ("<Escape>", self.back),
                           ("<F1>", self.toggle_details)):
             root.bind(key, lambda _e, c=call: c())
+        root.bind("<FocusIn>", self._focus_in, add="+")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.data_dir = self._data_dir()
@@ -1211,6 +1216,28 @@ class LauncherWindow:
         """Classify the current folder on the worker thread and redraw
         when the answer comes back. Runs at start and after every action."""
         self._check_folder(log=False)
+
+    def _focus_in(self, _event=None):
+        """<FocusIn>: back in the window after closing the game, a BLOCKED
+        folder (or a run refused with "Close the game first") is checked
+        again, so PLAY is live without a restart. At most once per
+        RECHECK_EVERY seconds (every widget's focus fires it), and only on
+        the home screen with nothing running."""
+        if (self.screen != "home" or self.busy or self.playing
+                or self.prechecking or self.source != "folder"):
+            return
+        running = self.note is not None and self.note.code == "running"
+        blocked = self.view is not None and self.view.kind is Kind.BLOCKED
+        if not (running or blocked):
+            return
+        now = self.clock()
+        if (self._focus_checked is not None
+                and now - self._focus_checked < RECHECK_EVERY):
+            return
+        self._focus_checked = now
+        if running:
+            self.note = None
+        self.refresh()
 
     def _check_folder(self, log):
         game = self._game() or None

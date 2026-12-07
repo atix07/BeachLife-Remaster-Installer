@@ -349,6 +349,65 @@ def test_a_damaged_remaster_record_says_so_plainly(make, views):
     assert "could not be read" not in "".join(dock(win))
 
 
+def test_a_blocked_folder_is_checked_again_when_the_window_gets_the_focus(
+        make, views):
+    """M1: open the launcher while the game runs, close the game, come
+    back: the window re-classifies on <FocusIn> (at most once per 2 s) and
+    PLAY is live again."""
+    views[TARGET] = blocked()
+    win = make(TARGET)
+    assert win.root.bind("<FocusIn>")             # bound on the window
+    now = [100.0]
+    win.clock = lambda: now[0]
+    views.calls.clear()
+    views[TARGET] = ready()
+    win._focus_in()                                # noqa: SLF001
+    assert settle(win)
+    assert len(views.calls) == 1
+    assert dock(win)[0] == "Ready to play" and main(win) == ("PLAY", True)
+    # a READY folder is not checked on every focus
+    now[0] += 10
+    win._focus_in()                                # noqa: SLF001
+    assert settle(win) and len(views.calls) == 1
+
+
+def test_the_focus_check_is_debounced(make, views):
+    views[TARGET] = blocked()
+    win = make(TARGET)
+    now = [100.0]
+    win.clock = lambda: now[0]
+    views.calls.clear()
+    win._focus_in()                                # noqa: SLF001
+    assert settle(win)
+    now[0] += 1.0
+    win._focus_in()                                # noqa: SLF001
+    assert settle(win) and len(views.calls) == 1
+    now[0] += 1.5
+    win._focus_in()                                # noqa: SLF001
+    assert settle(win) and len(views.calls) == 2
+
+
+def test_close_the_game_first_is_checked_again_on_focus(make, views):
+    """A run refused because the game was running: back in the window, the
+    note goes and the folder is checked again."""
+    views[FOUND] = original()
+    win = make(FOUND)
+    win.note = launcher_state.Refusal("running", "Close the game first")
+    win._show_state()                              # noqa: SLF001
+    assert dock(win)[0] == "Close the game first"
+    views.calls.clear()
+    win._focus_in()                                # noqa: SLF001
+    assert settle(win)
+    assert len(views.calls) == 1 and win.note is None
+    assert dock(win)[0] == "Not remastered yet"
+    # an unwritable note stays (closing a game does not change that)
+    win.note = launcher_state.Refusal("unwritable", "This folder cannot be "
+                                      "written to.")
+    win.clock = lambda: 1e9
+    win._focus_in()                                # noqa: SLF001
+    assert settle(win) and len(views.calls) == 1 and win.note is not None
+
+
 def test_blocked_greys_the_button(make, views):
     views[TARGET] = blocked()
     win = make(TARGET)
