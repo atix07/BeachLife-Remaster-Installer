@@ -53,7 +53,10 @@ class Rig:
             default_game_dir=lambda: tmp_path / "default-game",
             find_game=lambda: self.found,
             data_dir=lambda: self.data,
-            screen_size=lambda: self.screen)
+            screen_size=lambda: self.screen,
+            game_running=lambda game_dir: False,
+            start_game=lambda game_dir, popen=None: popen(
+                [str(game_dir / "BeachLife.exe")], cwd=str(game_dir)))
         monkeypatch.setattr(cli.platforms, "current", lambda: self.platform)
         monkeypatch.setattr(cli, "_popen", self._popen)
         monkeypatch.setenv("DISPLAY", ":0")

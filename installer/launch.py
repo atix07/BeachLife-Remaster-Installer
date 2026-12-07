@@ -11,7 +11,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from installer import manifest, platforms, preflight, wine
+from installer import manifest, platforms, wine
 
 MIN_SCREEN = (1920, 1080)
 PLAY_CHECK_SECONDS = 5           # how long to wait to see the game stay up
@@ -95,8 +95,7 @@ def check(game_dir):
         return Blocked("not-remastered",
                        f"{game_dir} is not remastered yet. Install first.")
     plat = platforms.current()
-    running = getattr(plat, "game_running", None)
-    if running is not None and running(game_dir):
+    if plat.game_running(game_dir):
         return Blocked("running", "Beach Life is already running.")
     if plat.NAME != "linux":
         return Ready(game_dir, None, None)
@@ -139,12 +138,7 @@ def start(ready, log, *, popen=None, wait=PLAY_CHECK_SECONDS):
     it stay up. Raises OSError (or wine.WineError) when it cannot start."""
     plat = platforms.current()
     if plat.NAME != "linux":
-        starter = getattr(plat, "start_game", None)
-        if starter is not None:
-            starter(ready.game_dir, popen=popen)
-        else:                       # a stand-in platform without the method
-            exe = Path(ready.game_dir) / preflight.EXE_NAME
-            (popen or subprocess.Popen)([str(exe)], cwd=str(ready.game_dir))
+        plat.start_game(ready.game_dir, popen=popen)
         return Started(None)
 
     data = plat.data_dir()
