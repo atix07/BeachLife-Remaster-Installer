@@ -202,6 +202,13 @@ class RenderLib:
         fn.argtypes, fn.restype = [ctypes.c_char_p], ctypes.c_int
         return fn(None if value is None else value.encode("ascii"))
 
+    def parse_bgcache_sea(self, value) -> int:
+        """config.c's blr_parse_bgcache_sea: `[Render] BackgroundCacheSea` as
+        0 / 1; only `on` is 1. `value` is a str or None (NULL)."""
+        fn = self.dll.blr_test_parse_bgcache_sea
+        fn.argtypes, fn.restype = [ctypes.c_char_p], ctypes.c_int
+        return fn(None if value is None else value.encode("ascii"))
+
     def haze_ok(self, width: int, rows: int, pitch: int) -> int:
         """config.c's blr_haze_ok: the zoom 1/2 haze hook's preconditions."""
         fn = self.dll.blr_test_haze_ok
@@ -430,6 +437,13 @@ class RenderLib:
 
     def bgc_mode(self) -> int:
         return self._bgc_fn("blr_test_bgc_mode", [], u32)()
+
+    def bgc_set_sea(self, on) -> None:
+        """blr_bgc_set_sea: the zoom 0/1 sea path's flag (bgcache.h)."""
+        self._bgc_fn("blr_test_bgc_set_sea", [u32], None)(int(bool(on)))
+
+    def bgc_sea(self) -> int:
+        return self._bgc_fn("blr_test_bgc_sea", [], u32)()
 
     def bgc_assign(self, args: BlrBgArgs) -> int:
         """blr_bgc_assign of one call: the block's address, or 0."""

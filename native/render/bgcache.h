@@ -50,6 +50,17 @@ void blr_bgc_set_mode(uint32_t mode);
 
 uint32_t blr_bgc_mode(void);
 
+/* The zoom 0/1 sea path's flag ([Render] BackgroundCacheSea, off by default:
+ * the in-game A/B showed no gain). A tinted 1:1 call (bgqueue.c) takes
+ * blr_bg1_sea_rows only while the flag is set AND the mode is not
+ * BLR_BGC_OFF; otherwise it takes blr_bg1_rows, as with BackgroundCache=off.
+ * Any nonzero value sets it. Independent of the mode: blr_bgc_set_mode and
+ * blr_bgc_reset leave it alone. Set at start (dll.c), on the main thread,
+ * between runs of the queue. */
+void blr_bgc_set_sea(uint32_t on);
+
+uint32_t blr_bgc_sea(void);
+
 /* One zoom-2 copy call: the block of a->src (tinted when a->table != NULL),
  * or NULL, the call then taking today's path. NULL when: the mode is off; in
  * the cool-down; a->src is NULL or not 64 KB-aligned; !blr_bgc_usable(a); the

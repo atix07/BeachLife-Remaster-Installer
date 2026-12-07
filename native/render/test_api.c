@@ -41,6 +41,11 @@ BLR_TEST_API int __cdecl blr_test_parse_bgcache(const char* value)
     return blr_parse_bgcache(value);
 }
 
+BLR_TEST_API int __cdecl blr_test_parse_bgcache_sea(const char* value)
+{
+    return blr_parse_bgcache_sea(value);
+}
+
 BLR_TEST_API int __cdecl blr_test_haze_ok(uint32_t width, uint32_t rows,
                                            uint32_t pitch)
 {
@@ -207,6 +212,16 @@ BLR_TEST_API void __cdecl blr_test_bgc_set_mode(uint32_t mode)
 BLR_TEST_API uint32_t __cdecl blr_test_bgc_mode(void)
 {
     return blr_bgc_mode();
+}
+
+BLR_TEST_API void __cdecl blr_test_bgc_set_sea(uint32_t on)
+{
+    blr_bgc_set_sea(on);
+}
+
+BLR_TEST_API uint32_t __cdecl blr_test_bgc_sea(void)
+{
+    return blr_bgc_sea();
 }
 
 BLR_TEST_API const uint32_t* __cdecl blr_test_bgc_assign(const BlrBgArgs* a)

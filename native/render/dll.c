@@ -34,7 +34,8 @@
  * call of the unmap function (0x0049EF40). Both get the exe's saved frame
  * (BlrHookFrame). blr_init sets both or neither. blr_bg_copy gives each
  * queued call its tile's block; the zoom 0/1 copy computes its sea from the
- * tile (bgqueue.h). [Render] BackgroundCache picks the mode; the cache's
+ * tile (bgqueue.h) only with [Render] BackgroundCacheSea=on (off by
+ * default). [Render] BackgroundCache picks the mode; the cache's
  * counters are published in blr_bg_cache_stats each frame and a tool may
  * switch the mode through blr_bg_cache_ctl (DATA exports; nothing in the exe
  * reads them).
@@ -569,6 +570,8 @@ int __cdecl blr_init(uint32_t abi, void** hooks_out, void** flush_out,
         return 0;
     read_setting("BackgroundCache", "on", value, sizeof value);
     mode = (uint32_t)blr_parse_bgcache(value);
+    read_setting("BackgroundCacheSea", "off", value, sizeof value);
+    blr_bgc_set_sea((uint32_t)blr_parse_bgcache_sea(value));
     /* A pool that will not start leaves 0 workers: single-threaded new code. */
     if (!blr_pool_start((uint32_t)workers))
         workers = 0;

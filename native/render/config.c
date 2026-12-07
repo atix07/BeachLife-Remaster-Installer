@@ -87,6 +87,14 @@ int blr_parse_bgcache(const char* value)
     return BLR_BGC_ON;
 }
 
+int blr_parse_bgcache_sea(const char* value)
+{
+    const char *p, *end;
+    if (!trimmed(value, &p, &end))
+        return 0;
+    return is_word(p, end, "on") ? 1 : 0;
+}
+
 uint32_t blr_cpu_count(uint64_t mask)
 {
     uint32_t n = 0;

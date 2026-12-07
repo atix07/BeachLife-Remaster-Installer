@@ -31,14 +31,14 @@ int blr_bgq_push(BlrBgQueue* q, const BlrBgArgs* a, const BlrColours* c,
 }
 
 /* Output rows [r0, r1) of one queued call, by the path its kind, its block
- * and the cache's mode give it (bgqueue.h). The mode only changes between
- * runs of the queue, on the main thread. */
+ * and the cache's mode and sea flag give it (bgqueue.h). Both only change
+ * between runs of the queue, on the main thread. */
 static void run_entry(const BlrBgEntry* e, uint32_t r0, uint32_t r1)
 {
     const BlrBgArgs* a = &e->a;
     uint32_t handed;
     if (e->kind) {
-        if (!a->table || blr_bgc_mode() == BLR_BGC_OFF) {
+        if (!a->table || !blr_bgc_sea() || blr_bgc_mode() == BLR_BGC_OFF) {
             blr_bg1_rows(a, &e->c, r0, r1, blr_bg1_stale_before(a, &e->c, r0));
             return;
         }

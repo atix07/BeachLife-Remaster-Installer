@@ -31,6 +31,12 @@ int blr_parse_threads(const char* value, uint32_t logical);
  * empty, "on", junk) -> BLR_BGC_ON (1), the default. */
 int blr_parse_bgcache(const char* value);
 
+/* `[Render] BackgroundCacheSea` as the zoom 0/1 sea path's flag (bgcache.h):
+ * cut at its first ';' and trimmed as Threads, then 1 only for "on" in any
+ * case. Anything else (NULL, empty, "off", "1", "yes", junk) is 0, the
+ * default: the opposite default to BackgroundCache, on purpose. */
+int blr_parse_bgcache_sea(const char* value);
+
 /* The CPUs in an affinity mask (its set bits), and the lowest of them (its
  * lowest set bit; 0 for an empty mask). The main thread goes on the lowest
  * CPU the process may use, which is not CPU 0 when a tool such as Process

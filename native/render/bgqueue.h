@@ -18,8 +18,10 @@
  * The background cache (bgcache.h). A halving call may carry its tile's
  * block (blk); it then runs blr_bgc_rows, which writes exactly what
  * blr_bg_rows writes. A tinted 1:1 call runs blr_bg1_sea_rows (the same
- * pixels as blr_bg1_rows) while the cache's mode is not BLR_BGC_OFF. Every
- * other call, and every call with the mode BLR_BGC_OFF, runs today's code.
+ * pixels as blr_bg1_rows) only while the sea flag is set (blr_bgc_sea,
+ * [Render] BackgroundCacheSea=on, off by default) and the cache's mode is not
+ * BLR_BGC_OFF. Every other call, and every call with the mode BLR_BGC_OFF or
+ * the sea flag off, runs today's code.
  * Rows those kernels hand back to the original's port are counted
  * (blr_bgc_add_handed_back). To keep bgcache.h's contract, EVERY run of the
  * queue (blr_bgq_flush, so also blr_bgq_submit's flush and the drops below)

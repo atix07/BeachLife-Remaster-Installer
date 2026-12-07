@@ -69,6 +69,29 @@ def test_parse_bgcache_values(render_lib, value, mode):
     assert render_lib.parse_bgcache(value) == mode
 
 
+# config.c's blr_parse_bgcache_sea: `[Render] BackgroundCacheSea` as 0 / 1.
+# The opposite default to BackgroundCache: only `on` (any case, trimmed, cut
+# at ';') turns it on; anything else, a missing key included, is off.
+@pytest.mark.parametrize("value,want", [
+    (None, 0), ("", 0), ("on", 1), ("ON", 1), (" On\t", 1), (" on ; comment", 1),
+    ("on\r\n", 1), ("off", 0), ("1", 0), ("yes", 0), ("true", 0), ("junk", 0),
+    ("verify", 0), ("onx", 0), ("; on", 0), ("o n", 0),
+])
+def test_parse_bgcache_sea_values(render_lib, value, want):
+    assert render_lib.parse_bgcache_sea(value) == want
+
+
+def test_shipped_ini_has_sea_off_right_after_background_cache():
+    lines = INI.read_text("ascii").splitlines()
+    at = next(i for i, l in enumerate(lines) if l.startswith("BackgroundCache="))
+    assert lines[at + 1] == "; BackgroundCacheSea=off  draw the sea at zoom 0 and 1 as before. This is the"
+    assert lines[at + 5] == "BackgroundCacheSea=off"
+    cp = configparser.ConfigParser()
+    cp.read(INI, encoding="ascii")
+    assert cp["Render"]["BackgroundCacheSea"] == "off"
+    assert "draw the sea faster" not in INI.read_text("ascii")
+
+
 def test_shipped_ini_has_background_cache_on():
     cp = configparser.ConfigParser()
     cp.read(INI, encoding="ascii")

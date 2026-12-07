@@ -905,15 +905,38 @@ def test_zoom01_sea_path_matches_today(render_lib, nthreads):
         return render_lib.bg_batch_kinds([dst0()], QDST, calls, kinds, nthreads,
                                          table_low16=low16)[0]
     render_lib.bgc_set_mode(BGC_OFF)
+    render_lib.bgc_set_sea(True)
     want = run()
     assert want != dst0()
-    assert render_lib.bgc_stats()["handed_back"] == 0
+    assert render_lib.bgc_stats()["handed_back"] == 0   # off: no sea path
     for mode in (BGC_ON, BGC_VERIFY):
         render_lib.bgc_reset(mode)
         assert run() == want, mode
         assert render_lib.bgc_stats()["handed_back"] > 0, mode
-    # the DLL's own path (blr_bg1_copy): the same
+    # the sea flag off (the default): today's path in every mode, no hand-backs
+    render_lib.bgc_set_sea(False)
+    for mode in (BGC_ON, BGC_VERIFY):
+        render_lib.bgc_reset(mode)
+        assert run() == want, mode
+        assert render_lib.bgc_stats()["handed_back"] == 0, mode
+    render_lib.bgc_set_sea(True)
+    render_lib.bgc_reset(BGC_ON)
+    # the DLL's own path (blr_bg1_copy): the same (the sea flag goes back to
+    # its default, off, at the end: the library is shared)
     got = render_lib.bg_frames([dst0()], QDST,
                                [("call1", c) for c in calls] + [("end",)], nthreads,
                                table_low16=low16)[0]
     assert got == want
+    render_lib.bgc_set_sea(False)
+
+
+def test_sea_flag_defaults_off_and_survives_mode_changes(render_lib):
+    """The zoom 0/1 sea path's flag (bgcache.h) is off in a fresh library, is
+    kept across blr_bgc_set_mode and blr_bgc_reset, and sets only on 1."""
+    assert render_lib.bgc_sea() == 0
+    render_lib.bgc_set_sea(True)
+    render_lib.bgc_set_mode(BGC_VERIFY)
+    render_lib.bgc_reset(BGC_ON)
+    assert render_lib.bgc_sea() == 1
+    render_lib.bgc_set_sea(False)
+    assert render_lib.bgc_sea() == 0

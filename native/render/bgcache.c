@@ -65,6 +65,7 @@ static int g_test_fail_alloc;           /* blr_bgc_test_fail_alloc */
 #endif
 
 static uint32_t g_mode = BLR_BGC_ON;
+static uint32_t g_sea;                  /* the zoom 0/1 sea path, off by default */
 static uint32_t g_frame = 1;            /* never 0 */
 static uint32_t g_cool;                 /* cool-down frames left */
 static uint32_t g_run;                  /* consecutive frames off, so far */
@@ -181,6 +182,16 @@ void blr_bgc_set_mode(uint32_t mode)
 uint32_t blr_bgc_mode(void)
 {
     return g_mode;
+}
+
+void blr_bgc_set_sea(uint32_t on)
+{
+    g_sea = on != 0;
+}
+
+uint32_t blr_bgc_sea(void)
+{
+    return g_sea;
 }
 
 const uint32_t* blr_bgc_assign(const BlrBgArgs* a)
