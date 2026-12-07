@@ -1,4 +1,5 @@
 """The platform layer, and the runner's fonts hook on Linux."""
+import ntpath
 import os
 import sys
 from pathlib import Path
@@ -156,26 +157,50 @@ def test_linux_game_running_by_cwd_or_cmdline(tmp_path):
     game.mkdir()
     other = tmp_path / "other"
     other.mkdir()
-    assert linux.game_running(game, processes=lambda: [(str(game), "")]) is True
+    # a shell or the launcher sitting in the folder is not the game
+    assert linux.game_running(game, processes=lambda: [(str(game), "bash\0")]) is False
+    # a wine process with the folder as cwd and a Windows-path argv is
+    wine = r"wine" + "\0" + r"C:\x\BeachLife.exe" + "\0"
+    assert linux.game_running(game, processes=lambda: [(str(game), wine)]) is True
+    # the cmdline holds <game>/BeachLife.exe, cwd elsewhere
     cmd = f"wine\0{game.as_posix()}/BeachLife.exe\0"
     assert linux.game_running(game, processes=lambda: [(str(other), cmd)]) is True
-    assert linux.game_running(game, processes=lambda: [(str(other), "wine\0x.exe")]) is False
+    # beachlife.exe from another folder, cwd elsewhere
+    assert linux.game_running(game, processes=lambda: [(str(other), wine)]) is False
     assert linux.game_running(game, processes=lambda: [(None, "")]) is False
+
+
+def _strs(pair):
+    return tuple(None if p is None else str(p) for p in pair)
 
 
 def test_windows_live_ini_follows_virtualstore(tmp_path):
     local = tmp_path / "Local"
     env = {"ProgramFiles(x86)": r"C:\Program Files (x86)", "LOCALAPPDATA": str(local)}
     game = r"C:\Program Files (x86)\Beach Life"
-    copy = local / "VirtualStore" / "Program Files (x86)" / "Beach Life" / "BeachLife.ini"
-    ini = Path(game) / "BeachLife.ini"
-    got = windows.live_ini(game, env=env)
-    assert got == (ini, copy)
-    copy.parent.mkdir(parents=True)
-    copy.write_bytes(b"x")
-    assert windows.live_ini(game, env=env) == (copy, copy)
+    copy = ntpath.join(str(local), "VirtualStore", "Program Files (x86)",
+                       "Beach Life", "BeachLife.ini")
+    ini = ntpath.join(game, "BeachLife.ini")
+    assert _strs(windows.live_ini(game, env=env)) == (ini, copy)
+    Path(copy).parent.mkdir(parents=True)
+    Path(copy).write_bytes(b"x")
+    assert _strs(windows.live_ini(game, env=env)) == (copy, copy)
     outside = windows.live_ini(r"C:\Games\Beach Life", env=env)
-    assert outside == (Path(r"C:\Games\Beach Life") / "BeachLife.ini", None)
+    assert _strs(outside) == (r"C:\Games\Beach Life\BeachLife.ini", None)
+
+
+def test_windows_virtualstore_rule_roots_and_no_localappdata():
+    env = {"SystemRoot": r"C:\Windows", "ProgramData": r"C:\ProgramData",
+           "LOCALAPPDATA": r"C:\Users\u\AppData\Local"}
+    for game, rest in ((r"C:\Windows\Beach", r"Windows\Beach"),
+                       (r"C:\ProgramData\Beach", r"ProgramData\Beach")):
+        ini, copy = _strs(windows.live_ini(game, env=env))
+        assert ini == game + r"\BeachLife.ini"
+        assert copy == (r"C:\Users\u\AppData\Local\VirtualStore" + "\\"
+                        + rest + r"\BeachLife.ini")
+    env.pop("LOCALAPPDATA")
+    assert _strs(windows.live_ini(r"C:\Windows\Beach", env=env)) == (
+        r"C:\Windows\Beach\BeachLife.ini", None)
 
 
 def test_linux_live_ini_is_the_folder_ini(tmp_path):

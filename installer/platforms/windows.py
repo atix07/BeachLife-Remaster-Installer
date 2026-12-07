@@ -1,5 +1,6 @@
 """Windows: the game search as it has always been, no stand-in fonts."""
 import ctypes
+import ntpath
 import os
 from pathlib import Path
 
@@ -74,10 +75,11 @@ def _process_images():
 
 
 def game_running(game_dir, processes=None) -> bool:
-    """True when a process runs this folder's BeachLife.exe."""
-    want = os.path.normcase(os.path.normpath(str(Path(game_dir) / "BeachLife.exe")))
+    """True when a process runs this folder's BeachLife.exe. All path
+    arithmetic is ntpath, so it means the same on any system."""
+    want = ntpath.normcase(ntpath.normpath(ntpath.join(str(game_dir), "BeachLife.exe")))
     for image in (processes or _process_images)():
-        if os.path.normcase(os.path.normpath(image)) == want:
+        if ntpath.normcase(ntpath.normpath(image)) == want:
             return True
     return False
 
@@ -86,15 +88,15 @@ def _virtual_store_path(path, env):
     local = env.get("LOCALAPPDATA")
     if not path or not local:
         return None
-    norm = os.path.normcase(os.path.normpath(path))
+    norm = ntpath.normcase(ntpath.normpath(path))
     for var in VIRTUALISED:
         root = env.get(var)
         if not root:
             continue
-        root = os.path.normcase(os.path.normpath(root))
-        if norm.startswith(root.rstrip("\\/") + os.sep):
-            rest = os.path.splitdrive(os.path.normpath(path))[1].lstrip("\\/")
-            return os.path.join(local, "VirtualStore", rest)
+        root = ntpath.normcase(ntpath.normpath(root))
+        if norm.startswith(root.rstrip(r"\/") + "\\"):
+            rest = ntpath.splitdrive(ntpath.normpath(path))[1].lstrip(r"\/")
+            return ntpath.join(local, "VirtualStore", rest)
     return None
 
 
@@ -102,12 +104,12 @@ def live_ini(game_dir, env=None):
     """(the BeachLife.ini the game reads, its VirtualStore copy or None).
     An unelevated game reads the VirtualStore copy when there is one."""
     env = os.environ if env is None else env
-    ini = Path(game_dir) / "BeachLife.ini"
-    vs = _virtual_store_path(str(ini), env)
+    ini = ntpath.join(str(game_dir), "BeachLife.ini")
+    vs = _virtual_store_path(ini, env)
     if vs is None:
-        return ini, None
+        return Path(ini), None
     copy = Path(vs)
-    return (copy, copy) if copy.is_file() else (ini, copy)
+    return (copy, copy) if copy.is_file() else (Path(ini), copy)
 
 
 def unwritable_advice() -> str:

@@ -96,8 +96,10 @@ def _proc_pairs():
 
 
 def game_running(game_dir, processes=None) -> bool:
-    """True when a process has the game folder as its working directory or
-    names its BeachLife.exe on its command line (Wine's own cwd/cmdline)."""
+    """True when a process runs BeachLife.exe from this folder: its command
+    line names beachlife.exe (any case, any path form: under Wine it is a
+    Windows path) and either its cwd is the game folder or the command line
+    holds <game>/BeachLife.exe. A shell sitting in the folder does not count."""
     given = Path(game_dir)
     game = given
     try:
@@ -108,14 +110,16 @@ def game_running(game_dir, processes=None) -> bool:
     for g in (given, game):
         exes |= {str(g / "BeachLife.exe"), g.as_posix() + "/BeachLife.exe"}
     for cwd, cmd in (processes or _proc_pairs)():
+        if not cmd or "beachlife.exe" not in cmd.lower():
+            continue
+        if any(e in cmd for e in exes):
+            return True
         if cwd:
             try:
                 if Path(cwd).resolve() == game:
                     return True
             except OSError:
                 pass
-        if cmd and any(e in cmd for e in exes):
-            return True
     return False
 
 
