@@ -2,7 +2,9 @@
 
 Synthetic only: nothing here reads or embeds bytes from a real disc.
 """
+import hashlib
 import struct
+import zlib
 
 SECTOR = 2048
 
@@ -152,3 +154,88 @@ def build_iso(files, joliet=True):
     for v in all_files:
         out += v + bytes((-len(v)) % SECTOR)
     return bytes(out)
+
+
+def build_cabinet(groups, flags_override=None):
+    """An InstallShield 6 header and its volumes, in memory (all in volume 1).
+
+    `groups`: [(group name, [(directory, name, data, kind)])], kind one of
+    "cab" (chunked raw deflate), "loose" (flags 0, no data), "placeholder"
+    (flags 12, size 0). File data starts at volume offset 0, in file order.
+    """
+    flags_override = flags_override or {}
+    vol = bytearray()
+    dirs, files = [], []
+    for _, members in groups:
+        for directory, name, data, kind in members:
+            if directory not in dirs:
+                dirs.append(directory)
+            payload = data if kind != "placeholder" else b""
+            flags, off, stored = {"cab": 4, "loose": 0, "placeholder": 12}[kind], 0, 0
+            if kind == "cab":
+                off = len(vol)
+                for i in range(0, len(data), 32768):
+                    c = zlib.compressobj(wbits=-15)
+                    raw = c.compress(data[i:i + 32768]) + c.flush()
+                    vol += struct.pack("<H", len(raw)) + raw
+                stored = len(vol) - off
+            files.append((directory, name, payload, flags_override.get(name, flags),
+                          off, stored))
+    cd = 0x200
+    strings = bytearray()
+
+    def string(s):
+        o = len(strings)
+        strings.extend(s.encode("latin-1") + b"\0")
+        return o
+
+    dir_names = [string(d.replace("/", "\\")) for d in dirs]
+    file_names = [string(n) for _, n, *_ in files]
+    ndirs, nfiles = len(dirs), len(files)
+    desc_off = ndirs * 4
+    names_off = desc_off + nfiles * 0x57
+    descs = bytearray()
+    for i, (directory, name, payload, flags, off, stored) in enumerate(files):
+        d = bytearray(0x57)
+        struct.pack_into("<H", d, 0, flags)
+        struct.pack_into("<I", d, 2, len(payload))
+        struct.pack_into("<I", d, 0x0A, stored)
+        struct.pack_into("<I", d, 0x12, off)
+        d[0x1A:0x2A] = hashlib.md5(payload).digest()
+        struct.pack_into("<I", d, 0x3A, names_off + file_names[i])
+        struct.pack_into("<H", d, 0x3E, dirs.index(directory))
+        struct.pack_into("<H", d, 0x55, 1)
+        descs += d
+    table = (b"".join(struct.pack("<I", names_off + o) for o in dir_names)
+             + bytes(descs) + bytes(strings))
+    # cd-relative layout: fixed part 0x200, file table, then group records.
+    ft_rel = 0x200
+    rec = ft_rel + len(table)
+    gstrings = bytearray()
+    index = 0
+    nodes = []
+    gds = []
+    base = rec + len(groups) * (12 + 0x1E)
+    for gi, (gname, members) in enumerate(groups):
+        node_off = rec + gi * 12
+        gd_off = rec + len(groups) * 12 + gi * 0x1E
+        name_off = base + len(gstrings)
+        gstrings += gname.encode("latin-1") + b"\0"
+        g = bytearray(0x1E)
+        struct.pack_into("<I", g, 0, name_off)
+        struct.pack_into("<I", g, 0x16, index)
+        struct.pack_into("<I", g, 0x1A, (index + len(members) - 1) & 0xFFFFFFFF)
+        index += len(members)
+        gds.append(bytes(g))
+        nodes.append(struct.pack("<III", 0, gd_off, node_off + 12 if gi + 1 < len(groups) else 0))
+    fixed = bytearray(0x200)
+    struct.pack_into("<I", fixed, 0x0C, ft_rel)
+    struct.pack_into("<I", fixed, 0x1C, ndirs)
+    struct.pack_into("<I", fixed, 0x28, nfiles)
+    struct.pack_into("<I", fixed, 0x2C, desc_off)
+    if groups:
+        struct.pack_into("<I", fixed, 0x3E, rec)   # one list holds every group
+    header = bytearray(0x200)
+    struct.pack_into("<IIII", header, 0, 0x28635349, 0x0100600C, 0, cd)
+    header += fixed + table + b"".join(nodes) + b"".join(gds) + gstrings
+    return bytes(header), {1: bytes(vol)}
