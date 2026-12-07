@@ -1,0 +1,228 @@
+"""Recognising and unpacking a Beach Life disc, on synthetic discs."""
+import dataclasses
+import types
+from pathlib import Path
+
+import pytest
+
+from discfix import build_disc, build_iso
+from paths import DISC_IMAGE, have_disc
+
+from installer import disc, preflight
+from installer.iso9660 import IsoError, IsoImage
+
+FILES = {"BeachLife.exe": b"MZ" + b"e" * 3000, "BeachLife.ini": b"[Video]\r\n",
+         "Data/text_uk.ble": b"t" * 70000, "Data/Sprites/BLSprite.dat": bytes(range(256)) * 600,
+         "Web Links/Eidos.url": b"u"}
+
+
+def made(tmp_path):
+    iso, man = build_disc(tmp_path, FILES)
+    return disc.open_source(iso), disc.load_manifest(man)
+
+
+def tree(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_recognises_its_own_disc(tmp_path):
+    src, man = made(tmp_path)
+    r = disc.recognise(src, man)
+    assert r.ok and r.messages == ["Test disc"]
+
+
+def test_unpack_writes_exactly_the_manifest(tmp_path):
+    src, man = made(tmp_path); target = tmp_path / "game"; seen = []
+    disc.unpack(src, target, man, lambda m: None, lambda done, total: seen.append((done, total)))
+    assert tree(target) == FILES
+    assert (target / "Data" / "Temp").is_dir() and not any((target / "Data" / "Temp").iterdir())
+    assert not (tmp_path / "game.partial").exists()
+    assert seen[-1] == (man.total_bytes, man.total_bytes)
+    assert [d for d, _ in seen] == sorted(d for d, _ in seen)
+
+
+def test_an_empty_existing_target_is_fine(tmp_path):
+    src, man = made(tmp_path); target = tmp_path / "game"; target.mkdir()
+    disc.unpack(src, target, man, lambda m: None, lambda *a: None)
+    assert tree(target) == FILES
+
+
+def test_target_must_be_empty_or_absent(tmp_path):
+    src, man = made(tmp_path); target = tmp_path / "game"; target.mkdir(); (target / "x").write_bytes(b"1")
+    with pytest.raises(disc.DiscError, match="not empty"):
+        disc.unpack(src, target, man, lambda m: None, lambda *a: None)
+    assert tree(target) == {"x": b"1"}
+    afile = tmp_path / "afile"; afile.write_bytes(b"1")
+    with pytest.raises(disc.DiscError, match="not empty"):
+        disc.unpack(src, afile, man, lambda m: None, lambda *a: None)
+
+
+def test_a_stale_partial_folder_is_replaced(tmp_path):
+    src, man = made(tmp_path); (tmp_path / "game.partial").mkdir(); (tmp_path / "game.partial" / "junk").write_bytes(b"j")
+    disc.unpack(src, tmp_path / "game", man, lambda m: None, lambda *a: None)
+    assert "junk" not in tree(tmp_path / "game")
+
+
+def test_a_manifest_that_disagrees_with_the_header_is_refused(tmp_path):
+    iso, man_path = build_disc(tmp_path, FILES); man = disc.load_manifest(man_path)
+    files = [(p, s, "0" * 32 if p == "Data/text_uk.ble" else m) for p, s, m in man.files]
+    wrong = dataclasses.replace(man, files=tuple(files))
+    with pytest.raises(disc.DiscError, match="not the English one"):
+        disc.unpack(disc.open_source(iso), tmp_path / "game", wrong, lambda m: None, lambda *a: None)
+    assert not (tmp_path / "game").exists() and not (tmp_path / "game.partial").exists()
+
+
+def test_damaged_data_leaves_nothing(tmp_path):
+    # the header is intact, the stored bytes are not: caught by the md5 while writing
+    iso, man_path = build_disc(tmp_path, FILES); man = disc.load_manifest(man_path)
+    src = disc.open_source(iso); real = src.read
+    def rotten(name, offset=0, length=None):
+        data = real(name, offset, length)
+        return bytes(len(data)) if name.lower().endswith(".cab") and offset > 0 else data
+    src.read = rotten
+    with pytest.raises(disc.DiscError, match="damaged"):
+        disc.unpack(src, tmp_path / "game", man, lambda m: None, lambda *a: None)
+    assert not (tmp_path / "game").exists() and not (tmp_path / "game.partial").exists()
+
+
+def test_a_short_read_fails_cleanly(tmp_path):
+    iso, man_path = build_disc(tmp_path, FILES); man = disc.load_manifest(man_path)
+    src = disc.open_source(iso); real = src.read
+    def flaky(name, offset=0, length=None):
+        if name.lower().endswith(".cab") and offset > 0:
+            raise IsoError("data1.cab: the image ends before the file does")
+        return real(name, offset, length)
+    src.read = flaky
+    with pytest.raises(disc.DiscError, match="Data/"):
+        disc.unpack(src, tmp_path / "game", man, lambda m: None, lambda *a: None)
+    assert not (tmp_path / "game").exists() and not (tmp_path / "game.partial").exists()
+
+
+def test_not_enough_space_is_refused(tmp_path, monkeypatch):
+    src, man = made(tmp_path)
+    monkeypatch.setattr(disc.shutil, "disk_usage", lambda p: types.SimpleNamespace(free=1024))
+    with pytest.raises(disc.DiscError, match="Not enough free space"):
+        disc.unpack(src, tmp_path / "game", man, lambda m: None, lambda *a: None)
+    assert not (tmp_path / "game.partial").exists()
+
+
+@pytest.mark.parametrize("bad", ["../evil.txt", "C:/x.txt", "Data/../../evil.txt"])
+def test_paths_cannot_leave_the_target(tmp_path, bad):
+    iso, man_path = build_disc(tmp_path, {**FILES, bad: b"x"})
+    with pytest.raises(disc.DiscError, match="unsafe path"):
+        disc.unpack(disc.open_source(iso), tmp_path / "game", disc.load_manifest(man_path),
+                    lambda m: None, lambda *a: None)
+    assert not (tmp_path / "evil.txt").exists() and not (tmp_path / "game").exists()
+
+
+def test_folder_source_ignores_case(tmp_path):
+    iso, man_path = build_disc(tmp_path, FILES); folder = tmp_path / "mounted"
+    with IsoImage(iso) as img:
+        for n in img.names():
+            out = folder / n.swapcase(); out.parent.mkdir(parents=True, exist_ok=True); out.write_bytes(img.read(n))
+    src = disc.open_source(folder)
+    assert disc.recognise(src, disc.load_manifest(man_path)).ok
+    disc.unpack(src, tmp_path / "game", disc.load_manifest(man_path), lambda m: None, lambda *a: None)
+    assert tree(tmp_path / "game") == FILES            # written with the HEADER's case
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda f: {k: v for k, v in f.items() if k != "Web Links/Eidos.url"}, "not the English one"),
+    (lambda f: {**f, "Data/extra.dat": b"x"}, "not the English one"),
+])
+def test_other_discs_are_refused_with_the_differences(tmp_path, change, message):
+    _, man_path = build_disc(tmp_path / "a", FILES)
+    iso, _ = build_disc(tmp_path / "b", change(FILES))
+    r = disc.recognise(disc.open_source(iso), disc.load_manifest(man_path))
+    assert not r.ok and message in r.messages[0] and len(r.messages) >= 2
+
+
+def test_not_a_disc_at_all(tmp_path):
+    p = tmp_path / "x.iso"; p.write_bytes(build_iso({"readme.txt": b"hi"}))
+    r = disc.recognise(disc.open_source(p), made(tmp_path / "m")[1])
+    assert not r.ok and "not a Beach Life disc" in r.messages[0]
+    with pytest.raises(disc.DiscError, match="not an ISO 9660 image"):
+        junk = tmp_path / "junk.iso"; junk.write_bytes(b"z" * 100000); disc.open_source(junk)
+
+
+def test_a_wrong_exe_is_refused(tmp_path):
+    iso, man_path = build_disc(tmp_path, FILES); man = disc.load_manifest(man_path)
+    r = disc.recognise(disc.open_source(iso), dataclasses.replace(man, exe_md5="f" * 32))
+    assert not r.ok and "not the supported v1.1 build" in r.messages[0]
+
+
+def test_space_needed_counts_the_sprite_archive_twice(tmp_path):
+    _, man = made(tmp_path)
+    assert disc.space_needed(man) == man.total_bytes + 256 * 600 + preflight.SPACE_MARGIN
+
+
+# Beyond the brief's list: the edges the brief's rules imply.
+
+@pytest.mark.parametrize("bad", [r"Data\..\..\evil.txt", "D:evil.txt"])
+def test_windows_style_escapes_are_refused_on_every_system(tmp_path, bad):
+    iso, man_path = build_disc(tmp_path, {**FILES, bad: b"x"})
+    with pytest.raises(disc.DiscError, match="unsafe path"):
+        disc.unpack(disc.open_source(iso), tmp_path / "game", disc.load_manifest(man_path),
+                    lambda m: None, lambda *a: None)
+    assert not (tmp_path / "game").exists() and not (tmp_path / "game.partial").exists()
+
+
+def test_progress_is_reported_inside_a_large_file(tmp_path):
+    big = {**FILES, "Data/Sprites/BLSprite.dat": bytes(range(256)) * (20 << 12)}   # 20 MiB
+    iso, man_path = build_disc(tmp_path, big); man = disc.load_manifest(man_path); seen = []
+    disc.unpack(disc.open_source(iso), tmp_path / "game", man, lambda m: None,
+                lambda done, total: seen.append(done))
+    steps = [b - a for a, b in zip(seen, seen[1:])]
+    assert seen[-1] == man.total_bytes and min(steps) >= 0 and max(steps) <= 8 << 20
+
+
+def test_missing_parent_folders_are_made_and_unmade(tmp_path):
+    src, man = made(tmp_path)
+    disc.unpack(src, tmp_path / "new" / "deeper" / "game", man, lambda m: None, lambda *a: None)
+    assert tree(tmp_path / "new" / "deeper" / "game") == FILES
+    real = src.read
+    src.read = lambda name, offset=0, length=None: (
+        bytes(len(real(name, offset, length))) if name.lower().endswith(".cab") and offset > 0
+        else real(name, offset, length))
+    with pytest.raises(disc.DiscError, match="damaged"):
+        disc.unpack(src, tmp_path / "other" / "game", man, lambda m: None, lambda *a: None)
+    assert not (tmp_path / "other").exists()
+
+
+def test_a_disc_without_its_cabinet_volume_is_incomplete(tmp_path):
+    iso, man_path = build_disc(tmp_path, FILES); folder = tmp_path / "mounted"
+    with IsoImage(iso) as img:
+        for n in img.names():
+            if n.lower() != "data1.cab":
+                out = folder / n; out.parent.mkdir(parents=True, exist_ok=True); out.write_bytes(img.read(n))
+    r = disc.recognise(disc.open_source(folder), disc.load_manifest(man_path))
+    assert not r.ok and r.messages == ["The disc is incomplete: data1.cab is missing."]
+
+
+def test_a_missing_loose_file_is_incomplete(tmp_path):
+    iso, man_path = build_disc(tmp_path, FILES, loose=("BeachLife.exe", "BeachLife.ini"))
+    folder = tmp_path / "mounted"
+    with IsoImage(iso) as img:
+        for n in img.names():
+            if n != "BeachLife.ini":
+                out = folder / n; out.parent.mkdir(parents=True, exist_ok=True); out.write_bytes(img.read(n))
+    r = disc.recognise(disc.open_source(folder), disc.load_manifest(man_path))
+    assert not r.ok and r.messages == ["The disc is incomplete: BeachLife.ini is missing."]
+
+
+def test_a_missing_source_is_a_disc_error(tmp_path):
+    with pytest.raises(disc.DiscError, match="does not exist"):
+        disc.open_source(tmp_path / "nowhere.iso")
+
+
+def test_manifest_path():
+    assert disc.manifest_path(Path("payload")) == Path("payload") / "disc" / "english.json"
+
+
+@pytest.mark.skipif(not have_disc(), reason="no Beach Life disc image")
+def test_the_real_disc_lays_out_the_english_game():
+    with disc.open_source(DISC_IMAGE) as src:
+        found = disc.layout(src)
+    assert (len(found.files), found.total_bytes) == (214, 905_639_893)
+    assert found.dirs == ("Data/Temp", "Music", "Photos", "SaveGames")
+    assert found.exe_md5 == "e1ba27d63a379b83093abc1c67a31bea"

@@ -1,10 +1,13 @@
-"""Build minimal valid ISO 9660 images (optionally with a Joliet tree) in memory.
+"""Build minimal valid ISO 9660 images (optionally with a Joliet tree) in memory,
+InstallShield 6 cabinets, and whole synthetic Beach Life discs.
 
 Synthetic only: nothing here reads or embeds bytes from a real disc.
 """
 import hashlib
+import json
 import struct
 import zlib
+from pathlib import Path
 
 SECTOR = 2048
 
@@ -239,3 +242,41 @@ def build_cabinet(groups, flags_override=None):
     struct.pack_into("<IIII", header, 0, 0x28635349, 0x0100600C, 0, cd)
     header += fixed + table + b"".join(nodes) + b"".join(gds) + gstrings
     return bytes(header), {1: bytes(vol)}
+
+
+def build_disc(tmp_path, files, dirs=("Data/Temp",), loose=("BeachLife.exe",)):
+    """A synthetic Beach Life disc image and its manifest, in `tmp_path`.
+
+    `files` maps an install path to its bytes. The `loose` ones lie on the
+    disc at that path (group `UK Uncomp`, flags 0); the rest are compressed
+    into `data1.cab` (group `UK Comp`), followed by one placeholder per entry
+    of `dirs`. Writes `disc.iso` and `english.json` (title "Test disc") and
+    returns both paths.
+    """
+    tmp_path = Path(tmp_path)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+
+    def entry(path, data, kind):
+        directory, _, name = path.rpartition("/")
+        return directory, name, data, kind
+
+    comp = [entry(p, d, "cab") for p, d in files.items() if p not in loose]
+    comp += [(d, "", None, "placeholder") for d in dirs]
+    uncomp = [entry(p, d, "loose") for p, d in files.items() if p in loose]
+    header, volumes = build_cabinet([("UK Comp", comp), ("UK Uncomp", uncomp)])
+    on_disc = {"data1.hdr": header, "data1.cab": volumes[1]}
+    on_disc.update((p, d) for p, d in files.items() if p in loose)
+    iso = tmp_path / "disc.iso"
+    iso.write_bytes(build_iso(on_disc))
+
+    exe = files.get("BeachLife.exe")
+    manifest = {
+        "title": "Test disc",
+        "exe_md5": hashlib.md5(exe).hexdigest() if exe is not None else "",
+        "files": [[p, len(d), hashlib.md5(d).hexdigest()]
+                  for p, d in sorted(files.items(), key=lambda kv: kv[0].lower())],
+        "dirs": sorted(dirs),
+    }
+    man = tmp_path / "english.json"
+    man.write_text(json.dumps(manifest, indent=1), encoding="utf-8", newline="\n")
+    return iso, man
