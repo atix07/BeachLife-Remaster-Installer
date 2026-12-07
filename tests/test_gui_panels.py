@@ -18,6 +18,12 @@ import pytest
 tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
 from installer import gui, launcher_state, preflight, steps
+from installer import gui_layout
+from tkinter import filedialog
+from tkinter import messagebox
+import os
+from installer import runner
+import webbrowser
 from installer.launcher_state import Kind, View
 
 LICENCES = ["DDrawCompat: ISC", "Nunito: OFL", "Liberation Sans: OFL",
@@ -128,7 +134,7 @@ class Runner:
 def rec(monkeypatch):
     r = Runner()
     for name in ("install", "reconfigure", "restore"):
-        monkeypatch.setattr(gui.runner, name, getattr(r, name))
+        monkeypatch.setattr(runner, name, getattr(r, name))
     yield r
     if r.gate is not None:
         r.gate.set()
@@ -234,7 +240,7 @@ def test_the_open_fold_still_fits_above_the_buttons(make, game):
     win = make(game, ready(game))
     win.show_panel("options")
     win.named["advanced"].invoke()
-    panel = tuple(win.px(v) for v in gui.PANEL)
+    panel = tuple(win.px(v) for v in gui_layout.PANEL)
     buttons = min(win.named[n].box[1] for n in ("Apply", "Close"))
     for name in ROWS + ["wrapper"]:
         x0, y0, x1, y1 = win.named[name].box
@@ -405,7 +411,7 @@ def test_apply_reconfigures_with_the_busy_dock(make, game, rec):
     win.named["Apply"].invoke()
     assert wait(win, lambda: win.busy)
     assert win.screen == "installing" and win.kind == "apply"
-    assert text(win, win.step_id) == gui.BUSY_LABELS["apply"]
+    assert text(win, win.step_id) == gui_layout.BUSY_LABELS["apply"]
     assert wait(win, lambda: rec.calls)
     name, (where, options) = rec.calls[0]
     assert name == "reconfigure" and where == str(game)
@@ -435,7 +441,7 @@ def test_a_failed_apply_says_so(make, game, rec):
     win.named["Apply"].invoke()
     assert wait(win, lambda: win.screen == "failed")
     shown = f"{text(win, win.dock_title_id)} {text(win, win.dock_detail_id)}"
-    assert shown == gui.FAILED["apply"] == ("Apply failed. Use Repair in Game "
+    assert shown == gui_layout.FAILED["apply"] == ("Apply failed. Use Repair in Game "
                                             "files.")
     assert win.details_open
 
@@ -542,7 +548,7 @@ def test_repair_reinstalls_with_the_saved_options(make, game, rec):
 
 
 def test_uninstall_asks_then_restores(make, game, rec, monkeypatch):
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
     win = make(game, ready(game), backup=True)
     win.show_panel("files")
     win.named["uninstall"].invoke()
@@ -562,7 +568,7 @@ def test_change_game_folder_opens_the_chooser(make, game, tmp_path, monkeypatch)
     other = tmp_path / "Elsewhere"
     other.mkdir()
     asked = []
-    monkeypatch.setattr(gui.filedialog, "askdirectory",
+    monkeypatch.setattr(filedialog, "askdirectory",
                         lambda **k: asked.append(k) or str(other))
     win = make(game, ready(game))
     win.show_panel("files")
@@ -572,7 +578,7 @@ def test_change_game_folder_opens_the_chooser(make, game, tmp_path, monkeypatch)
 
 def test_open_game_folder(make, game, monkeypatch):
     opened = []
-    monkeypatch.setattr(gui.os, "startfile", opened.append, raising=False)
+    monkeypatch.setattr(os, "startfile", opened.append, raising=False)
     win = make(game, ready(game))
     win.show_panel("files")
     win.named["open folder"].invoke()
@@ -590,7 +596,7 @@ def test_show_log_opens_details(make, game):
 
 def test_about_shows_versions_link_and_licences(make, game, monkeypatch):
     opened = []
-    monkeypatch.setattr(gui.webbrowser, "open",
+    monkeypatch.setattr(webbrowser, "open",
                         lambda url, *a, **k: opened.append(url))
     win = make(game, ready(game))
     win.show_panel("about")

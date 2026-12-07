@@ -17,6 +17,8 @@ import pytest
 tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
 from installer import gui, launch, launcher_state, preflight
+from installer import gui_layout
+from tkinter import filedialog
 from installer import gui_widgets as W
 from installer.launcher_state import Kind, Settings, View
 
@@ -209,7 +211,7 @@ def test_original_fills_the_left_tile(make, views):
 
 def test_disc_ready_fills_the_right_tile(make, views, monkeypatch):
     win = make("")
-    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    monkeypatch.setattr(filedialog, "askopenfilename", lambda **k: ISO)
     win.named["disc-choose"].invoke()
     assert settle(win)
     assert dock(win) == ("Ready to install", DISC_DETAIL)
@@ -293,13 +295,13 @@ def test_a_long_refusal_keeps_its_last_words_in_the_tile(make, views):
 
 def test_fit_clause_prefers_a_clause_end():
     font = types.SimpleNamespace(measure=len)
-    assert gui._fit_clause(font, "short", 10) == "short"
-    assert gui._fit_clause(font, "One two, three four. Five", 12) == "One two…"
-    assert gui._fit_clause(font, "One two, three four. Five", 20) == (
+    assert gui_layout._fit_clause(font, "short", 10) == "short"
+    assert gui_layout._fit_clause(font, "One two, three four. Five", 12) == "One two…"
+    assert gui_layout._fit_clause(font, "One two, three four. Five", 20) == (
         "One two, three four…")
     # no clause end that fits: cut at the end, as _fit_end
-    assert gui._fit_clause(font, "Onetwothree, four", 6) == (
-        gui._fit_end(font, "Onetwothree, four", 6))
+    assert gui_layout._fit_clause(font, "Onetwothree, four", 6) == (
+        gui_layout._fit_end(font, "Onetwothree, four", 6))
 
 
 def test_a_short_refusal_keeps_the_whole_path(make, views):
@@ -307,7 +309,7 @@ def test_a_short_refusal_keeps_the_whole_path(make, views):
                            "restart-elevated")
     win = make(FOUND)
     assert tile_text(win, "folder") == (
-        gui.FOLDER_TITLE + FOUND + "The launcher cannot write to this folder.")
+        gui_layout.FOLDER_TITLE + FOUND + "The launcher cannot write to this folder.")
 
 
 def test_restart_refused_by_windows_says_so(make, views, platform):
@@ -328,7 +330,7 @@ def test_refused_folder_offers_another(make, views, monkeypatch):
     assert main(win) == ("CHOOSE ANOTHER FOLDER", True)
     assert win.dock_dot.colour == W.AMBER
     asked = []
-    monkeypatch.setattr(gui.filedialog, "askdirectory",
+    monkeypatch.setattr(filedialog, "askdirectory",
                         lambda **k: asked.append(k) or "")
     win.named["main"].invoke()
     assert asked
@@ -450,8 +452,8 @@ def test_the_left_tile_shows_preflights_advisories(make, views, platform):
     c = win.canvas
     warn = [i for i in c.find_withtag("tile-folder") if c.type(i) == "text"
             and c.itemcget(i, "text").startswith("Only 0.3 GB")]
-    assert warn and c.itemcget(warn[0], "fill") == gui.TILE_WARN
-    _inside(win, c.find_withtag("tile-folder"), win.box(gui.TILES[0]))
+    assert warn and c.itemcget(warn[0], "fill") == gui_layout.TILE_WARN
+    _inside(win, c.find_withtag("tile-folder"), win.box(gui_layout.TILES[0]))
 
 
 def test_advisories_give_way_when_the_tile_is_full(make, views, platform):
@@ -463,7 +465,7 @@ def test_advisories_give_way_when_the_tile_is_full(make, views, platform):
     views[LONG] = view
     win = make("")
     _inside(win, win.canvas.find_withtag("tile-folder"),
-            win.box(gui.TILES[0]))
+            win.box(gui_layout.TILES[0]))
 
 
 def test_the_left_tile_when_nothing_is_found(make):
@@ -481,7 +483,7 @@ def test_the_right_tile_before_a_choice(make):
 
 def test_the_right_tile_after_a_choice(make, views, monkeypatch):
     win = make("")
-    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    monkeypatch.setattr(filedialog, "askopenfilename", lambda **k: ISO)
     win.named["disc-choose"].invoke()
     assert settle(win)
     text = tile_text(win, "disc")
@@ -503,14 +505,14 @@ def test_the_disc_tile_offers_a_drive_or_folder(make, views, monkeypatch,
     folder = tmp_path / "BLDISC"
     folder.mkdir()
     link = win.named["disc-drive"]
-    assert link.kind == "link" and link.label == gui.USE_DRIVE
-    tile = win.box(gui.TILES[1])
+    assert link.kind == "link" and link.label == gui_layout.USE_DRIVE
+    tile = win.box(gui_layout.TILES[1])
     assert tile[0] <= link.box[0] and link.box[2] <= tile[2]
     assert tile[1] <= link.box[1] and link.box[3] <= tile[3]
     # above the tile's buttons, left-aligned with them
     choose = win.named["disc-choose"].box
     assert link.box[3] <= choose[1] and link.box[0] == choose[0]
-    monkeypatch.setattr(gui.filedialog, "askdirectory",
+    monkeypatch.setattr(filedialog, "askdirectory",
                         lambda **k: str(folder))
     link.invoke()
     assert settle(win)
@@ -527,36 +529,36 @@ def test_clicking_the_found_game_tile_goes_back_to_it(make, views, platform,
     platform.found = Path(FOUND)
     views[FOUND] = original()
     win = make("")
-    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    monkeypatch.setattr(filedialog, "askopenfilename", lambda **k: ISO)
     win.named["disc-choose"].invoke()
     assert settle(win)
     assert win.selected_tile == "disc"
     # a click on the left tile (not its button) picks the found game again
-    x0, y0, x1, y1 = win.box(gui.TILES[0])
+    x0, y0, x1, y1 = win.box(gui_layout.TILES[0])
     click(win, (x0 + x1) // 2, y0 + 30)
     assert settle(win)
     assert win.selected_tile == "folder"
     assert dock(win)[0] == "Not remastered yet"
     assert main(win) == ("INSTALL REMASTER", True)
     # and the right tile, filled, takes it back
-    x0, y0, x1, y1 = win.box(gui.TILES[1])
+    x0, y0, x1, y1 = win.box(gui_layout.TILES[1])
     click(win, (x0 + x1) // 2, y0 + 30)
     assert win.selected_tile == "disc" and main(win) == ("INSTALL", True)
 
 
 def test_the_tiles_are_not_buttons_without_something_to_choose(make):
     win = make("")
-    x0, y0, x1, y1 = win.box(gui.TILES[0])
+    x0, y0, x1, y1 = win.box(gui_layout.TILES[0])
     click(win, (x0 + x1) // 2, y0 + 30)
     assert win.selected_tile is None and win.source == "folder"
 
 
 def test_change_folder_moves_the_disc_target(make, views, monkeypatch):
     win = make("")
-    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    monkeypatch.setattr(filedialog, "askopenfilename", lambda **k: ISO)
     win.named["disc-choose"].invoke()
     assert settle(win)
-    monkeypatch.setattr(gui.filedialog, "askdirectory",
+    monkeypatch.setattr(filedialog, "askdirectory",
                         lambda **k: r"E:\Games\Beach Life")
     win.named["disc-target"].invoke()
     assert settle(win)
@@ -569,7 +571,7 @@ def test_a_refused_disc_says_why_and_greys_install(make, views, monkeypatch):
     views.disc_view = View(Kind.REFUSED, "This is not the Beach Life disc.",
                            "", "choose-folder")
     win = make("")
-    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    monkeypatch.setattr(filedialog, "askopenfilename", lambda **k: ISO)
     win.named["disc-choose"].invoke()
     assert settle(win)
     assert dock(win)[0] == "This is not the Beach Life disc."
@@ -584,10 +586,10 @@ def test_choosing_a_folder_after_a_disc_goes_back_to_the_folder(
     game.mkdir()
     views[str(game)] = original(str(game))
     win = make("")
-    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **k: ISO)
+    monkeypatch.setattr(filedialog, "askopenfilename", lambda **k: ISO)
     win.named["disc-choose"].invoke()
     assert settle(win)
-    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **k: str(game))
+    monkeypatch.setattr(filedialog, "askdirectory", lambda **k: str(game))
     win.named["folder-choose"].invoke()
     assert settle(win)
     assert dock(win)[0] == "Not remastered yet"
@@ -602,7 +604,7 @@ def test_the_chosen_folder_is_saved_and_reopened(make, views, platform,
     game.mkdir()
     views[str(game)] = original(str(game))
     win = make("")
-    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **k: str(game))
+    monkeypatch.setattr(filedialog, "askdirectory", lambda **k: str(game))
     win.named["folder-choose"].invoke()
     assert settle(win)
     saved = launcher_state.load_settings(platform.data)
@@ -642,7 +644,7 @@ def test_a_read_only_settings_folder_never_crashes(make, views, monkeypatch,
         raise PermissionError("read-only")
     monkeypatch.setattr(gui.launcher_state, "save_settings", refuse)
     win = make("")
-    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **k: str(game))
+    monkeypatch.setattr(filedialog, "askdirectory", lambda **k: str(game))
     win.named["folder-choose"].invoke()
     assert settle(win)
     assert dock(win)[0] == "Not remastered yet"
@@ -670,7 +672,7 @@ def test_a_long_path_is_shortened_from_the_left_in_the_tile(make, views):
     assert "✓ Found it: …" in text
     assert "Spring Break\\Beach Life" in text
     _inside(win, win.canvas.find_withtag("tile-folder"),
-            win.box(gui.TILES[0]))
+            win.box(gui_layout.TILES[0]))
 
 
 def test_a_long_path_is_shortened_from_the_left_in_the_dock(make, views):
@@ -685,10 +687,10 @@ def test_a_long_path_is_shortened_from_the_left_in_the_dock(make, views):
 def test_fit_lines_breaks_a_path_over_two_lines(tk_root):
     from tkinter import font as tkfont
     font = tkfont.Font(root=tk_root, family="Arial", size=-13)
-    lines = gui._fit_lines(font, FOUND, [120, 280])
+    lines = gui_layout._fit_lines(font, FOUND, [120, 280])
     assert "".join(lines) == FOUND
     assert all(font.measure(s) <= w for s, w in zip(lines, [120, 280]))
-    short = gui._fit_lines(font, LONG, [60, 200])
+    short = gui_layout._fit_lines(font, LONG, [60, 200])
     assert short[0].startswith("…") or short[0] == ""
     assert "".join(short).endswith("Beach Life")
     assert all(font.measure(s) <= w for s, w in zip(short, [60, 200]))

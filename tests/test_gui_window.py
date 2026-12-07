@@ -14,6 +14,8 @@ import pytest
 tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
 from installer import gui, preflight, steps
+from installer import gui_layout
+from installer import runner
 from installer.launcher_state import Kind, View
 from installer.platforms import windows
 from installer import gui_widgets as W
@@ -103,7 +105,7 @@ def ready(make, tmp_path, monkeypatch):
         progress(1, 2, "Step one")
         log("did a thing")
         return seen.get("result", True)
-    monkeypatch.setattr(gui.runner, "install", install)
+    monkeypatch.setattr(runner, "install", install)
     w = make(tmp_path)
     return w, seen
 
@@ -137,14 +139,14 @@ def test_the_geometry_follows_the_mockup():
     """mockups.html, 1 cqw = 11.2 base px: the dock 2.2 cqw in from the
     sides and the bottom, 9 cqw tall; the panel 45 % wide, 5.2 cqw from
     the top, 13.2 cqw from the bottom; the pills 2.4 cqw in, 1.6 cqw down."""
-    x0, y0, x1, y1 = gui.DOCK
+    x0, y0, x1, y1 = gui_layout.DOCK
     assert (x0, 1120 - x1, 630 - y1) == (25, 25, 25)
     assert y1 - y0 == 100
-    px0, py0, px1, py1 = gui.PANEL
+    px0, py0, px1, py1 = gui_layout.PANEL
     assert px1 == x1 and px1 - px0 == 504
     assert (py0, 630 - py1) == (58, 148)
     assert py1 < y0                          # the dock stays visible
-    boxes = [gui.PILLS[name] for name in ("Options", "Game files", "About")]
+    boxes = [gui_layout.PILLS[name] for name in ("Options", "Game files", "About")]
     assert boxes[-1][2] == 1120 - 27 and all(b[1] == 18 for b in boxes)
     for a, b in zip(boxes, boxes[1:]):
         assert b[0] - a[2] == 9              # gap .8 cqw
@@ -152,7 +154,7 @@ def test_the_geometry_follows_the_mockup():
 
 
 def test_the_dock_is_frosted_into_the_backdrop(win):
-    dock = scaled(win, gui.DOCK)
+    dock = scaled(win, gui_layout.DOCK)
     inner = (dock[0] + win.px(40), dock[1] + win.px(20),
              dock[0] + win.px(200), dock[3] - win.px(20))
     assert brightness(win.backdrop, inner) > 200
@@ -166,7 +168,7 @@ def test_the_dock_shows_a_dot_a_title_a_detail_and_the_main_button(win):
     assert win.canvas.itemcget(win.dock_title_id, "text") == "Ready to play"
     assert "Remaster 1.2" in win.canvas.itemcget(win.dock_detail_id, "text")
     assert win.dock_dot.colour == W.GREEN
-    dock = scaled(win, gui.DOCK)
+    dock = scaled(win, gui_layout.DOCK)
     for item in (win.dock_title_id, win.dock_detail_id):
         x0, y0, x1, y1 = win.canvas.bbox(item)
         assert dock[0] < x0 and dock[1] < y0 and y1 < dock[3]
@@ -199,7 +201,7 @@ def test_panel_opens_over_the_right_side_and_the_dock_stays(win):
     before = brightness(win.backdrop, scaled(win, (700, 200, 900, 300)))
     win.show_panel("options")
     assert win.panel == "options"
-    panel = scaled(win, gui.PANEL)
+    panel = scaled(win, gui_layout.PANEL)
     assert panel[0] > win.width // 2
     # frosted: the art under the panel turns near white
     after = brightness(win.backdrop, scaled(win, (700, 200, 900, 300)))
@@ -246,7 +248,7 @@ def test_the_panel_has_a_close_button(win):
     win.show_panel("files")
     close = win.named["Close"]
     x0, y0, x1, y1 = close.box
-    panel = scaled(win, gui.PANEL)
+    panel = scaled(win, gui_layout.PANEL)
     assert panel[0] <= x0 and x1 <= panel[2] and panel[1] <= y0 and y1 <= panel[3]
     close.invoke()
     assert win.panel is None
@@ -351,7 +353,7 @@ def test_failure_opens_details_and_back_works(ready):
     assert win.dock_dot.colour == W.RED
     shown = (win.canvas.itemcget(win.dock_title_id, "text") + " "
              + win.canvas.itemcget(win.dock_detail_id, "text"))
-    assert shown == gui.FAILED["install"]
+    assert shown == gui_layout.FAILED["install"]
     win.back()                     # first Escape closes Details
     assert not win.details_open
     win.back()
@@ -482,7 +484,7 @@ def test_scaling_greyed_without_wrapper(win):
 def test_options_rows_fit_inside_the_panel(win):
     win.show_panel("options")
     win.named["advanced"].invoke()          # DDrawCompat, under the fold
-    panel = scaled(win, gui.PANEL)
+    panel = scaled(win, gui_layout.PANEL)
     close = win.named["Close"].box
     for name in ("resolution", "hud", "scaling", "controls", "cursors",
                  "multicore", "wrapper"):

@@ -16,6 +16,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 import launcher_shots as shots                                   # noqa: E402
 
 from installer import gui, launcher_state, preflight, steps      # noqa: E402
+from installer import gui_layout  # noqa: E402
+from installer import runner  # noqa: E402
 
 
 def test_the_states_are_the_briefs_in_order(capsys):
@@ -36,8 +38,8 @@ def _tile(w):
 
 def _real():
     return (gui.platforms.current, gui.launcher_state.classify,
-            gui.launcher_state.check_run, gui.runner.install, gui._scale_for,
-            gui._is_dir, steps.build, preflight.writable,
+            gui.launcher_state.check_run, runner.install, gui._scale_for,
+            gui_layout._is_dir, steps.build, preflight.writable,
             launcher_state.disc.open_source, launcher_state.disc.recognise)
 
 

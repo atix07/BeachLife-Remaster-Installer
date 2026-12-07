@@ -15,6 +15,7 @@ import pytest
 tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
 from installer import gui, launch, wine
+from tkinter import messagebox
 from installer import gui_widgets as W
 from tests.test_gui_states import (TARGET, dock, main, outdated,     # noqa: F401
                                    platform, ready, settle, views, make)
@@ -48,8 +49,8 @@ class Launch:
 @pytest.fixture
 def fake(monkeypatch):
     rec = Launch()
-    monkeypatch.setattr(gui.launch, "check", rec.check)
-    monkeypatch.setattr(gui.launch, "start", rec.start)
+    monkeypatch.setattr(launch, "check", rec.check)
+    monkeypatch.setattr(launch, "start", rec.start)
     return rec
 
 
@@ -168,7 +169,7 @@ def test_no_run_starts_while_the_game_is_starting(make, views, fake,
     checked = []
     monkeypatch.setattr(gui.launcher_state, "check_run",
                         lambda *a, **k: checked.append(a))
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
     win.can_restore = True
     fake.gate = threading.Event()
     win.play()

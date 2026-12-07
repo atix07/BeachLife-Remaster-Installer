@@ -20,6 +20,8 @@ import pytest
 tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
 from installer import gui, gui_art, launcher_state, preflight, runner, steps
+from installer import gui_layout
+from tkinter import messagebox
 from installer import gui_widgets as W
 from installer.launcher_state import Kind, View
 
@@ -166,7 +168,7 @@ class Runner:
 def rec(monkeypatch):
     r = Runner()
     for name in ("install", "install_from_disc", "restore"):
-        monkeypatch.setattr(gui.runner, name, getattr(r, name))
+        monkeypatch.setattr(runner, name, getattr(r, name))
     yield r
     if r.gate is not None:
         r.gate.set()
@@ -248,7 +250,7 @@ def test_the_busy_screen_follows_mockup_3(make, views, rec):
     assert abs(win.bar.fraction - 41 / 52) < 1e-9
     details = win.named["details"]
     assert details.label == "Details ▴" and details.kind == "link"
-    dock = tuple(win.px(v) for v in gui.DOCK)
+    dock = tuple(win.px(v) for v in gui_layout.DOCK)
     for box in (details.box, win.canvas.bbox(win.step_id),
                 win.canvas.bbox(win.step_count_id)):
         assert dock[0] < box[0] and box[2] < dock[2]
@@ -283,8 +285,8 @@ def test_backdrop_cycles_loading_screens_without_repeats(make, views, rec,
     assert set(names) <= set(gui_art.LOADING)
     for i in range(1, 25):
         changed = names[i] != names[i - 1]
-        assert changed == (i % gui.BACKDROP_EVERY == 0), (i, names)
-    assert gui.BACKDROP_EVERY == 4
+        assert changed == (i % gui_layout.BACKDROP_EVERY == 0), (i, names)
+    assert gui_layout.BACKDROP_EVERY == 4
     # each look composited once (its frosted dock), never once per step
     assert len(built) == len(set(names))
     rec.gate.set()
@@ -302,7 +304,7 @@ def test_the_backdrop_never_repeats_whatever_the_draw(make, views, rec):
         before = win.backdrop_name
         for i in range(1, 41):
             win._progress(i, 40, "x")                  # noqa: SLF001
-            if i % gui.BACKDROP_EVERY == 0:
+            if i % gui_layout.BACKDROP_EVERY == 0:
                 assert win.backdrop_name != before
             before = win.backdrop_name
     rec.gate.set()
@@ -337,37 +339,37 @@ def test_the_eta(make, views, rec, i, n, elapsed, eta):
 
 
 def test_eta_wording():
-    assert gui._eta(3, 3, 52) == " · about a minute left"
-    assert gui._eta(44.9, 1, 2) == " · less than a minute left"
-    assert gui._eta(45, 1, 2) == " · about a minute left"
-    assert gui._eta(89, 1, 2) == " · about a minute left"
-    assert gui._eta(90, 1, 2) == " · about 2 minutes left"
-    assert gui._eta(150, 1, 2) == " · about 3 minutes left"
-    assert gui._eta(10, 0, 2) == ""
+    assert gui_layout._eta(3, 3, 52) == " · about a minute left"
+    assert gui_layout._eta(44.9, 1, 2) == " · less than a minute left"
+    assert gui_layout._eta(45, 1, 2) == " · about a minute left"
+    assert gui_layout._eta(89, 1, 2) == " · about a minute left"
+    assert gui_layout._eta(90, 1, 2) == " · about 2 minutes left"
+    assert gui_layout._eta(150, 1, 2) == " · about 3 minutes left"
+    assert gui_layout._eta(10, 0, 2) == ""
 
 
 # --- the failures -------------------------------------------------------------
 
 def test_the_failure_texts_are_the_approved_copy():
-    assert gui.FAILED["install"] == ("Install failed. Your game was put back "
+    assert gui_layout.FAILED["install"] == ("Install failed. Your game was put back "
                                      "as it was.")
-    assert gui.FAILED["update"] == UPDATE_FAILED
-    assert gui.FAILED["repair"] == REPAIR_FAILED
-    assert gui.FAILED["uninstall"] == "Uninstall failed. See Details."
-    assert gui.FAILED["install-disc"] == "Install failed. Nothing was installed."
-    assert gui.FAILED_DISC_KEPT == ("Install failed. The game is installed and "
+    assert gui_layout.FAILED["update"] == UPDATE_FAILED
+    assert gui_layout.FAILED["repair"] == REPAIR_FAILED
+    assert gui_layout.FAILED["uninstall"] == "Uninstall failed. See Details."
+    assert gui_layout.FAILED["install-disc"] == "Install failed. Nothing was installed."
+    assert gui_layout.FAILED_DISC_KEPT == ("Install failed. The game is installed and "
                                     "original; only the remaster step failed.")
-    assert set(gui.FAILED) == set(gui.RUNS)
+    assert set(gui_layout.FAILED) == set(gui_layout.RUNS)
 
 
 def test_the_disc_line_is_the_runners():
     """The disc failure text depends on this exact line from the runner."""
-    assert gui.DISC_KEPT == DISC_KEPT_LINE
+    assert gui_layout.DISC_KEPT == DISC_KEPT_LINE
     assert DISC_KEPT_LINE in inspect.getsource(runner.install_from_disc)
 
 
 def _fail(win, rec, kind, monkeypatch, **run):
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
     rec.result = False
     win.run(kind, **run)
     assert wait(win, lambda: win.screen == "failed")
@@ -385,7 +387,7 @@ def _check_failed(win, expected):
     for name in ("Options", "Game files", "About"):
         assert name not in win.named
     # the whole text is on screen, inside the dock and left of BACK
-    dock = tuple(win.px(v) for v in gui.DOCK)
+    dock = tuple(win.px(v) for v in gui_layout.DOCK)
     for item in (win.dock_title_id, win.dock_detail_id):
         x0, y0, x1, y1 = win.canvas.bbox(item)
         assert dock[0] < x0 and x1 < win.named["main"].box[0]
@@ -455,8 +457,8 @@ def test_a_disc_failure_says_what_is_left(make, views, rec, monkeypatch,
     assert settle(win)
     rec.lines = ["did a thing"] + ([DISC_KEPT_LINE] if kept else [])
     _fail(win, rec, "install-disc", monkeypatch)
-    _check_failed(win, gui.FAILED_DISC_KEPT if kept else
-                  gui.FAILED["install-disc"])
+    _check_failed(win, gui_layout.FAILED_DISC_KEPT if kept else
+                  gui_layout.FAILED["install-disc"])
     assert rec.calls[0][0] == "install_from_disc"
     assert rec.calls[0][1][:2] == (ISO, TARGET)
     # the original game the unpack left is the folder from now on
@@ -476,7 +478,7 @@ def test_a_run_the_runner_refuses_is_no_failure(make, views, rec,
     button stays live."""
     views.table[FOUND] = view()
     win = make(FOUND)
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
     rec.refuse = runner.Refused("running", runner.RUNNING)
     win.run(kind, steps.Options()) if kind.startswith("apply") else win.run(kind)
     assert wait(win, lambda: rec.calls and not win.busy and not win.refreshing)
@@ -605,7 +607,7 @@ def test_apply_reinstall_runs_the_given_options(make, views, rec,
     assert rec.calls[0][:2] == ("install", (FOUND, opts))
     rec.calls.clear()
     _fail(win, rec, "apply-reinstall", monkeypatch, options=opts)
-    _check_failed(win, gui.FAILED["apply-reinstall"])
+    _check_failed(win, gui_layout.FAILED["apply-reinstall"])
 
 
 def test_the_disc_install_goes_to_its_target(make, views, rec, platform):
@@ -636,7 +638,7 @@ def test_uninstall_asks_first(make, views, rec, monkeypatch):
     def askyesno(title, message, **k):
         asked.append((title, message))
         return answer[0]
-    monkeypatch.setattr(gui.messagebox, "askyesno", askyesno)
+    monkeypatch.setattr(messagebox, "askyesno", askyesno)
     win.run("uninstall")
     assert asked == [("Beach Life Remaster", UNINSTALL_ASK)]
     assert not win.busy and rec.calls == []
@@ -650,7 +652,7 @@ def test_game_files_uninstall_runs_the_uninstall(make, views, rec,
                                                  monkeypatch):
     views.table[FOUND] = ready()
     win = make(FOUND)
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
     win.show_panel("files")
     win.named["uninstall"].invoke()
     assert wait(win, lambda: not win.busy and rec.calls)
@@ -820,7 +822,7 @@ def test_details_over_a_panel_hides_the_panel_completely(make, views):
     win = make(FOUND)
     win.show_panel("options")
     c = win.canvas
-    panel = [i for i in c.find_overlapping(*win.box(gui.PANEL))
+    panel = [i for i in c.find_overlapping(*win.box(gui_layout.PANEL))
              if "backdrop" not in c.gettags(i)]
     assert any(c.type(i) == "line" for i in panel)        # the rules
     assert any(c.type(i) == "text" for i in panel)

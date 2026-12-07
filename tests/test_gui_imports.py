@@ -12,17 +12,34 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "installer"
-GUI = PACKAGE / "gui.py"
 # Every window module, found rather than listed: a stage 4 gui_*.py is
 # guarded from the moment it exists. gui.py first.
 MODULES = tuple(sorted((p.name for p in PACKAGE.glob("gui*.py")),
                        key=lambda n: (n != "gui.py", n)))
+# The modules that draw on the Tk thread only (no threads, no runs). Every
+# other gui*.py is the window itself: gui.py's LauncherWindow and the mixins
+# it is built from (gui_dock, gui_tiles, gui_panels, gui_runs) and its copy
+# (gui_layout). A new module counts as the window until it is listed here.
+HELPERS = ("gui_art.py", "gui_fonts.py", "gui_widgets.py")
+WINDOW = tuple(n for n in MODULES if n not in HELPERS)
 
 
 def test_the_guard_finds_every_window_module():
     assert MODULES[0] == "gui.py"
-    assert {"gui.py", "gui_widgets.py", "gui_art.py",
-            "gui_fonts.py"} <= set(MODULES)
+    assert {"gui.py", "gui_widgets.py", "gui_art.py", "gui_fonts.py",
+            "gui_layout.py", "gui_dock.py", "gui_tiles.py", "gui_panels.py",
+            "gui_runs.py"} <= set(MODULES)
+    assert set(HELPERS) <= set(MODULES)
+
+
+def test_the_window_class_is_built_from_the_mixins():
+    """The split is one class in five files: every mixin is a base of
+    LauncherWindow, so a method moved between them changes nothing."""
+    pytest.importorskip("tkinter")
+    from installer import gui, gui_dock, gui_panels, gui_runs, gui_tiles
+    for mixin in (gui_dock.DockMixin, gui_tiles.TilesMixin,
+                  gui_panels.PanelsMixin, gui_runs.RunsMixin):
+        assert issubclass(gui.LauncherWindow, mixin)
 
 
 def _imports(tree):
@@ -35,12 +52,13 @@ def _imports(tree):
     return found
 
 
-def test_the_window_reads_no_backup_and_imports_no_wine():
+@pytest.mark.parametrize("name", MODULES)
+def test_the_window_reads_no_backup_and_imports_no_wine(name):
     """M6: what Uninstall may do comes from the View (launcher_state);
-    PLAY's errors are launch's to catch. gui.py imports neither module."""
-    found = _imports(_tree("gui.py"))
-    for name in ("installer.backup", "installer.wine"):
-        assert name not in found, name
+    PLAY's errors are launch's to catch. No window module imports either."""
+    found = _imports(_tree(name))
+    for module in ("installer.backup", "installer.wine"):
+        assert module not in found, module
 
 
 def _tree(name):
@@ -49,7 +67,8 @@ def _tree(name):
 
 @pytest.fixture(scope="module")
 def source():
-    return GUI.read_text(encoding="utf-8")
+    """The whole window's source: gui.py and its parts, one after another."""
+    return "\n".join((PACKAGE / n).read_text(encoding="utf-8") for n in WINDOW)
 
 
 @pytest.fixture(scope="module")
@@ -128,7 +147,7 @@ def test_gui_never_touches_widgets_from_the_worker_thread(source, tree):
     assert "configure" in source
 
 
-@pytest.mark.parametrize("name", MODULES[1:])
+@pytest.mark.parametrize("name", HELPERS)
 def test_only_the_window_starts_threads(name):
     """The worker thread is the window's; the widget, art and font modules
     run on the Tk thread only."""

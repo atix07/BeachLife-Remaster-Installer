@@ -277,9 +277,9 @@ def take(name, out_path, scale, master):
         p.set(gui, "_scale_for", lambda root, area: scale)
         if name == "installing":
             busy = BusyRunner(real_plan(game, payload))
-            p.set(gui.runner, "install", busy.install)
+            p.set(runner, "install", busy.install)
         elif name == "failed-update":
-            p.set(gui.runner, "install",
+            p.set(runner, "install",
                   failing_install(game, display, real_plan(game, payload)))
         # the run's real pre-check, on the shot's folder (the window passes
         # the path it shows)

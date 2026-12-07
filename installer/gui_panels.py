@@ -1,0 +1,290 @@
+"""The frosted panels, for `gui.LauncherWindow`: Options (and its
+pre-selection from the manifest or the live INI), Game files and About.
+"""
+import webbrowser
+from pathlib import Path
+
+from installer import platforms, steps
+from installer import gui_widgets as W
+from installer.gui_layout import (ABOUT_LINE, ACTS_GAP, ADVANCED,
+    APPLY_UNWRITABLE, CONTROLS_LABEL, CURSORS_LABEL, FILE_ROWS, LICENCES,
+    LICENCES_TITLE, MULTICORE_LABEL, OPTIONS_NOTE, PANEL, PANELS, PANEL_PAD_X,
+    PANEL_PAD_Y, PANEL_TITLE_H, PILLS, RESTART_LABEL, ROW_H, SITE_LABEL,
+    SITE_URL, SIZE, SMALL_BUTTON_H, WRAPPER_LABEL, _fit, _is_dir)
+
+
+class PanelsMixin:
+    def show_panel(self, name):
+        """Open panel `name` ("options", "files" or "about") over the right
+        side; the dock and its button stay."""
+        if name not in PANELS:
+            raise ValueError(f"no panel {name!r}; one of {sorted(PANELS)}")
+        self.panel = name
+        self.apply_refused = False
+        if name == "options":
+            # DDrawCompat off is shown, not hidden under the fold (it is
+            # also why Picture scaling is grey).
+            self.advanced_open = not self.wrapper_var.get()
+        self.show_home()
+
+    def close_panel(self):
+        self.panel = None
+        self.apply_refused = False
+        self.show_home()
+
+    # --- the panel ------------------------------------------------------------
+
+    def _draw_panel(self):
+        x0, y0, x1, y1 = PANEL
+        self._text(x0 + PANEL_PAD_X, y0 + PANEL_PAD_Y + 14, PANELS[self.panel],
+                   SIZE["panel_title"], weight="heavy")
+        body = (x0 + PANEL_PAD_X, y0 + PANEL_TITLE_H,
+                x1 - PANEL_PAD_X, y1 - PANEL_PAD_Y - SMALL_BUTTON_H - 12)
+        {"options": self._options_body, "files": self._files_body,
+         "about": self._about_body}[self.panel](body)
+        # The buttons along the bottom (.panel .acts): Apply (once the game
+        # is remastered; Restart as administrator when Apply found the
+        # folder unwritable), Close; Options' Advanced fold at the right.
+        x, y = x0 + PANEL_PAD_X, y1 - PANEL_PAD_Y - SMALL_BUTTON_H
+        if self.panel == "options" and self._can_apply():
+            if self.apply_refused and self._can_elevate():
+                b = self._small_button(RESTART_LABEL, x, y,
+                                       self.restart_elevated, name="restart")
+            else:
+                b = self._small_button("Apply", x, y, self.apply)
+            x = b.box[2] / self.s + ACTS_GAP
+        self._small_button("Close", x, y, self.close_panel, kind="secondary")
+        if self.panel == "options" and self._windows():
+            size = self.px(SIZE["small_button"])
+            label = ADVANCED[self.advanced_open]
+            self._add("advanced", W.Button(
+                self.canvas, self.px(x1 - PANEL_PAD_X),
+                self.px(y + SMALL_BUTTON_H / 2),
+                W.text_width(self.canvas, label, size), self.px(24), label,
+                self.toggle_advanced, "link", size=size, anchor="e"))
+
+    def _panel_focus_order(self):
+        """The panel's controls, first to last, for its first focus."""
+        frame = set(PILLS) | {"main", "play-old"}
+        return [n for n, w in self.named.items()
+                if n not in frame and w in self.focusables]
+
+    def _small_button(self, label, x, y, command, kind="primary",
+                      enabled=True, name=None):
+        """A panel's pill button at base (x, y): Apply, Close, the choosers."""
+        size = self.px(SIZE["small_button"])
+        w = W.text_width(self.canvas, label, size) + 2 * self.px(17)
+        return self._add(name or label, W.Button(
+            self.canvas, self.px(x), self.px(y), w, self.px(SMALL_BUTTON_H),
+            label, command, kind, size=size, enabled=enabled))
+
+    def row_y(self, body, i):
+        """The middle of panel row `i` in `body` (base px)."""
+        return body[1] + ROW_H * i + ROW_H / 2
+
+    def _rule(self, body, i):
+        y = self.px(body[1] + ROW_H * (i + 1))
+        self.canvas.create_line(self.px(body[0]), y, self.px(body[2]), y,
+                                fill=W.RULE, width=max(1, self.px(1.3)))
+
+    def _options_body(self, body):
+        """Mockup 4: Resolution, HUD size, Picture scaling (Windows), the
+        three tick boxes, DDrawCompat when the Advanced fold is open, the
+        note (or why Apply could not run)."""
+        x0, _, x1, _ = body
+        width = self.px(x1 - x0)
+        size = self.px(SIZE["row"])
+        windows = self._windows()
+        rows = [("resolution", "Resolution", self.res_var, steps.SLOTS),
+                ("hud", "HUD size", self.hud_scale_var,
+                 list(steps.HUD_SCALES.values()))]
+        if windows:
+            rows.append(("scaling", "Picture scaling", self.display_filter_var,
+                         list(steps.FILTER_LABELS.values())))
+        for i, (name, label, var, values) in enumerate(rows):
+            self._add(name, W.Cycler(self.canvas, self.px(x0),
+                                     self.px(self.row_y(body, i)), label, var,
+                                     values, size=size, width=width))
+            self._rule(body, i)
+        ticks = [("controls", CONTROLS_LABEL, self.controls_var),
+                 ("cursors", CURSORS_LABEL, self.cursors_var),
+                 ("multicore", MULTICORE_LABEL, self.multicore_var)]
+        if windows and self.advanced_open:
+            ticks.append(("wrapper", WRAPPER_LABEL, self.wrapper_var))
+        for j, (name, label, var) in enumerate(ticks, start=len(rows)):
+            self._add(name, W.TickBox(self.canvas, self.px(x0),
+                                      self.px(self.row_y(body, j)), label,
+                                      var, size=size, width=width))
+            self._rule(body, j)
+        n = len(rows) + len(ticks)
+        if self.apply_refused:
+            note = f"{APPLY_UNWRITABLE} {self._unwritable_advice()}".strip()
+            fill = W.RED
+        else:
+            note, fill = OPTIONS_NOTE, W.NOTE
+        self._text(x0, body[1] + ROW_H * n + 8, note, SIZE["note"],
+                   fill=fill, anchor="nw", width=width)
+        self._sync_scaling()
+
+    @staticmethod
+    def _unwritable_advice():
+        try:
+            return platforms.current().unwritable_advice()
+        except Exception:                              # noqa: BLE001
+            return ""
+
+    def toggle_advanced(self):
+        """Options' Advanced fold: DDrawCompat's row in or out."""
+        self.advanced_open = not self.advanced_open
+        self._redraw()
+
+    def _sync_scaling(self):
+        w = self.named.get("scaling") if self.panel == "options" else None
+        if w is not None:
+            w.set_enabled(self.wrapper_var.get())
+
+    def _files_body(self, body):
+        """Game files: Repair, Uninstall remaster, Change game folder (the
+        folder in use beside it), Open game folder, Show log; rows as the
+        Options rows. Repair and Uninstall are grey until the game is
+        remastered."""
+        x0, _, x1, _ = body
+        width = self.px(x1 - x0)
+        size = self.px(SIZE["row"])
+        game = self._game()
+        live = {"repair": self._remastered() and not self.busy,
+                "uninstall": self.can_restore and not self.busy,
+                "open folder": bool(game) and _is_dir(game)}
+        commands = {"repair": lambda: self.run("repair"),
+                    "uninstall": lambda: self.run("uninstall"),
+                    "change folder": self.browse,
+                    "open folder": self.open_folder,
+                    "show log": self.toggle_details}
+        for i, (name, label) in enumerate(FILE_ROWS):
+            hint = ""
+            if name == "change folder" and game:
+                room = (width - W.text_width(self.canvas, label, size, "normal")
+                        - self.px(48))
+                hint = _fit(self.dock_font, "", game, room)
+            self._add(name, W.ActionRow(
+                self.canvas, self.px(x0), self.px(self.row_y(body, i)), label,
+                commands[name], size=size, width=width, hint=hint,
+                enabled=live.get(name, True)))
+            self._rule(body, i)
+
+    def _game_line(self):
+        """"Game v1.1 English" when the game is known: a remaster's manifest,
+        else preflight's edition of a game it accepts (only v1.1 is)."""
+        v = self.view
+        if v is None:
+            return ""
+        if v.made is not None and getattr(v.made, "edition", None):
+            return f"Game v1.1 {v.made.edition}"
+        r = v.report
+        if r is not None and r.ok and r.edition:
+            return f"Game v1.1 {r.edition}"
+        return ""
+
+    def _about_body(self, body):
+        """About: the launcher's version, the game's, the website (opened
+        only on a click), the licences."""
+        x0, y0, x1, _ = body
+        self._text(x0, y0 + 14, f"Beach Life Remaster {steps.REMASTER_VERSION}",
+                   SIZE["row"] + 2, weight="bold")
+        y = y0 + 14
+        line = self._game_line()
+        if line:
+            y += 24
+            self._text(x0, y, line, SIZE["dock_detail"], fill=W.MUTED)
+        y += 26
+        size = self.px(SIZE["dock_detail"])
+        self._add("website", W.Button(
+            self.canvas, self.px(x0), self.px(y),
+            W.text_width(self.canvas, SITE_LABEL, size), self.px(22),
+            SITE_LABEL, self.open_site, "link", size=size, anchor="w"))
+        y += 22
+        rule = self.px(y)
+        self.canvas.create_line(self.px(x0), rule, self.px(x1), rule,
+                                fill=W.RULE, width=max(1, self.px(1.3)))
+        y += 22
+        self._text(x0, y, LICENCES_TITLE, SIZE["dock_detail"], weight="bold")
+        for k, text in enumerate(LICENCES, start=1):
+            self._text(x0, y + ABOUT_LINE * k, text, SIZE["dock_detail"],
+                       fill=W.MUTED)
+
+    def open_site(self):
+        """The website, in the player's browser: the only network the
+        window ever causes, and only on this click."""
+        try:
+            webbrowser.open(SITE_URL)
+        except Exception as exc:                       # noqa: BLE001
+            self.log(f"Could not open the website: {exc}")
+
+    def open_folder(self):
+        """Open game folder: Explorer on Windows, the desktop's file
+        manager elsewhere."""
+        game = self._game()
+        if not game:
+            return
+        try:
+            platforms.current().open_folder(game)
+        except (OSError, AttributeError) as exc:
+            self.log(f"Could not open the game folder: {exc}")
+
+    def _preselect(self, game):
+        """The folder's current choices, shown when it is chosen: what its
+        INIs and files say, else the defaults (a remaster's manifest then
+        overrides them, `_preselect_made`). Not on a quiet re-check (after
+        an install, an uninstall, BACK): that would undo what the player
+        just picked."""
+        d = steps.Options()
+        self._set_choices(d)
+        try:
+            # The INI the game reads (its VirtualStore copy when there is
+            # one), for both of the keys the installer owns.
+            live = platforms.current().live_ini(game)[0]
+            res = steps.read_resolution(live)
+            if res in steps.SLOTS:
+                self.res_var.set(res)
+            hud = steps.read_hud_scale(live) or "auto"
+            self.hud_scale_var.set(steps.HUD_SCALES.get(
+                hud, steps.HUD_SCALES["auto"]))
+            scaling = steps.read_display_filter(
+                Path(game) / "DDrawCompat-BeachLife.ini") or "smooth"
+            self.display_filter_var.set(steps.FILTER_LABELS[scaling])
+            self.multicore_var.set(steps.read_multicore(game))
+        except Exception as exc:                       # noqa: BLE001
+            self.log(f"Could not read this folder's settings: {exc}")
+
+    def _preselect_made(self, made):
+        """The choices a remaster was made with (its manifest's options;
+        keys an older manifest lacks keep the defaults), the resolution as
+        the game has it now (`_made_options`)."""
+        try:
+            self._set_choices(self._made_options(made))
+        except Exception as exc:                       # noqa: BLE001
+            self.log(f"Could not read the remaster's options: {exc}")
+
+    def _live_resolution(self):
+        """The resolution in the INI the game reads, when it is one of the
+        slots (a resolution the player picked in the game), else None."""
+        try:
+            found = steps.read_resolution(
+                platforms.current().live_ini(self._game())[0])
+        except Exception:                              # noqa: BLE001
+            return None
+        return found if found in steps.SLOTS else None
+
+    def _set_choices(self, o):
+        """The Options panel's variables from steps.Options `o`."""
+        d = steps.Options()
+        self.res_var.set(o.resolution if o.resolution in steps.SLOTS
+                         else d.resolution)
+        self.controls_var.set(bool(o.controls))
+        self.cursors_var.set(bool(o.cursors))
+        self.wrapper_var.set(bool(o.wrapper))
+        self.multicore_var.set(bool(o.multicore))
+        self.hud_scale_var.set(steps.HUD_SCALES.get(o.hud_scale or "auto",
+                                                    steps.HUD_SCALES["auto"]))
+        self.display_filter_var.set(steps.FILTER_LABELS.get(
+            o.display_filter, steps.FILTER_LABELS["smooth"]))

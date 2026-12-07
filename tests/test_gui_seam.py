@@ -11,6 +11,9 @@ import pytest
 tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
 from installer import gui, manifest, platforms, steps   # noqa: E402
+from installer import gui_layout  # noqa: E402
+from tkinter import messagebox  # noqa: E402
+from installer import runner  # noqa: E402
 from installer import gui_widgets as W                  # noqa: E402
 from installer import launcher_state as ls              # noqa: E402
 
@@ -28,7 +31,7 @@ class Recorder:
     def __init__(self, monkeypatch):
         self.calls = []
         for name in ("install", "reconfigure", "restore"):
-            monkeypatch.setattr(gui.runner, name, self._make(name))
+            monkeypatch.setattr(runner, name, self._make(name))
 
     def _make(self, name):
         def call(*a, **k):
@@ -98,7 +101,7 @@ def test_the_window_refuses_a_run_on_an_unwritable_remaster(
     restart as its button; no failed screen, no "back to the original"."""
     game = remastered(world, version="1.1" if kind == "update" else None)
     rec = Recorder(monkeypatch)
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
     world.deny()
     win = window(game)
     win.run(kind)
@@ -121,7 +124,7 @@ def test_the_window_says_close_the_game_first(window, world, monkeypatch,
     else:
         game = remastered(world)
     rec = Recorder(monkeypatch)
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
     win = window(game)
     world.running = True
     options = steps.Options(resolution="2560x1440")
@@ -151,5 +154,5 @@ def test_a_game_started_after_the_check_is_refused_by_the_runner(
     assert wait(win, lambda: not win.busy and win.note is not None)
     assert win.screen == "home"
     assert dock(win)[0] == "Close the game first"
-    assert gui.FAILED["repair"] not in " ".join(dock(win))
+    assert gui_layout.FAILED["repair"] not in " ".join(dock(win))
     assert manifest.read(game) is not None
