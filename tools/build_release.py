@@ -46,6 +46,7 @@ LINUX_TAR = "Beach-Life-Remaster-Linux.tar.gz"
 WINDOWS_EXTRAS = [
     ("README.md", "README.md"),
     ("LICENSE", "LICENSE.txt"),
+    ("NOTICE.txt", "NOTICE.txt"),
     (os.path.join("installer", "data", "wrapper", "LICENSE.txt"),
      "DDrawCompat-LICENSE.txt"),
 ]
@@ -53,6 +54,7 @@ WINDOWS_EXTRAS = [
 LINUX_EXTRAS = [
     ("README.md", "README.md"),
     ("LICENSE", "LICENSE.txt"),
+    ("NOTICE.txt", "NOTICE.txt"),
     (os.path.join("payload", "fonts", "LICENSE-Liberation.txt"),
      "LICENSE-Liberation.txt"),
     (os.path.join("payload", "fonts", "COPYING.LIB-Wine.txt"),

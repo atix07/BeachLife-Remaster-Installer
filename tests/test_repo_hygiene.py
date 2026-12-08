@@ -70,6 +70,7 @@ MUST_BE_IGNORED = [
 MUST_NOT_BE_IGNORED = [
     ".gitignore",
     "LICENSE",
+    "NOTICE.txt",
     "README.md",
     "pytest.ini",
     "BeachLifeRemaster.spec",

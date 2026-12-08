@@ -18,8 +18,8 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 
 <br><br>
 
-<img src="https://img.shields.io/github/v/release/atix07/BeachLife-Remaster?style=flat-square&label=latest&color=ff7a59" alt="Latest release">
-<img src="https://img.shields.io/github/downloads/atix07/BeachLife-Remaster/total?style=flat-square&label=downloads&color=2ea44f" alt="Downloads">
+<a href="https://github.com/atix07/BeachLife-Remaster/releases/latest"><img src="https://img.shields.io/badge/latest-v1.3-ff7a59?style=flat-square" alt="Latest release: v1.3"></a>
+<img src="https://img.shields.io/github/downloads/atix07/BeachLife-Remaster/total?style=flat-square&label=downloads&color=2ea44f&cacheSeconds=21600" alt="Downloads">
 <img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square&logo=windows&logoColor=white" alt="Windows">
 <img src="https://img.shields.io/badge/platform-Linux_(experimental)-8a8a8a?style=flat-square&logo=linux&logoColor=white" alt="Linux (experimental)">
 <img src="https://img.shields.io/badge/languages-EN_FR_IT_DE_ES_PL-f4b400?style=flat-square" alt="Six languages">
@@ -33,8 +33,8 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 > - **A real launcher.** One window to install, pick your options, update and
 >   **PLAY**. It never asks for administrator unless the game's folder needs it.
 > - **Install from your disc.** No installed game? Point the launcher at your
->   Beach Life disc image (or the disc itself) and it unpacks and remasters the
->   game in one go.
+>   English Beach Life disc image (or the disc itself) and it unpacks and
+>   remasters the game in one go.
 > - **Multi-core rendering.** The game's drawing runs on several CPU cores:
 >   **2x to 3x the frame rate**, so big screens stay smooth.
 > - **Linux (experimental).** The same launcher runs on Linux and starts the
@@ -128,7 +128,7 @@ button puts your original game back: a **one-click undo**.
 
 | | |
 | --- | --- |
-| 🏝️ **The game** | _Beach Life_ / _Virtual Resort: Spring Break_ **version 1.1**, installed. Any language: English, French, Italian, German, Spanish or Polish |
+| 🏝️ **The game** | _Beach Life_ / _Virtual Resort: Spring Break_ **version 1.1**, installed. Any language: English, French, Italian, German, Spanish or Polish. Or your **English** disc (.iso or the disc itself): installing from a disc is English only, for now |
 | 🔖 **Version 1.1** | Beach Life v1.1 is required; a v1.0 game needs the official 1.1 patch first. |
 | 🪟 **Windows** | That's all. No Python, no extra downloads — everything is in the zip |
 | 🐧 **Or Linux** | Experimental, see [Linux](#-linux-experimental) below. Wine 10.0 or newer, which the launcher can download for you |
@@ -174,8 +174,9 @@ launcher. Your saves and your in-game settings are kept.
 > launcher says so. You can install as often as you like; it always starts from
 > your original files.
 
-**No installed game, only the disc?** The window's disc tile does it (above).
-The command line can too (see **Command line** below): it builds the game from
+**No installed game, only the disc?** The window's disc tile does it (above),
+with an **English** disc: other editions are not supported from a disc yet, so
+install those from the disc as usual first. The command line can too (see **Command line** below): it builds the game from
 your own Beach Life disc (an .iso image, or the folder or drive that holds the
 disc's files):
 `BeachLifeRemaster.exe --from-disc Beachlife.iso --game-dir C:\Games\BeachLife`.
@@ -202,8 +203,10 @@ Don't want the new keys? Untick **Modern controls** in the launcher's
 on Ubuntu 26.04 under WSL, on a private X server, and nowhere else: not on a
 real Linux desktop, not on a real graphics card (so no frame rates), not with
 gamescope, not with sound, not with someone playing by keyboard. It is not
-tested on a Steam Deck and nothing here claims it works there. If you try it,
-[tell me how it went](https://github.com/atix07/BeachLife-Remaster/issues).
+tested on a Steam Deck. It should work there: the Deck's 1280x800 screen is
+under the 1920x1080 the menus need, so the launcher starts the game through
+gamescope, which every Deck already has. But nobody has tried it yet. If you
+do, [tell me how it went](https://github.com/atix07/BeachLife-Remaster/issues).
 
 The game is a 2002 Windows program; on Linux it runs through Wine. The same
 launcher window opens:
@@ -515,7 +518,8 @@ the ISC licence, shipped with its text as `DDrawCompat-LICENSE.txt`.
 **[unshield](https://github.com/twogood/unshield)** is under the MIT licence. Its source documents the InstallShield cabinet
 format that `installer/iscab.py` reads; no unshield code is shipped.
 
-The remaster's own code is **MIT licensed** — see `LICENSE`. Read it, build it,
+The remaster's own code is **MIT licensed** — see `LICENSE` (the notices for
+everything else are in `NOTICE.txt`, which ships in both downloads). Read it, build it,
 fork it, or [open an issue](https://github.com/atix07/BeachLife-Remaster/issues).
 
 Arial is used to generate the menu fonts on Windows. It isn't distributed; the

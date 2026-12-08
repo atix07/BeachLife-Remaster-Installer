@@ -26,6 +26,7 @@ def _tree(root, exe_name):
     files = {
         "README.md": "readme",
         "LICENSE": "licence",
+        "NOTICE.txt": "notices",
         "installer/data/wrapper/LICENSE.txt": "ddrawcompat",
         "payload/fonts/LICENSE-Liberation.txt": "liberation",
         "payload/fonts/COPYING.LIB-Wine.txt": "wine",
@@ -52,7 +53,7 @@ def test_windows_zip_name_and_layout(br, tmp_path):
     assert names == sorted([
         "BeachLifeRemaster-9.9/BeachLifeRemaster.exe",
         "BeachLifeRemaster-9.9/_internal/base_library.zip",
-        "README.md", "LICENSE.txt", "DDrawCompat-LICENSE.txt",
+        "README.md", "LICENSE.txt", "NOTICE.txt", "DDrawCompat-LICENSE.txt",
     ])
 
 
@@ -65,7 +66,7 @@ def test_linux_tarball_name_layout_and_mode(br, tmp_path):
     assert sorted(members) == sorted([
         "BeachLifeRemaster-9.9/BeachLifeRemaster",
         "BeachLifeRemaster-9.9/_internal/base_library.zip",
-        "README.md", "LICENSE.txt",
+        "README.md", "LICENSE.txt", "NOTICE.txt",
         "LICENSE-Liberation.txt", "COPYING.LIB-Wine.txt",
     ])
     assert members["BeachLifeRemaster-9.9/BeachLifeRemaster"].mode == 0o755

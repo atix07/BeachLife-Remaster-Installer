@@ -1,0 +1,23 @@
+Beach Life Remaster: notices
+============================
+
+The remaster's own code and tooling are MIT licensed: see LICENSE.
+
+That licence covers the remaster's own code and tooling only.
+
+It does NOT cover Beach Life / Virtual Resort: Spring Break, which remains the
+property of its rights holders. This project distributes no game code and no
+game assets; it patches a copy you already own.
+
+DDrawCompat, bundled with the installer, is by narzoul and is distributed under
+the ISC licence. Its licence text ships alongside as DDrawCompat-LICENSE.txt.
+
+Free stand-in fonts, bundled for Linux installs (the font tools read Windows
+fonts there, which do not exist). Windows installs do not use them.
+
+  - Liberation Sans Regular and Bold, Liberation Fonts 2.1.5,
+    https://github.com/liberationfonts/liberation-fonts, SIL Open Font
+    License 1.1. The licence text ships alongside as LICENSE-Liberation.txt.
+  - Tahoma Bold, from Wine 11.0, https://www.winehq.org, GNU Lesser General
+    Public License 2.1. The licence text ships alongside as
+    COPYING.LIB-Wine.txt.
