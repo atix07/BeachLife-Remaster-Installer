@@ -18,7 +18,7 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 
 <br><br>
 
-<a href="https://github.com/atix07/BeachLife-Remaster/releases/latest"><img src="https://img.shields.io/badge/latest-v1.3-ff7a59?style=flat-square" alt="Latest release: v1.3"></a>
+<a href="https://github.com/atix07/BeachLife-Remaster/releases/latest"><img src="https://img.shields.io/badge/latest-v1.4-ff7a59?style=flat-square" alt="Latest release: v1.4"></a>
 <img src="https://img.shields.io/github/downloads/atix07/BeachLife-Remaster/total?style=flat-square&label=downloads&color=2ea44f&cacheSeconds=21600" alt="Downloads">
 <img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square&logo=windows&logoColor=white" alt="Windows">
 <img src="https://img.shields.io/badge/platform-Linux_(experimental)-8a8a8a?style=flat-square&logo=linux&logoColor=white" alt="Linux (experimental)">
@@ -28,16 +28,17 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 
 ---
 
-> ### 🆕 New in 1.3
-> - **A real launcher.** One window to install, pick your options, update and
->   **PLAY**. It never asks for administrator unless the game's folder needs it.
-> - **Install from your disc.** No installed game? Point the launcher at your
->   English Beach Life disc image (or the disc itself) and it unpacks and
->   remasters the game in one go.
-> - **Multi-core rendering.** The game's drawing runs on several CPU cores:
->   **2x to 3x the frame rate**, so big screens stay smooth.
-> - **Linux (experimental).** The same launcher runs on Linux and starts the
->   game through Wine, which it can download for you.
+> ### 🆕 New in 1.4
+> - **Clear about your copy.** When the launcher cannot remaster a game, it
+>   now says exactly what you have and why: a copy-protected European or
+>   Polish edition, the original v1.0, or the US _Virtual Resort: Spring
+>   Break_ release, and what the remaster needs instead.
+> - **Somewhere to play it anyway.** Copies the remaster cannot patch are
+>   pointed to [OpenBeach](https://openbeach.app), a free, open-source remake
+>   with built-in mod support.
+>
+> 1.3 brought the launcher, installing from your disc, multi-core rendering
+> and Linux (experimental).
 
 ## ✨ What you get
 
@@ -168,8 +169,8 @@ launcher. Your saves and your in-game settings are kept.
 
 | file | md5 |
 | --- | --- |
-| `Beach-Life-Remaster-Windows.zip` (Windows) | `46a3d8f92dd5cec69aac6abc975b731a` |
-| `Beach-Life-Remaster-Linux.tar.gz` (Linux) | `0235ae52a2be631896fa004cc1f59f2a` |
+| `Beach-Life-Remaster-Windows.zip` (Windows) | `<md5 after the build>` |
+| `Beach-Life-Remaster-Linux.tar.gz` (Linux) | `<md5 after the build>` |
 
 > 🛟 **Your files are safe.** Everything is backed up before a single change is
 > made, and if anything goes wrong it is all put back automatically, and the
