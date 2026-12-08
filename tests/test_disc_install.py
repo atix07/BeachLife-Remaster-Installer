@@ -7,7 +7,7 @@ from discfix import build_disc
 from paths import GAME_ROOT
 from test_runner import make_payload, needs_pristine, quiet
 
-from installer import cli, manifest, preflight, runner, steps
+from installer import cli, disc, manifest, preflight, runner, steps
 
 
 def disc_and_payload(tmp_path):
@@ -51,7 +51,8 @@ def test_an_unrecognised_disc_writes_nothing(tmp_path):
     assert runner.install_from_disc(other, tmp_path / "game", payload, steps.Options(),
                                     logged.append, lambda *a: None) is False
     assert not (tmp_path / "game").exists()
-    assert any("another version of Beach Life" in m for m in logged)
+    assert any("This is a UK Beach Life disc. " + disc.NEEDS_ENGLISH_CD in m
+               for m in logged)
 
 
 @needs_pristine

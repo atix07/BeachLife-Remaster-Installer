@@ -233,6 +233,9 @@ class DockMixin:
         else:
             self.disc_view = view
             self._log_advice(kind, view)
+            if log:
+                for message in view.log:
+                    self._append_log(message)
         self._show_state()
 
     def _active(self):

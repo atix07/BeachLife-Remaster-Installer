@@ -588,6 +588,17 @@ def test_a_refused_disc_says_why_and_greys_install(make, views, monkeypatch):
     assert label(win, "disc-choose") == "Other image…"
 
 
+def test_a_refused_disc_logs_its_other_lines(make, views, monkeypatch):
+    views.disc_view = View(Kind.REFUSED, "First line.", "", "choose-folder",
+                           log=["The languages.", "Where else to play it."])
+    win = make("")
+    monkeypatch.setattr(filedialog, "askopenfilename", lambda **k: ISO)
+    win.named["disc-choose"].invoke()
+    assert settle(win)
+    assert "The languages." in win.log_lines
+    assert "Where else to play it." in win.log_lines
+
+
 def test_choosing_a_folder_after_a_disc_goes_back_to_the_folder(
         make, views, monkeypatch, tmp_path):
     game = tmp_path / "game"

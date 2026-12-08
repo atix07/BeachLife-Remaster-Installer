@@ -244,7 +244,9 @@ def build_cabinet(groups, flags_override=None):
     return bytes(header), {1: bytes(vol)}
 
 
-def build_disc(tmp_path, files, dirs=("Data/Temp",), loose=("BeachLife.exe",)):
+def build_disc(tmp_path, files, dirs=("Data/Temp",), loose=("BeachLife.exe",), *,
+               comp_group="UK Comp", uncomp_group="UK Uncomp", extra_groups=(),
+               header_files=None):
     """A synthetic Beach Life disc image and its manifest, in `tmp_path`.
 
     `files` maps an install path to its bytes. The `loose` ones lie on the
@@ -252,6 +254,12 @@ def build_disc(tmp_path, files, dirs=("Data/Temp",), loose=("BeachLife.exe",)):
     into `data1.cab` (group `UK Comp`), followed by one placeholder per entry
     of `dirs`. Writes `disc.iso` and `english.json` (title "Test disc") and
     returns both paths.
+
+    `comp_group` / `uncomp_group` rename those two groups (the European disc
+    has `EURO Comp` / `EURO Uncomp`); `extra_groups` adds compressed groups,
+    `[(group, {path: bytes})]` (the `Ess_<Language>` INIs). `header_files`
+    makes the header record other bytes (size, md5) for a path than the disc
+    holds, as the European disc does for its SecuROM-wrapped loose exe.
     """
     tmp_path = Path(tmp_path)
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -260,10 +268,14 @@ def build_disc(tmp_path, files, dirs=("Data/Temp",), loose=("BeachLife.exe",)):
         directory, _, name = path.rpartition("/")
         return directory, name, data, kind
 
-    comp = [entry(p, d, "cab") for p, d in files.items() if p not in loose]
+    recorded = {**files, **(header_files or {})}
+    comp = [entry(p, recorded[p], "cab") for p in files if p not in loose]
     comp += [(d, "", None, "placeholder") for d in dirs]
-    uncomp = [entry(p, d, "loose") for p, d in files.items() if p in loose]
-    header, volumes = build_cabinet([("UK Comp", comp), ("UK Uncomp", uncomp)])
+    uncomp = [entry(p, recorded[p], "loose") for p in files if p in loose]
+    extra = [(g, [entry(p, d, "cab") for p, d in members.items()])
+             for g, members in extra_groups]
+    header, volumes = build_cabinet([(comp_group, comp), (uncomp_group, uncomp)]
+                                    + extra)
     on_disc = {"data1.hdr": header, "data1.cab": volumes[1]}
     on_disc.update((p, d) for p, d in files.items() if p in loose)
     iso = tmp_path / "disc.iso"
@@ -280,3 +292,25 @@ def build_disc(tmp_path, files, dirs=("Data/Temp",), loose=("BeachLife.exe",)):
     man = tmp_path / "english.json"
     man.write_text(json.dumps(manifest, indent=1), encoding="utf-8", newline="\n")
     return iso, man
+
+
+def fake_pe(sections=(".text",), size=4096):
+    """A synthetic PE header naming `sections`, zero-padded to `size` bytes.
+
+    Only the parts a section-table reader looks at: `MZ`, `e_lfanew` (0x80),
+    `PE\0\0`, a file header with the section count and a 0xE0-byte (zero)
+    optional header, then one 40-byte entry per name.
+    """
+    pe = 0x80
+    head = bytearray(pe)
+    head[0:2] = b"MZ"
+    struct.pack_into("<I", head, 0x3C, pe)
+    head += b"PE\0\0"
+    head += struct.pack("<HHIIIHH", 0x14C, len(sections), 0, 0, 0, 0xE0, 0x102)
+    head += bytes(0xE0)
+    for name in sections:
+        entry = bytearray(40)
+        raw = name.encode("latin-1")[:8]
+        entry[0:len(raw)] = raw
+        head += entry
+    return bytes(head) + bytes(max(0, size - len(head)))

@@ -22,7 +22,6 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 <img src="https://img.shields.io/github/downloads/atix07/BeachLife-Remaster/total?style=flat-square&label=downloads&color=2ea44f&cacheSeconds=21600" alt="Downloads">
 <img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square&logo=windows&logoColor=white" alt="Windows">
 <img src="https://img.shields.io/badge/platform-Linux_(experimental)-8a8a8a?style=flat-square&logo=linux&logoColor=white" alt="Linux (experimental)">
-<img src="https://img.shields.io/badge/languages-EN_FR_IT_DE_ES_PL-f4b400?style=flat-square" alt="Six languages">
 <img src="https://img.shields.io/github/license/atix07/BeachLife-Remaster?style=flat-square&color=8250df" alt="MIT licence">
 
 </div>
@@ -77,9 +76,9 @@ gone.
 </td>
 <td valign="top">
 
-### 🌍 Your language
-English, French, Italian, German, Spanish or Polish: your menus keep their
-own language and their own buttons.
+### 💿 Straight from your disc
+Point the launcher at your English v1.1 disc or `.iso` and it installs the
+game and the remaster in one go.
 
 </td>
 </tr>
@@ -128,15 +127,18 @@ button puts your original game back: a **one-click undo**.
 
 | | |
 | --- | --- |
-| 🏝️ **The game** | _Beach Life_ / _Virtual Resort: Spring Break_ **version 1.1**, installed. Any language: English, French, Italian, German, Spanish or Polish. Or your **English** disc (.iso or the disc itself): installing from a disc is English only, for now |
-| 🔖 **Version 1.1** | Beach Life v1.1 is required; a v1.0 game needs the official 1.1 patch first. |
+| 🏝️ **The game** | _Beach Life_ **version 1.1, English**: the later English CD, installed, or the disc itself (.iso or the drive). Its `BeachLife.exe` is **1,617,920 bytes**, dated 22 October 2002, and the main menu shows a version number |
+| 🔖 **Not supported** | The first English disc (v1.0); the European and Polish editions, whose `BeachLife.exe` is copy-protected (SecuROM) and cannot be patched; the US _Virtual Resort: Spring Break_ release, which has a different exe. The launcher tells you which one you have |
 | 🪟 **Windows** | That's all. No Python, no extra downloads — everything is in the zip |
 | 🐧 **Or Linux** | Experimental, see [Linux](#-linux-experimental) below. Wine 10.0 or newer, which the launcher can download for you |
 | ⏱️ **Five minutes** | Most of it is a one-time backup of the game's sprite file |
 
-> **Don't have the game?** It's abandonware. The
-> [r/abandonware wiki](https://www.reddit.com/r/a:t5_7070cu/wiki/index/) lists
-> places to find old games like this one.
+> **Don't have this English v1.1 version?** The remaster patches that one
+> version only. Any other copy of Beach Life (the European, Polish, first
+> English or US _Virtual Resort: Spring Break_ discs) plays in
+> [OpenBeach](https://openbeach.app), a free, open-source remake of the game
+> with built-in mod support. It reads your own disc or `.iso`, in the browser
+> or on your PC.
 
 ## 🚀 How to install
 
@@ -175,8 +177,8 @@ launcher. Your saves and your in-game settings are kept.
 > your original files.
 
 **No installed game, only the disc?** The window's disc tile does it (above),
-with an **English** disc: other editions are not supported from a disc yet, so
-install those from the disc as usual first. The command line can too (see **Command line** below): it builds the game from
+with the **English v1.1** disc; any other disc is refused with the reason. The
+command line can too (see **Command line** below): it builds the game from
 your own Beach Life disc (an .iso image, or the folder or drive that holds the
 disc's files):
 `BeachLifeRemaster.exe --from-disc Beachlife.iso --game-dir C:\Games\BeachLife`.
@@ -283,8 +285,26 @@ flag one or more of them.
 
 The patches go into exact spots in one exact file, so on any other version they
 would produce a broken game that _looks_ installed — the installer stops instead.
-You need version 1.1: right-click `BeachLife.exe` → Properties, and it should be
-exactly **1,617,920 bytes**.
+You need version 1.1, English: right-click `BeachLife.exe` → Properties, and it
+should be exactly **1,617,920 bytes**.
+
+</details>
+
+<details>
+<summary><b>"…is copy-protected (SecuROM)"</b></summary>
+
+<br>
+
+The European and Polish retail discs install a `BeachLife.exe` wrapped in
+SecuROM copy protection, which encrypts most of its code. The remaster works by
+patching the game's own exe, so it cannot patch a protected one, and it does
+not remove the protection. The official 1.1 patch does not help: the exe it
+produces is still protected. Only the English v1.1 release ships the exe
+unprotected. **Nothing has been changed** when you see this.
+
+Your copy still plays in [OpenBeach](https://openbeach.app), a free,
+open-source remake of Beach Life that reads every retail edition from your own
+disc or `.iso`, never runs the protected exe, and has a built-in mod browser.
 
 </details>
 
@@ -293,15 +313,14 @@ exactly **1,617,920 bytes**.
 
 <br>
 
-Each language has its own menu script. Before changing anything, the installer
-test-patches yours and checks every line it would change; if any isn't what it
-expects, it stops rather than guess, because a half-patched menu crashes the
-game. **Nothing has been changed** when you see this.
-
-The non-English editions were added without a copy of them to test on, so this
-is where a problem would show up. Please
-[open an issue](https://github.com/atix07/BeachLife-Remaster/issues)
-and paste what the installer printed.
+The remaster supports the English game only. The game's exe can load six
+languages, each with its own menu script, but only the English v1.1 release
+ships that exe unprotected, and localised menu scripts are not supported. Before
+changing anything the installer test-patches the scripts and stops rather than
+guess, because a half-patched menu crashes the game. **Nothing has been
+changed** when you see this. To play in your language,
+[OpenBeach](https://openbeach.app) (a free, open-source remake with mod
+support) plays every retail edition.
 
 </details>
 
@@ -482,11 +501,13 @@ matters if the front-end scripts change.
   changes. If any step fails, the whole install rolls back.
 - **The exe is patched in place**, at verified offsets: every site's original
   bytes are checked before anything is written.
-- **One exe, six languages.** `[Language]` in `BeachLife.ini` picks which text
-  and menu scripts the game loads. The installer detects the edition and
-  patches that edition's own scripts, mapping its language-specific button and
-  font names onto the English patch and back. Every line it replaces is
-  verified, and preflight dry-runs the whole thing in memory first.
+- **One exe, six languages, one supported.** `[Language]` in `BeachLife.ini`
+  picks which text and menu scripts the game loads, but only the English v1.1
+  release has an exe the remaster can patch: the European and Polish retail
+  exes are SecuROM-wrapped, and preflight names them so. The machinery that
+  would patch a localised menu script (mapping its button and font names onto
+  the English patch and back, every replaced line verified, the whole thing
+  dry-run in memory first) is kept, and refuses safely.
 
 </details>
 

@@ -362,6 +362,16 @@ def test_check_disc_not_recognised(discrig, monkeypatch):
     assert (v.kind, v.title) == (ls.Kind.REFUSED, "Wrong disc.")
 
 
+def test_check_disc_keeps_every_refusal_line_for_details(discrig, monkeypatch):
+    """The tile shows the first line; the rest (the languages, the version
+    needed, OpenBeach) must still reach the Details log."""
+    monkeypatch.setattr(ls.disc, "recognise", lambda s, m: disc.DiscReport(
+        False, ["First.", "Second.", "Third."]))
+    v = ls.check_disc("D:\\", "t", discrig)
+    assert (v.kind, v.title, v.log) == (ls.Kind.REFUSED, "First.",
+                                        ["Second.", "Third."])
+
+
 def test_check_disc_error(discrig, monkeypatch):
     def bad(p):
         raise disc.DiscError("no such disc")

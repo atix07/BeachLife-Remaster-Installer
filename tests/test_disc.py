@@ -1,5 +1,6 @@
 """Recognising and unpacking a Beach Life disc, on synthetic discs."""
 import dataclasses
+import hashlib
 import json
 import os
 import shutil
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from discfix import build_disc, build_iso
+from discfix import build_disc, build_iso, fake_pe
 from paths import DISC_IMAGE, have_disc
 
 from installer import disc, preflight
@@ -18,12 +19,9 @@ FILES = {"BeachLife.exe": b"MZ" + b"e" * 3000, "BeachLife.ini": b"[Video]\r\n",
          "Data/text_uk.ble": b"t" * 70000, "Data/Sprites/BLSprite.dat": bytes(range(256)) * 600,
          "Web Links/Eidos.url": b"u"}
 
-V10_DISC = [
-    "This disc holds another version of Beach Life (perhaps the original v1.0), "
-    "which the remaster does not support.",
-    "Install it with the disc's own setup, apply the official 1.1 patch ("
-    + preflight.PATCH_11_URL + "), then choose the installed game folder instead.",
-]
+OTHER = ["This is a UK Beach Life disc. " + disc.NEEDS_ENGLISH_CD,
+         preflight.NEEDED_VERSION, preflight.OPENBEACH]
+WRAPPED = fake_pe((".text", ".rdata", ".data", ".cms_t", ".cms_d"), 5000)
 
 
 @pytest.fixture(autouse=True)
@@ -99,7 +97,7 @@ def test_a_manifest_that_disagrees_with_the_header_is_refused(tmp_path):
     iso, man_path = build_disc(tmp_path, FILES); man = disc.load_manifest(man_path)
     files = [(p, s, "0" * 32 if p == "Data/text_uk.ble" else m) for p, s, m in man.files]
     wrong = dataclasses.replace(man, files=tuple(files))
-    with pytest.raises(disc.DiscError, match="not the English one"):
+    with pytest.raises(disc.DiscError, match="files differ"):
         disc.unpack(disc.open_source(iso), tmp_path / "game", wrong, lambda m: None, lambda *a: None)
     assert not (tmp_path / "game").exists() and not (tmp_path / "game.partial").exists()
 
@@ -159,8 +157,8 @@ def test_folder_source_ignores_case(tmp_path):
 
 
 @pytest.mark.parametrize("change, message", [
-    (lambda f: {k: v for k, v in f.items() if k != "Web Links/Eidos.url"}, "not the English one"),
-    (lambda f: {**f, "Data/extra.dat": b"x"}, "not the English one"),
+    (lambda f: {k: v for k, v in f.items() if k != "Web Links/Eidos.url"}, "files differ"),
+    (lambda f: {**f, "Data/extra.dat": b"x"}, "files differ"),
 ])
 def test_other_discs_are_refused_with_the_differences(tmp_path, change, message):
     _, man_path = build_disc(tmp_path / "a", FILES)
@@ -180,14 +178,14 @@ def test_not_a_disc_at_all(tmp_path):
 def test_a_wrong_exe_is_refused(tmp_path):
     iso, man_path = build_disc(tmp_path, FILES); man = disc.load_manifest(man_path)
     r = disc.recognise(disc.open_source(iso), dataclasses.replace(man, exe_md5="f" * 32))
-    assert not r.ok and r.messages == V10_DISC
+    assert not r.ok and r.messages == OTHER
 
 
 def test_another_version_of_the_disc_is_named(tmp_path):
     _, man_path = build_disc(tmp_path / "a", FILES)
     iso, _ = build_disc(tmp_path / "b", {**FILES, "BeachLife.exe": b"MZ" + b"o" * 3000})
     r = disc.recognise(disc.open_source(iso), disc.load_manifest(man_path))
-    assert not r.ok and r.messages == V10_DISC
+    assert not r.ok and r.messages == OTHER
 
 
 def test_space_needed_counts_the_sprite_archive_twice(tmp_path):
@@ -432,3 +430,85 @@ def test_a_shuffled_upper_case_manifest_still_recognises(tmp_path):
     assert disc.recognise(disc.open_source(iso), man).messages == ["Test disc"]
     disc.unpack(disc.open_source(iso), tmp_path / "game", man, lambda m: None, lambda *a: None)
     assert tree(tmp_path / "game") == FILES
+
+
+def _euro(tmp_path, exe=WRAPPED, header_exe=b"MZ" + b"1" * 3000, **kw):
+    """A synthetic European disc: EURO groups, two Ess_ INIs, a wrapped loose
+    exe whose header entry records `header_exe` instead."""
+    iso, _ = build_disc(
+        tmp_path, {**FILES, "BeachLife.exe": exe},
+        comp_group="EURO Comp", uncomp_group="EURO Uncomp",
+        extra_groups=[("Ess_Polish", {"BeachLife.ini": b"[Language]\r\nLanguage=5\r\n"}),
+                      ("Ess_French", {"BeachLife.ini": b"[Language]\r\nLanguage=1\r\n"})],
+        header_files={"BeachLife.exe": header_exe}, **kw)
+    return iso
+
+
+def test_a_european_v10_disc_is_described(tmp_path, monkeypatch):
+    _, man_path = build_disc(tmp_path / "a", FILES)
+    header_exe = b"MZ" + b"1" * 3000
+    monkeypatch.setattr(disc, "V10_EXE_MD5", hashlib.md5(header_exe).hexdigest())
+    r = disc.recognise(disc.open_source(_euro(tmp_path / "b", header_exe=header_exe)),
+                       disc.load_manifest(man_path))
+    assert not r.ok
+    assert r.messages == [
+        "This is the European Beach Life disc, version 1.0, copy-protected "
+        "(SecuROM). " + disc.NEEDS_ENGLISH_CD,
+        "Its languages: French, Polish.",
+        preflight.NEEDED_VERSION,
+        preflight.PATCH_KEEPS_PROTECTION,
+        preflight.OPENBEACH,
+    ]
+
+
+def test_a_protected_exe_without_a_known_version_gets_no_patch_line(tmp_path):
+    _, man_path = build_disc(tmp_path / "a", FILES)
+    r = disc.recognise(disc.open_source(_euro(tmp_path / "b")), disc.load_manifest(man_path))
+    assert r.messages == [
+        "This is the European Beach Life disc, copy-protected (SecuROM). "
+        + disc.NEEDS_ENGLISH_CD,
+        "Its languages: French, Polish.",
+        preflight.NEEDED_VERSION, preflight.OPENBEACH]
+
+
+def test_a_compressed_exe_is_described_without_raising(tmp_path):
+    _, man_path = build_disc(tmp_path / "a", FILES)
+    iso, _ = build_disc(tmp_path / "b", {**FILES, "BeachLife.exe": WRAPPED}, loose=())
+    r = disc.recognise(disc.open_source(iso), disc.load_manifest(man_path))
+    assert not r.ok
+    assert r.messages[0] == ("This is a UK Beach Life disc, copy-protected "
+                             "(SecuROM). " + disc.NEEDS_ENGLISH_CD)
+
+
+def test_the_patch_is_never_recommended():
+    assert not hasattr(preflight, "PATCH_11_URL")
+    assert not hasattr(disc, "_OTHER_VERSION") and not hasattr(disc, "_OTHER_DISC")
+
+
+def test_a_lone_european_group_without_the_game_exe_is_not_beach_life(tmp_path):
+    _, man_path = build_disc(tmp_path / "a", FILES)
+    iso, _ = build_disc(tmp_path / "b", {"Data/x.dat": b"1"}, loose=(),
+                        comp_group="EURO Comp", uncomp_group="EURO Uncomp")
+    r = disc.recognise(disc.open_source(iso), disc.load_manifest(man_path))
+    assert r.messages == [disc._NOT_BEACH_LIFE]
+
+
+def test_a_us_spring_break_disc_is_named(tmp_path):
+    _, man_path = build_disc(tmp_path / "a", FILES)
+    iso, _ = build_disc(tmp_path / "b", {"SpringBreak.exe": b"MZ" + b"u" * 2000,
+                                         "Data/text_us.ble": b"t" * 500},
+                        loose=("SpringBreak.exe",))
+    r = disc.recognise(disc.open_source(iso), disc.load_manifest(man_path))
+    assert r.messages == [
+        "This is the US Virtual Resort: Spring Break disc. " + disc.NEEDS_ENGLISH_CD,
+        preflight.NEEDED_VERSION, preflight.OPENBEACH]
+
+
+def test_the_languages_are_listed_in_the_game_order(tmp_path):
+    _, man_path = build_disc(tmp_path / "a", FILES)
+    iso, _ = build_disc(tmp_path / "b", {**FILES, "BeachLife.exe": WRAPPED},
+                        comp_group="EURO Comp", uncomp_group="EURO Uncomp",
+                        extra_groups=[("Ess_German", {"BeachLife.ini": b"3"}),
+                                      ("Ess_Italian", {"BeachLife.ini": b"2"})])
+    r = disc.recognise(disc.open_source(iso), disc.load_manifest(man_path))
+    assert r.messages[1] == "Its languages: Italian, German."

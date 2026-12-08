@@ -641,3 +641,104 @@ def test_a_backup_holding_patched_scripts_is_refused(tmp_path, pristine_bytes):
     (root / backup.INDEX_NAME).write_text(
         '{"present": ["Data/Script/GUI"], "absent": []}', encoding="utf-8")
     assert not preflight.check(game).ok
+
+
+# --- copy-protected (SecuROM) exes, and what the player is told -------------
+
+from discfix import fake_pe  # noqa: E402
+
+WRAPPED = fake_pe((".text", ".rdata", ".data", ".cms_t", ".cms_d"), 5000)
+V11_TEXT = '"MAINMENU_VERSION"\r\n"V %.1f"\r\n'
+
+
+def test_a_protected_exe_is_named(tmp_path):
+    game = make_game_dir(tmp_path, WRAPPED)
+    _text_ble(game, V11_TEXT)
+    before = _snapshot(game)
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNKNOWN_BUILD and not r.ok
+    assert r.messages == [
+        "This is the English edition of Beach Life, version 1.1, and its "
+        "BeachLife.exe is copy-protected (SecuROM). " + preflight.NEEDS_ENGLISH_EXE,
+        preflight.NEEDED_VERSION,
+        preflight.OPENBEACH,
+        preflight.NOTHING_CHANGED,
+    ], "no patch line for English: the UK patch is untested"
+    assert _snapshot(game) == before
+
+
+def test_a_protected_v10_copy_says_version_1_0(tmp_path):
+    game = make_game_dir(tmp_path, WRAPPED)
+    _text_ble(game, '"MAINMENU_PLAY"\r\n"Play"\r\n')
+    r = preflight.check(game)
+    assert ", version 1.0, " in r.messages[0]
+    assert r.messages != preflight.V10_MESSAGES, "protection is named first"
+
+
+def test_a_protected_localised_copy_names_its_edition(tmp_path):
+    game = make_localised(make_game_dir(tmp_path, WRAPPED), "text_polish.ble", 5)
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNKNOWN_BUILD
+    assert r.edition == "Polish"
+    assert r.messages[0].startswith("This is the Polish edition of Beach Life")
+    assert r.messages[0].endswith("copy-protected (SecuROM). "
+                                  + preflight.NEEDS_ENGLISH_EXE)
+    assert preflight.PATCH_KEEPS_PROTECTION in r.messages,         "the European and Polish patches keep the wrapper (proven)"
+
+
+def test_a_protected_backup_is_refused_even_beside_a_pristine_exe(
+        tmp_path, pristine_bytes):
+    game = make_game_dir(tmp_path, pristine_bytes)
+    (game / "BeachLife-backup.exe").write_bytes(WRAPPED)
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNKNOWN_BUILD and not r.ok
+    assert "BeachLife-backup.exe is copy-protected" in r.messages[0]
+
+
+def test_v10_no_longer_recommends_the_patch():
+    assert preflight.V10_MESSAGES == [
+        "This looks like Beach Life v1.0, the original release. "
+        + preflight.NEEDS_ENGLISH_EXE,
+        preflight.NEEDED_VERSION, preflight.OPENBEACH, preflight.NOTHING_CHANGED]
+    assert "patch" not in " ".join(preflight.V10_MESSAGES).lower()
+
+
+def test_a_localised_edition_refusal_names_the_version_not_an_issue(
+        tmp_path, pristine_bytes):
+    game = make_localised(make_game_dir(tmp_path, pristine_bytes),
+                          "text_polish.ble", language=5)
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNSUPPORTED_EDITION
+    assert r.messages[-2:] == [preflight.LOCALISED_SCRIPTS, preflight.OPENBEACH]
+    assert preflight.NEEDED_VERSION not in r.messages,         "it has the right exe: asking for it again reads as a contradiction"
+    assert "open an issue" not in " ".join(r.messages)
+
+    other = make_localised(make_game_dir(tmp_path, b"y" * 1000, name="other"),
+                           "text_german.ble", language=3)
+    r = preflight.check(other)
+    assert r.messages[-2:] == [preflight.NEEDED_VERSION, preflight.OPENBEACH]
+
+
+def test_an_unknown_exe_names_the_english_release(tmp_path):
+    game = make_game_dir(tmp_path, b"x" * 1000)
+    r = preflight.check(game)
+    assert r.messages[-1] == (
+        "Only Beach Life version 1.1, English, is supported: the unprotected "
+        "BeachLife.exe of the later English CD "
+        f"(md5 {preflight.PRISTINE_EXE_MD5}, 1,617,920 bytes).")
+
+
+def test_openbeach_is_suggested_with_its_mods():
+    assert "https://openbeach.app" in preflight.OPENBEACH
+    assert "mod" in preflight.OPENBEACH and "your own disc" in preflight.OPENBEACH
+    assert "recomp" not in preflight.OPENBEACH.lower()
+
+
+def test_a_us_spring_break_folder_is_named(tmp_path):
+    game = make_game_dir(tmp_path, b"MZ" + b"u" * 2000, exe_name="SpringBreak.exe")
+    r = preflight.check(game)
+    assert r.state is preflight.State.NOT_A_GAME_FOLDER and not r.ok
+    assert r.messages == [
+        "This is the US Virtual Resort: Spring Break release (SpringBreak.exe). "
+        + preflight.NEEDS_ENGLISH_EXE,
+        preflight.NEEDED_VERSION, preflight.OPENBEACH, preflight.NOTHING_CHANGED]

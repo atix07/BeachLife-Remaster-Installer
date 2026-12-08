@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from installer import ble_diff, editions, platforms
+from installer import ble_diff, editions, platforms, protection
 # The language table lives in editions.py; re-exported for callers here.
 from installer.editions import EDITIONS, ENGLISH, Edition  # noqa: F401
 
@@ -196,23 +196,57 @@ def detect_edition(game_dir) -> tuple[Edition, str]:
     return ENGLISH, "no language is set"
 
 
-PATCH_11_URL = "https://www.patches-scrolls.de/patch/553/7/20359"
 VERSION_KEY = "MAINMENU_VERSION"   # in v1.1's text file; v1.0 has no version badge
 
+# What every refusal of a copy the remaster cannot take ends up saying. The
+# only unprotected v1.1 exe is the English one, on the later English CD; the
+# European and Polish retail exes are SecuROM-wrapped (see protection.py),
+# and the official 1.1 patch keeps the wrapper.
+NEEDED_VERSION = ("The remaster needs Beach Life version 1.1, English: the later "
+                  "English CD, whose BeachLife.exe is 1,617,920 bytes.")
+PATCH_KEEPS_PROTECTION = ("The official 1.1 patch does not help: it keeps the "
+                          "copy protection.")
+NOTHING_CHANGED = "Nothing has been changed."
+# The end of a refusal's first line, which is all the window shows of it (the
+# folder tile wraps it in at most 4 lines: tests/test_refusal_fit.py).
+NEEDS_ENGLISH_EXE = "The remaster needs the unprotected English v1.1 exe."
+# A localised folder that does have the English v1.1 exe: asking for that exe
+# again would read as a contradiction, so it says what is missing instead.
+LOCALISED_SCRIPTS = (f"Its {EXE_NAME} is identical to the supported English "
+                     "v1.1 one, but localised menu scripts are not supported: "
+                     "the remaster supports the English game only.")
+# The US release (per OpenBeach's sources) has its own exe and text.
+US_EXE_NAME = "SpringBreak.exe"
+# Where a copy the remaster cannot take can still be played (owner,
+# 2026-12-08). OpenBeach is an engine remake that reads every retail edition's
+# data from the player's own disc and never runs the protected exe.
+OPENBEACH = ("Another way to play it: OpenBeach (https://openbeach.app), a free, "
+             "open-source remake of Beach Life with built-in mod support, plays "
+             "every retail edition from your own disc or .iso.")
+
 V10_MESSAGES = [
-    "This looks like Beach Life v1.0, the original release. The remaster needs v1.1.",
-    "Install the official 1.1 patch for your edition (UK, European or Polish) first, "
-    "then run this again: " + PATCH_11_URL,
-    "Some copies sold or shared later have a changed exe that the official patch cannot "
-    "update; those need a v1.1 copy of the game.",
-    "Nothing has been changed.",
+    "This looks like Beach Life v1.0, the original release. " + NEEDS_ENGLISH_EXE,
+    NEEDED_VERSION,
+    OPENBEACH,
+    NOTHING_CHANGED,
 ]
+
+
+def text_has_v11_key(game_dir, edition) -> bool | None:
+    """Does the edition's text file (every byte XOR 0xFF, UTF-16LE) hold the
+    v1.1 version-badge key? None when it cannot be read or decoded."""
+    try:
+        raw = (Path(game_dir) / "Data" / edition.text).read_bytes()
+        text = ble_diff.decode(raw).encode("latin-1").decode("utf-16-le")
+    except (OSError, UnicodeError):
+        return None
+    return VERSION_KEY in text
 
 
 def looks_like_v10(game_dir, edition) -> bool:
     """True when neither exe is the supported one and the edition's text file
-    (every byte XOR 0xFF, UTF-16LE) lacks the v1.1 version-badge key. False
-    when the text cannot be read or decoded."""
+    lacks the v1.1 version-badge key. False when the text cannot be read or
+    decoded."""
     game_dir = Path(game_dir)
     for name in (EXE_NAME, BACKUP_NAME, LEGACY_BACKUP_NAME):
         exe = game_dir / name
@@ -221,12 +255,35 @@ def looks_like_v10(game_dir, edition) -> bool:
                 return False
         except OSError:
             return False
-    try:
-        raw = (game_dir / "Data" / edition.text).read_bytes()
-        text = ble_diff.decode(raw).encode("latin-1").decode("utf-16-le")
-    except (OSError, UnicodeError):
-        return False
-    return VERSION_KEY not in text
+    return text_has_v11_key(game_dir, edition) is False
+
+
+def protected_exe(game_dir) -> Path | None:
+    """The first of the live exe and the backups that is SecuROM-wrapped."""
+    for name in (EXE_NAME, BACKUP_NAME, LEGACY_BACKUP_NAME):
+        exe = Path(game_dir) / name
+        if exe.is_file() and protection.file_is_securom(exe):
+            return exe
+    return None
+
+
+def _protected(game_dir, edition, exe: Path) -> Report:
+    """A copy whose exe (or backup) is copy-protected: never patchable."""
+    r = Report(State.UNKNOWN_BUILD, str(game_dir), str(exe), md5_of(exe),
+               exe.stat().st_size, edition=edition.name)
+    version = {True: ", version 1.1", False: ", version 1.0", None: ""}[
+        text_has_v11_key(game_dir, edition)]
+    r.messages = [
+        f"This is the {edition.name} edition of Beach Life{version}, and its "
+        f"{exe.name} is copy-protected (SecuROM). {NEEDS_ENGLISH_EXE}",
+        NEEDED_VERSION,
+    ]
+    # Proven for the European and Polish patches only; the UK patch on the
+    # first English disc is untested, so nothing is said about it.
+    if not edition.is_english:
+        r.messages.append(PATCH_KEEPS_PROTECTION)
+    r.messages += [OPENBEACH, NOTHING_CHANGED]
+    return r
 
 
 def _v10(game_dir, edition) -> Report:
@@ -253,15 +310,13 @@ def _unsupported_edition(game_dir, edition, evidence, problems) -> Report:
         f"Nothing has been changed.")
     r.messages.extend("  " + p for p in problems)
     if digest == PRISTINE_EXE_MD5:
-        r.messages.append(
-            f"Its {EXE_NAME} is identical to the supported one (md5 {digest}).")
+        r.messages.append(LOCALISED_SCRIPTS)
     else:
-        r.messages.append(
+        r.messages += [
             f"Its {EXE_NAME} also differs from the supported one "
-            f"(md5 {digest}, {size:,} bytes).")
-    r.messages.append(
-        f"Please open an issue at {ISSUES_URL} and include the lines above, "
-        f"so this edition can be supported.")
+            f"(md5 {digest}, {size:,} bytes).",
+            NEEDED_VERSION]
+    r.messages.append(OPENBEACH)
     return r
 
 
@@ -475,6 +530,12 @@ def check(game_dir, patch_dir=None) -> Report:
 
     if not game_dir.is_dir() or not exe.is_file():
         r = Report(State.NOT_A_GAME_FOLDER, str(game_dir))
+        if (game_dir / US_EXE_NAME).is_file():
+            r.messages = [
+                f"This is the US Virtual Resort: Spring Break release "
+                f"({US_EXE_NAME}). {NEEDS_ENGLISH_EXE}",
+                NEEDED_VERSION, OPENBEACH, NOTHING_CHANGED]
+            return r
         r.messages.append(
             f"No {EXE_NAME} in this folder. Choose the folder Beach Life is "
             f"installed in.")
@@ -495,6 +556,10 @@ def check(game_dir, patch_dir=None) -> Report:
             r.messages.append(
                 f"{evidence}, which selects the {edition.name} text.")
         return r
+
+    exe_wrapped = protected_exe(game_dir)
+    if exe_wrapped is not None:
+        return _protected(game_dir, edition, exe_wrapped)
 
     if looks_like_v10(game_dir, edition):
         return _v10(game_dir, edition)
@@ -592,6 +657,7 @@ def _classify_exe(game_dir) -> Report:
             f"that offset is only known to be valid on the supported build, "
             f"so treat it as a guess.")
     r.messages.append(
-        f"Only Beach Life v1.1 is supported (md5 {PRISTINE_EXE_MD5}, "
+        f"Only Beach Life version 1.1, English, is supported: the unprotected "
+        f"{EXE_NAME} of the later English CD (md5 {PRISTINE_EXE_MD5}, "
         f"{PRISTINE_EXE_SIZE:,} bytes).")
     return r

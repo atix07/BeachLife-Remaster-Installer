@@ -25,7 +25,7 @@ import shutil
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from installer import preflight
+from installer import editions, preflight, protection
 from installer.iscab import MAX_HEADER, Cabinet, CabError
 from installer.iso9660 import IsoError, IsoImage
 
@@ -48,18 +48,23 @@ _RENAME_DELAY = 0.5
 
 _NO_HEADER = "This is not a Beach Life disc (no data1.hdr on it)."
 _NOT_BEACH_LIFE = "This is not a Beach Life disc."
-_OTHER_DISC = ("This looks like a Beach Life disc, but not the English one "
-               "this version supports.")
+_FILES_DIFFER = ("This looks like the English v1.1 disc, but its files differ "
+                 "from the one the remaster knows.")
 _INCOMPLETE = "The disc is incomplete: {} is missing."
 _DAMAGED_EXE = ("The game exe on this disc did not read back correctly; "
                 "the disc or image may be damaged.")
-_OTHER_VERSION = [
-    "This disc holds another version of Beach Life (perhaps the original v1.0), "
-    "which the remaster does not support.",
-    "Install it with the disc's own setup, apply the official 1.1 patch ("
-    + preflight.PATCH_11_URL + "), then choose the installed game folder instead.",
-]
 _MAX_DIFFERENCES = 5
+
+# Another Beach Life disc is described rather than just refused. The 2002
+# setup was built in a "UK" and a "EURO" layout; the European disc adds one
+# `Ess_<Language>` group per language. Its header records the unwrapped v1.0
+# August 2002 build, while the disc holds that exe SecuROM-wrapped.
+V10_EXE_MD5 = "685d45994b9784cdb2a2d6ac99f40949"
+# The end of a refused disc's first line, which is all the disc tile shows of
+# it (3 lines: tests/test_refusal_fit.py); the rest goes to Details.
+NEEDS_ENGLISH_CD = "The remaster needs the English v1.1 CD."
+LAYOUTS = (("EURO Comp", "the European Beach Life disc"),
+           ("UK Comp", "a UK Beach Life disc"))
 
 
 class DiscError(Exception):
@@ -274,6 +279,63 @@ def _differences(found, manifest):
     return lines[:_MAX_DIFFERENCES]
 
 
+def _header_exe(cab, name=EXE):
+    """The header's entry for exe `name` in any game group, or None."""
+    return next((f for g, members in cab.groups.items() if not g.startswith("<")
+                 for f in members
+                 if not f.placeholder and f.name.lower() == name.lower()), None)
+
+
+def _language_order(name):
+    """The game's own order (editions.EDITIONS); unknown names last, A-Z."""
+    order = [e.name for e in editions.EDITIONS]
+    return (order.index(name), "") if name in order else (len(order), name)
+
+
+def _exe_head(source, cab, f):
+    """The exe's first bytes as the disc holds it; b"" when unreadable."""
+    try:
+        if not f.compressed:
+            return source.read(f.path, 0, protection.HEAD_BYTES)
+        head = b""
+        for piece in _pieces(source, cab, f):
+            head += piece
+            if len(head) >= protection.HEAD_BYTES:
+                break
+        return head[:protection.HEAD_BYTES]
+    except (IsoError, CabError, OSError, KeyError):
+        return b""
+
+
+def describe(source, cab, manifest):
+    """Why a Beach Life disc that is not the manifest's cannot be installed:
+    its edition, languages, version and copy protection, in one first line
+    that stands alone (the window shows only that line)."""
+    name = next((text for group, text in LAYOUTS if group in cab.groups),
+                "a Beach Life disc")
+    if _header_exe(cab, preflight.US_EXE_NAME) is not None:
+        name = "the US Virtual Resort: Spring Break disc"
+    langs = sorted((g[len("Ess_"):] for g in cab.groups if g.startswith("Ess_")),
+                   key=_language_order)
+    exe = _header_exe(cab)
+    version = ""
+    if exe is not None and exe.md5.lower() == V10_EXE_MD5:
+        version = ", version 1.0"
+    elif exe is not None and exe.md5.lower() == manifest.exe_md5.lower():
+        version = ", version 1.1"
+    wrapped = exe is not None and protection.is_securom(_exe_head(source, cab, exe))
+    first = (f"This is {name}{version}"
+             + (", copy-protected (SecuROM)" if wrapped else "")
+             + ". " + NEEDS_ENGLISH_CD)
+    out = [first]
+    if langs:
+        out.append(f"Its languages: {', '.join(langs)}.")
+    out.append(preflight.NEEDED_VERSION)
+    if wrapped and version == ", version 1.0":
+        out.append(preflight.PATCH_KEEPS_PROTECTION)
+    return out + [preflight.OPENBEACH]
+
+
 def _recognise(source, manifest):
     try:
         cab = _header(source)
@@ -281,13 +343,18 @@ def _recognise(source, manifest):
         return DiscReport(False, [_NO_HEADER])
     except CabError:
         return DiscReport(False, [_NOT_BEACH_LIFE])
-    if not any(g in cab.groups for g in GAME_GROUPS):
+    if not any(g in cab.groups for g in GAME_GROUPS + tuple(g for g, _ in LAYOUTS)):
         return DiscReport(False, [_NOT_BEACH_LIFE])
+    header_exe = _header_exe(cab)
+    if (header_exe is None and not any(g in cab.groups for g in GAME_GROUPS)
+            and _header_exe(cab, preflight.US_EXE_NAME) is None):
+        # only a group name shared with other Eidos discs, and no game exe
+        return DiscReport(False, [_NOT_BEACH_LIFE])
+    if header_exe is None or header_exe.md5.lower() != manifest.exe_md5.lower():
+        return DiscReport(False, describe(source, cab, manifest))
     found, entries = _game(cab)
-    if found.exe_md5 and found.exe_md5.lower() != manifest.exe_md5.lower():
-        return DiscReport(False, list(_OTHER_VERSION))
     if (found.files, found.dirs) != (manifest.files, manifest.dirs):
-        return DiscReport(False, [_OTHER_DISC] + _differences(found, manifest))
+        return DiscReport(False, [_FILES_DIFFER] + _differences(found, manifest))
     for path, _, _ in found.files:
         f = entries[path]
         if f.compressed:
@@ -304,7 +371,7 @@ def _recognise(source, manifest):
             return DiscReport(False, [_INCOMPLETE.format(f"data{volume}.cab")])
     exe = next((f for p, f in entries.items() if p.lower() == EXE.lower()), None)
     if exe is None:
-        return DiscReport(False, list(_OTHER_VERSION))
+        return DiscReport(False, describe(source, cab, manifest))
     h = hashlib.md5()
     for piece in _pieces(source, cab, exe):
         h.update(piece)

@@ -373,8 +373,10 @@ def check_disc(disc_path, target_dir, payload_dir) -> View:
         with disc.open_source(disc_path) as source:
             report = disc.recognise(source, known)
         if not report.ok:
+            # the tile shows the first line; the rest goes to Details
             return _refused(report.messages[0] if report.messages
-                            else "This is not the Beach Life disc.")
+                            else "This is not the Beach Life disc.",
+                            log=list(report.messages[1:]))
         gb = round(disc.space_needed(known) / 1e9, 1)
     except disc.DiscError as exc:
         return _refused(str(exc))

@@ -286,8 +286,10 @@ class TilesMixin:
             self.disc_target = str(platforms.current().default_game_dir())
         disc, target = self.disc_path, self.disc_target
         payload = cli.default_payload_dir()
+        # a disc is checked once per choice, so its lines are logged
         self._check("disc",
-                    lambda: launcher_state.check_disc(disc, target, payload))
+                    lambda: launcher_state.check_disc(disc, target, payload),
+                    log=True)
         self._show_state()
 
     def browse_drive(self):

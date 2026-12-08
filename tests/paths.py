@@ -39,3 +39,13 @@ DISC_IMAGE = Path(os.environ.get("BEACHLIFE_ISO", GAME_ROOT / "Beachlife.iso"))
 def have_disc() -> bool:
     """The player's own Beach Life disc image, for the disc-install tests."""
     return DISC_IMAGE.is_file()
+
+
+EURO_DISC_IMAGE = Path(os.environ.get("BEACHLIFE_EURO_ISO",
+                                      GAME_ROOT / "Beachlife_PL.iso"))
+
+
+def have_euro_disc() -> bool:
+    """A European (multi-language, SecuROM) v1.0 disc image, for the refusal
+    tests. Optional: the remaster never installs from it."""
+    return EURO_DISC_IMAGE.is_file()
