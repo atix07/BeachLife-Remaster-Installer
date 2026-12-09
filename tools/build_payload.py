@@ -18,6 +18,8 @@ Run from the installer root (the folder this repo's `.git` lives in):
     wrapper/        ddraw.dll and DDrawCompat's ISC licence
     config/         both .ini files
     render/         BeachLifeRender.dll and its ini (refused when stale)
+    loader/         the loader (ijl15.dll), the four patch files, and their
+                    records LOADER.json and PATCH.json (refused when stale)
     launcher/       the launcher's art and its font (assets/launcher, whole)
 
 Everything comes from `assets/` and `installer/data/`, both committed, so
@@ -50,6 +52,7 @@ BLE_SRC = os.path.join("installer", "data", "ble")
 LICENCE_SRC = os.path.join("installer", "data", "wrapper", "LICENSE.txt")
 DISC_SRC = os.path.join("installer", "data", "disc", "english.json")
 WINE_SRC = os.path.join("installer", "data", "wine.json")
+PATCHES_SRC = os.path.join("installer", "data", "patches.json")
 
 ASSETS = "assets"
 SCREEN_SRC = os.path.join(ASSETS, "screens")
@@ -59,6 +62,14 @@ WRAPPER_DLL = os.path.join(ASSETS, "ddraw.dll")
 
 RENDER_SRC = os.path.join(ASSETS, "render")
 RENDER_FILES = ["BeachLifeRender.dll", "BeachLifeRender.ini"]
+
+# The runtime loader (tools/build_render_dll.py --loader, recorded in
+# LOADER.json) and the patch files (tools/build_patch_file.py), one per
+# cursors / controls combination, recorded in PATCH.json.
+LOADER_SRC = os.path.join(ASSETS, "loader")
+LOADER_FILES = ["ijl15.dll", "LOADER.json"] \
+    + [f"BeachLifeRemaster-c{c}k{k}.blp" for c in (0, 1) for k in (0, 1)] \
+    + ["PATCH.json"]
 
 FONT_SRC = os.path.join(ASSETS, "fonts")
 # Free stand-ins for the Windows fonts the font tools read from
@@ -191,11 +202,36 @@ def require_fresh_render():
         sys.path.insert(0, os.path.join(ROOT, "tools"))
     import build_render_dll
     if build_render_dll.check() != 0:
-        die("assets/render is stale: run python tools/build_render_dll.py")
+        die("assets/render or the loader in assets/loader is stale: run "
+            "python tools/build_render_dll.py (--loader for the loader)")
+
+
+def require_fresh_loader():
+    """Refuse to bundle assets/loader when either of its records is stale:
+    LOADER.json (ijl15.dll against native/loader, as build_render_dll.py
+    --check sees it) or PATCH.json (the patch files against the patcher, its
+    arguments and the format, build_patch_file.py --check). Hashes only."""
+    if os.path.join(ROOT, "tools") not in sys.path:
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import build_patch_file
+    import build_render_dll
+    stale = build_render_dll._stale(
+        build_render_dll.LOADER_JSON,
+        build_render_dll.LOADER_ASSETS / build_render_dll.LOADER_NAME,
+        build_render_dll.loader_sources_sha256(), "native/loader")
+    for msg in stale:
+        print(f"stale: {msg}", file=sys.stderr)
+    if stale:
+        die("assets/loader/ijl15.dll is stale: run python "
+            "tools/build_render_dll.py --loader")
+    if build_patch_file.check() != 0:
+        die("assets/loader is stale: run python tools/build_patch_file.py "
+            "(needs the pristine exe)")
 
 
 def required_scripts():
-    """Every tool installer/steps.py names, so the payload cannot lose one.
+    """Every tool installer/steps.py names, so the payload cannot lose one:
+    the tools its steps run, and the one the loader step imports.
 
     Reads `Step.tool`; it does not run anything. An earlier version executed
     every step with exceptions swallowed, which was fine for the tool calls
@@ -208,7 +244,7 @@ def required_scripts():
     from installer import steps
 
     return {step.tool for step in steps.build(".", PAYLOAD, steps.Options())
-            if step.tool}
+            if step.tool} | {steps.SEA_TOOL}
 
 
 def check_cross_imports(shipped):
@@ -251,8 +287,10 @@ def main():
     if not os.path.isdir(BLE_SRC) or not os.listdir(BLE_SRC):
         die(f"{BLE_SRC} is empty -- run tools/make_ble_diffs.py first")
 
-    missing = [p for p in (SCREEN_SRC, ISLAND_SRC, CONFIG_SRC, WRAPPER_DLL,
-                           LICENCE_SRC, RENDER_SRC, DISC_SRC) if not os.path.exists(p)]
+    missing = [p for p in (os.path.join(BLE_SRC, "localised"),
+                           SCREEN_SRC, ISLAND_SRC, CONFIG_SRC, WRAPPER_DLL,
+                           LICENCE_SRC, RENDER_SRC, DISC_SRC, PATCHES_SRC)
+               if not os.path.exists(p)]
     missing += [os.path.join(ISLAND_SRC, n) for n in ISLAND_ART
                 if not os.path.isfile(os.path.join(ISLAND_SRC, n))]
     missing += [os.path.join(CONFIG_SRC, n) for n in CONFIG_FILES
@@ -264,9 +302,12 @@ def main():
                 if not os.path.isfile(os.path.join(RENDER_SRC, n))]
     missing += [os.path.join(LAUNCHER_SRC, n) for n in LAUNCHER_FILES
                 if not os.path.isfile(os.path.join(LAUNCHER_SRC, n))]
+    missing += [os.path.join(LOADER_SRC, n) for n in LOADER_FILES
+                if not os.path.isfile(os.path.join(LOADER_SRC, n))]
     if missing:
         die("missing inputs:\n  " + "\n  ".join(missing))
     require_fresh_render()
+    require_fresh_loader()
 
     if a.check:
         print("all inputs present")
@@ -280,13 +321,20 @@ def main():
     n = copy_tree_files(BLE_SRC, os.path.join(PAYLOAD, "ble"), ".diff")
     shutil.copy2(os.path.join(BLE_SRC, "index.json"),
                  os.path.join(PAYLOAD, "ble", "index.json"))
-    print(f"  ble       {n} patches")
+    # The real localised menus' own patches (editions.py, make_ble_diffs.py).
+    k = copy_tree_files(os.path.join(BLE_SRC, "localised"),
+                        os.path.join(PAYLOAD, "ble", "localised"), ".diff")
+    print(f"  ble       {n} patches, {k} localised")
 
     os.makedirs(os.path.join(PAYLOAD, "disc"), exist_ok=True)
     shutil.copy2(DISC_SRC, os.path.join(PAYLOAD, "disc", "english.json"))
     print("  disc      english.json")
     shutil.copy2(WINE_SRC, os.path.join(PAYLOAD, "wine.json"))
     print("  wine      wine.json")
+    # names, sizes, md5s and sources of the official 1.1 patches; never the
+    # patches themselves
+    shutil.copy2(PATCHES_SRC, os.path.join(PAYLOAD, "patches.json"))
+    print("  patches   patches.json")
 
     n = copy_tree_files(SCRIPTS_SRC, os.path.join(PAYLOAD, "scripts"),
                         ".py", SKIP_SCRIPTS)
@@ -323,6 +371,12 @@ def main():
         shutil.copy2(os.path.join(RENDER_SRC, name),
                      os.path.join(PAYLOAD, "render", name))
     print(f"  render    {len(RENDER_FILES)} files")
+
+    os.makedirs(os.path.join(PAYLOAD, "loader"), exist_ok=True)
+    for name in LOADER_FILES:
+        shutil.copy2(os.path.join(LOADER_SRC, name),
+                     os.path.join(PAYLOAD, "loader", name))
+    print(f"  loader    {len(LOADER_FILES)} files")
 
     n = copy_fonts(PAYLOAD)
     print(f"  fonts     {n} stand-ins + licences")

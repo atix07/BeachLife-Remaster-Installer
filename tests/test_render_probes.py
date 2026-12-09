@@ -331,3 +331,15 @@ def test_sample_args_without_a_thread(monkeypatch, capsys):
     assert S.main_thread(None, {}) is None
     assert S.cmd_args(argparse.Namespace(seconds=0), None, 1234) == 1
     assert "no thread" in capsys.readouterr().out
+
+
+def test_probe_base_reads_the_loaders_block_address():
+    import probe_hud_state as P
+    mem = {0x0060BFF8: struct.pack("<I", 1), 0x0060BFFC: struct.pack("<I", 0x02A30000)}
+    assert P.probe_base(lambda va, n: mem[va][:n]) == 0x02A30000
+
+
+def test_probe_base_of_an_older_on_disk_build():
+    import probe_hud_state as P
+    mem = {0x0060BFF8: bytes(4), 0x0060BFFC: struct.pack("<I", 0x02A30000)}
+    assert P.probe_base(lambda va, n: mem[va][:n]) == 0x0060E000

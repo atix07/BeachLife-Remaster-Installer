@@ -122,6 +122,26 @@ def test_restore_puts_the_exe_back_from_the_pristine_copy(tmp_path):
     assert (game / "BeachLife.exe").read_bytes() == b"exe"
 
 
+def test_restore_says_nothing_of_an_exe_that_is_already_the_original(
+        tmp_path, monkeypatch):
+    """A loader install never changes BeachLife.exe and keeps no pristine
+    copy: Uninstall must not report one missing when the exe is the
+    original. A changed exe with no copy is still reported."""
+    import hashlib
+    from installer import preflight
+    game = make_game(tmp_path)
+    monkeypatch.setattr(preflight, "PRISTINE_EXE_MD5",
+                        hashlib.md5(b"exe").hexdigest())
+    backup.create(game, log=quiet)
+    logged = []
+    backup.restore(game, log=logged.append)
+    assert not any("pristine exe" in m for m in logged), logged
+    (game / "BeachLife.exe").write_bytes(b"PATCHED EXE")
+    logged.clear()
+    backup.restore(game, log=logged.append)
+    assert any("no pristine exe found" in m for m in logged), logged
+
+
 def test_restore_accepts_the_legacy_backup_name(tmp_path):
     game = make_game(tmp_path)
     (game / "BeachLife-old.exe").write_bytes(b"exe")
@@ -296,6 +316,211 @@ def test_backup_is_quiet_on_a_pristine_folder(tmp_path):
     assert messages == []
 
 
+# --- the loader's files ------------------------------------------------------
+
+LOADER_NAMES = ("ijl15.dll", "ijl15_game.dll", "BeachLifeRemaster.blp",
+                "BeachLifeRemaster.log")
+
+
+def _index(game):
+    return json.loads((backup.backup_root(game) / backup.INDEX_NAME)
+                      .read_text(encoding="utf-8"))
+
+
+def _old_index(game):
+    """A backup made by 1.2 to 1.4: its index lists none of the loader's four
+    names, and it holds no copy of ijl15.dll."""
+    index = _index(game)
+    for key in ("present", "absent"):
+        index[key] = [r for r in index[key] if r not in LOADER_NAMES]
+    (backup.backup_root(game) / backup.INDEX_NAME).write_text(
+        json.dumps(index, indent=2), encoding="utf-8")
+    (backup.backup_root(game) / "ijl15.dll").unlink(missing_ok=True)
+
+
+def test_the_loader_names_are_backed_up():
+    for name in LOADER_NAMES:
+        assert name in backup.BACKED_UP
+    # the game's library is in every stock folder: never "absent in stock"
+    assert "ijl15.dll" not in backup.ABSENT_IN_STOCK
+    for name in LOADER_NAMES[1:]:
+        assert name in backup.ABSENT_IN_STOCK
+
+
+def test_a_new_backup_keeps_the_library_and_uninstall_puts_it_back(tmp_path):
+    game = make_game(tmp_path)
+    (game / "ijl15.dll").write_bytes(b"library")
+    before = snapshot(game)
+    backup.create(game, log=quiet)
+    assert "ijl15.dll" in _index(game)["present"]
+    # what the loader step does
+    (game / "ijl15.dll").rename(game / "ijl15_game.dll")
+    (game / "ijl15.dll").write_bytes(b"loader")
+    (game / "BeachLifeRemaster.blp").write_bytes(b"patch file")
+    (game / "BeachLifeRemaster.log").write_bytes(b"log")
+    backup.restore(game, log=quiet)
+    assert snapshot(game) == before
+
+
+def test_extend_records_what_an_old_index_does_not_list(tmp_path):
+    game = make_game(tmp_path)
+    (game / "ijl15.dll").write_bytes(b"library")
+    backup.create(game, log=quiet)
+    _old_index(game)
+    listed = _index(game)
+    logged = []
+    backup.extend(game, logged.append)
+    index = _index(game)
+    assert "ijl15.dll" in index["present"]
+    assert (backup.backup_root(game) / "ijl15.dll").read_bytes() == b"library"
+    for name in LOADER_NAMES[1:]:
+        assert name in index["absent"]
+    # what was listed stays as it was
+    for key in ("present", "absent"):
+        assert index[key][:len(listed[key])] == listed[key]
+    assert any("ijl15.dll" in m for m in logged)
+
+
+def test_extend_leaves_listed_paths_alone(tmp_path):
+    game = make_game(tmp_path)
+    (game / "ijl15.dll").write_bytes(b"library")
+    backup.create(game, log=quiet)
+    index_file = backup.backup_root(game) / backup.INDEX_NAME
+    first = index_file.read_bytes()
+    (game / "ijl15.dll").write_bytes(b"loader")   # listed: never re-captured
+    backup.extend(game, quiet)
+    assert index_file.read_bytes() == first
+    assert (backup.backup_root(game) / "ijl15.dll").read_bytes() == b"library"
+
+
+def test_extend_without_a_backup_raises(tmp_path):
+    game = make_game(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        backup.extend(game, quiet)
+
+
+def test_restore_after_extend_puts_the_library_back(tmp_path):
+    """The migration of a 1.4 install (Review Focus 2): restore, extend, the
+    loader step, then Uninstall."""
+    game = make_game(tmp_path)
+    (game / "ijl15.dll").write_bytes(b"library")
+    backup.create(game, log=quiet)
+    _old_index(game)
+    backup.restore(game, log=quiet)
+    backup.extend(game, quiet)
+    (game / "ijl15.dll").rename(game / "ijl15_game.dll")
+    (game / "ijl15.dll").write_bytes(b"loader")
+    (game / "BeachLifeRemaster.blp").write_bytes(b"patch file")
+    (game / "BeachLifeRemaster.log").write_bytes(b"log")
+    backup.restore(game, log=quiet)
+    assert (game / "ijl15.dll").read_bytes() == b"library"
+    for name in LOADER_NAMES[1:]:
+        assert not (game / name).exists(), name
+
+
+def test_an_old_index_never_deletes_the_renamed_library(tmp_path):
+    """A loader put in beside a 1.4 backup without extending its index (by
+    hand, or a tool): ijl15_game.dll is then the only copy of the game's
+    library, so restore moves it back to ijl15.dll instead of removing it."""
+    game = make_game(tmp_path)
+    (game / "ijl15.dll").write_bytes(b"library")
+    backup.create(game, log=quiet)
+    _old_index(game)
+    (game / "ijl15.dll").rename(game / "ijl15_game.dll")
+    (game / "ijl15.dll").write_bytes(b"loader")
+    (game / "BeachLifeRemaster.blp").write_bytes(b"patch file")
+    logged = []
+    backup.restore(game, log=logged.append)
+    assert (game / "ijl15.dll").read_bytes() == b"library"
+    assert not (game / "ijl15_game.dll").exists()
+    assert not (game / "BeachLifeRemaster.blp").exists()
+
+
+# A stand-in loader: any build of it imports the renamed library by name.
+LOADER = b"MZ a loader importing IJL15_GAME.DLL"
+
+
+def _loader_in_place(game, library: bytes | None = b"library"):
+    """A folder that already runs the loader, with no backup index (its
+    .remaster deleted, or the loader put in by a tool)."""
+    if library is not None:
+        (game / "ijl15_game.dll").write_bytes(library)
+    (game / "ijl15.dll").write_bytes(LOADER)
+    (game / "BeachLifeRemaster.blp").write_bytes(b"patch file")
+    (game / "BeachLifeRemaster.log").write_bytes(b"log")
+
+
+def test_a_loader_is_recognised_by_the_library_it_imports():
+    assert backup.is_a_loader(LOADER)
+    assert not backup.is_a_loader(b"MZ the game's own ijl15.dll")
+
+
+def test_create_over_a_loader_backs_up_the_library_not_the_loader(tmp_path):
+    """Uninstall must take the remaster out, not put the loader back."""
+    game = make_game(tmp_path)
+    _loader_in_place(game)
+    backup.create(game, log=quiet)
+    index = _index(game)
+    assert "ijl15.dll" in index["present"]
+    assert (backup.backup_root(game) / "ijl15.dll").read_bytes() == b"library"
+    for name in LOADER_NAMES[1:]:
+        assert name in index["absent"] and name not in index["present"]
+        assert not (backup.backup_root(game) / name).exists()
+    backup.restore(game, log=quiet)
+    assert (game / "ijl15.dll").read_bytes() == b"library"
+    for name in LOADER_NAMES[1:]:
+        assert not (game / name).exists(), name
+
+
+def test_create_refuses_a_loader_whose_library_is_gone(tmp_path):
+    """Nothing to back up as the original: FileNotFoundError, as the module
+    raises for a missing backup, and nothing written."""
+    game = make_game(tmp_path)
+    _loader_in_place(game, library=None)
+    before = snapshot(game)
+    with pytest.raises(FileNotFoundError, match="ijl15_game.dll"):
+        backup.create(game, log=quiet)
+    assert not (game / ".remaster").exists()
+    assert snapshot(game) == before
+
+
+def test_create_never_captures_the_loaders_own_files(tmp_path):
+    """Left over beside the game's own library, they are still not stock."""
+    game = make_game(tmp_path)
+    (game / "ijl15.dll").write_bytes(b"library")
+    (game / "BeachLifeRemaster.blp").write_bytes(b"left over")
+    backup.create(game, log=quiet)
+    assert "BeachLifeRemaster.blp" in _index(game)["absent"]
+    backup.restore(game, log=quiet)
+    assert not (game / "BeachLifeRemaster.blp").exists()
+    assert (game / "ijl15.dll").read_bytes() == b"library"
+
+
+def test_extend_never_captures_a_loader_as_the_library(tmp_path):
+    game = make_game(tmp_path)
+    (game / "ijl15.dll").write_bytes(b"library")
+    backup.create(game, log=quiet)
+    _old_index(game)
+    _loader_in_place(game)
+    backup.extend(game, quiet)
+    assert (backup.backup_root(game) / "ijl15.dll").read_bytes() == b"library"
+    for name in LOADER_NAMES[1:]:
+        assert name in _index(game)["absent"]
+
+
+def test_extend_refuses_a_loader_whose_library_is_gone(tmp_path):
+    game = make_game(tmp_path)
+    (game / "ijl15.dll").write_bytes(b"library")
+    backup.create(game, log=quiet)
+    _old_index(game)
+    first = (backup.backup_root(game) / backup.INDEX_NAME).read_bytes()
+    _loader_in_place(game, library=None)
+    with pytest.raises(FileNotFoundError, match="ijl15_game.dll"):
+        backup.extend(game, quiet)
+    assert (backup.backup_root(game) / backup.INDEX_NAME).read_bytes() == first
+    assert not (backup.backup_root(game) / "ijl15.dll").exists()
+
+
 def test_restore_removes_the_toolchain_working_folder(tmp_path):
     """blsprite.py --import puts 467 MB in modding/backup/Sprites/.
 
@@ -313,3 +538,74 @@ def test_restore_removes_the_toolchain_working_folder(tmp_path):
     backup.restore(game, log=quiet)
     assert not (game / "modding").exists(), (
         "the working folder must go with the uninstall")
+
+
+# --- language files the player adds after an install ------------------------
+# The install modifies a language's files (its text, its menu, Polish's HUD
+# script, win screen and fonts) but never creates them. One that the backup
+# does not hold but the folder does was put there by the player after the
+# install: restore adopts it as found instead of deleting it, so a reinstall
+# patches it and an uninstall gives it back. Files the install creates (the
+# HUD tiers, the generated fonts, the loader's) are still removed.
+
+ADDED = {
+    "Data/text_polish.ble": b"polish text",
+    "Data/Script/GUI/MainMenu_pol.ble": b"polish menu",
+    "Data/Script/GUI/GUI_Polish.ble": b"polish hud",
+    "Data/Script/GUI/gamewon_pol.ble": b"polish win",
+    "Data/Fonts/PhotoPol16.tiff": b"polish photo font",
+    "Data/Fonts/GuiFontPol8TexCoord.dat": b"polish coords",
+}
+
+
+def add_language_files(game):
+    for rel, data in ADDED.items():
+        (game / rel).parent.mkdir(parents=True, exist_ok=True)
+        (game / rel).write_bytes(data)
+
+
+def test_restore_adopts_language_files_added_after_the_install(tmp_path):
+    game = make_game(tmp_path)
+    backup.create(game, log=quiet)
+    install_like_changes(game)
+    add_language_files(game)
+
+    backup.restore(game, log=quiet)
+    for rel, data in ADDED.items():
+        assert (game / rel).read_bytes() == data, rel
+        assert (backup.backup_root(game) / rel).read_bytes() == data, rel
+    index = _index(game)
+    assert "Data/text_polish.ble" in index["present"]
+    assert "Data/text_polish.ble" not in index["absent"]
+
+
+def test_an_adopted_file_comes_back_as_found_after_the_reinstall_patched_it(
+        tmp_path):
+    game = make_game(tmp_path)
+    backup.create(game, log=quiet)
+    add_language_files(game)
+    backup.restore(game, log=quiet)            # the reinstall's restore
+    for rel in ADDED:                           # ...and its patching
+        (game / rel).write_bytes(b"REMASTERED")
+
+    backup.restore(game, log=quiet)            # Uninstall
+    for rel, data in ADDED.items():
+        assert (game / rel).read_bytes() == data, rel
+
+
+def test_restore_still_removes_files_the_install_creates(tmp_path):
+    game = make_game(tmp_path)
+    backup.create(game, log=quiet)
+    gui = game / "Data" / "Script" / "GUI"
+    created = [gui / "GUI_Polish15.ble", gui / "GUI_Polish20.ble",
+               gui / "GUI15.ble", game / "Data" / "Fonts" / "FeFontPol16.tiff",
+               game / "Data" / "Fonts" / "PhotoPol16x15.tiff",
+               game / "BeachLifeRemaster.blp"]
+    for path in created:
+        path.write_bytes(b"made by the install")
+
+    backup.restore(game, log=quiet)
+    for path in created:
+        assert not path.exists(), path.name
+    assert not (backup.backup_root(game) / "Data" / "Script" / "GUI"
+                / "GUI_Polish15.ble").exists()

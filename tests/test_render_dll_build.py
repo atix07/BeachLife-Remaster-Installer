@@ -1,5 +1,6 @@
 """The committed BeachLifeRender.dll: current with its sources, and shaped as
 the game expects. Needs no compiler."""
+import shutil
 import subprocess
 import sys
 
@@ -82,6 +83,70 @@ def test_build_flags_are_part_of_the_hash(monkeypatch):
     monkeypatch.undo()
     monkeypatch.setattr(tool, "DLL_LINK_FLAGS", tool.DLL_LINK_FLAGS[:-1])
     assert tool.sources_sha256() != before
+
+
+def _load_tool():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("build_render_dll", TOOL)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
+def test_check_covers_the_loader(tmp_path, monkeypatch):
+    """check() also holds assets/loader/ijl15.dll to LOADER.json: it fails
+    when a file of native/loader changes, or one of the loader's switches."""
+    tool = _load_tool()
+    copy = tmp_path / "loader"
+    shutil.copytree(tool.LOADER_NATIVE, copy)
+    monkeypatch.setattr(tool, "LOADER_NATIVE", copy)
+    assert tool.check() == 0
+    src = copy / "loader.c"
+    src.write_bytes(src.read_bytes() + b"\n/* changed */\n")
+    assert tool.check() == 1
+    monkeypatch.undo()
+    assert tool.check() == 0
+    monkeypatch.setattr(tool, "LOADER_CL_FLAGS", tool.LOADER_CL_FLAGS + ("/Od",))
+    assert tool.check() == 1
+
+
+def test_check_fails_on_a_changed_loader_dll(tmp_path, monkeypatch):
+    tool = _load_tool()
+    assets = tmp_path / "loader"
+    shutil.copytree(tool.LOADER_ASSETS, assets)
+    monkeypatch.setattr(tool, "LOADER_ASSETS", assets)
+    monkeypatch.setattr(tool, "LOADER_JSON", assets / "LOADER.json")
+    assert tool.check() == 0
+    dll = assets / "ijl15.dll"
+    dll.write_bytes(dll.read_bytes() + b"\0")
+    assert tool.check() == 1
+
+
+def test_an_observe_build_into_the_assets_is_refused(monkeypatch):
+    """The observe build (exports without the status test) never goes into
+    assets/loader: build_loader refuses before any compiler runs."""
+    tool = _load_tool()
+
+    def no_compiler(*args, **kwargs):
+        raise AssertionError("the compiler ran")
+    monkeypatch.setattr(tool, "_vc", no_compiler)
+    with pytest.raises(ValueError):
+        tool.build_loader(tool.LOADER_ASSETS, observe=True)
+    with pytest.raises(ValueError):
+        tool.build_loader(tool.LOADER_ASSETS / "." , observe=True)
+    # nor does the test build whose hook cannot be armed
+    with pytest.raises(ValueError):
+        tool.build_loader(tool.LOADER_ASSETS, unhookable=True)
+
+
+def test_check_help_names_both_asset_folders(capsys):
+    tool = _load_tool()
+    with pytest.raises(SystemExit):
+        tool.main(["--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    check = out[out.index("--check exit"):]        # the option's help, not the usage
+    check = check[:check.index(" --", 1)]          # up to the next option
+    assert "assets/render" in check and "assets/loader" in check, check
 
 
 def test_dll_has_no_mmx_code():

@@ -77,21 +77,18 @@ def test_the_wine_target_logs_nothing_when_there_was_nothing(tmp_path):
     assert lines == []
 
 
-def test_both_targets_patch_the_exe_with_the_same_arguments(tmp_path,
-                                                            monkeypatch):
-    import installer.runner as runner_mod
+def test_both_targets_install_the_same_loader_steps(tmp_path):
+    """Wine needs no override for the loader: it loads a DLL it does not
+    provide itself from the game folder. Both targets start alike."""
     seen = {}
     for target in ("windows", "wine"):
-        recorded = []
-        monkeypatch.setattr(runner_mod, "run_tool",
-                            lambda s, argv, *a, **k: recorded.append((s, argv)))
         sub = tmp_path / target
         sub.mkdir()
         _, _, plan = plan_for(sub, target=target)
-        plan[0].run()
-        assert recorded[0][0] == "patch_beachlife.py"
-        seen[target] = recorded[0]
-    assert seen["windows"] == seen["wine"]
+        seen[target] = [s.label for s in plan[:2]]
+    assert seen["windows"] == seen["wine"] == [
+        "Putting the original game executable back",
+        "Installing the remaster loader"]
 
 
 def test_the_windows_target_is_unchanged(tmp_path):

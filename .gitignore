@@ -38,6 +38,11 @@ BLSprite.dat
 BLSprite.hdr
 Mss32.dll
 ijl15.dll
+# ...except the remaster's own runtime loader, built from native/loader and
+# recorded in LOADER.json (never the player's JPEG library)
+!/assets/loader/ijl15.dll
+# the player's JPEG library under the name the loader install gives it
+ijl15_game.dll
 *.ble
 *.pis
 *.uni

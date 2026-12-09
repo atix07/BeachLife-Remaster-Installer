@@ -5,13 +5,14 @@ decision lives here, each caller keeps its own wording.
 Every `Blocked.detail` is one plain player-facing sentence with no command-line
 flags, because the window shows it.
 """
+import hashlib
 import os
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from installer import manifest, platforms
+from installer import backup, manifest, platforms
 
 MIN_SCREEN = (1920, 1080)
 PLAY_CHECK_SECONDS = 5           # how long to wait to see the game stay up
@@ -21,7 +22,8 @@ LOG_TAIL_LINES = 20
 @dataclass
 class Blocked:
     code: str   # "not-remastered" | "windows-copy" | "no-display" | "no-wine"
-    #             | "small-screen" | "running"
+    #             | "small-screen" | "running" | "loader-missing"
+    #             | "language-not-remastered"
     detail: str
 
 
@@ -123,6 +125,60 @@ def _windows_copy(game_dir, made) -> bool:
         return False
 
 
+LOADER_MISSING = ("The remaster's loader files are missing or were replaced; "
+                  "an antivirus may have removed them. Use Repair in Game "
+                  "files.")
+
+
+def _loader_damaged(game_dir, made) -> bool:
+    """A loader install (the manifest names the loader's hash) whose files are
+    not all as the install left them. The original ijl15.dll put back under
+    its own name hashes differently, so the game would start unpatched."""
+    if not made.loader:
+        return False
+    try:
+        have = hashlib.sha256(
+            (game_dir / backup.GAME_LIBRARY).read_bytes()).hexdigest()
+    except OSError:
+        return True
+    return (have != made.loader.lower()
+            or not (game_dir / backup.RENAMED_LIBRARY).is_file()
+            or not (game_dir / backup.PATCH_FILE).is_file())
+
+
+LANGUAGE_NOT_REMASTERED = ("BeachLife.ini sets {language}, which this "
+                           "remaster does not cover. Choose a language in "
+                           "Options.")
+
+
+def _unremastered_language(plat, game_dir, made):
+    """What the live INI sets (an edition name, or the raw `Language=7`) when
+    that is a language the install did not remaster, else None. No
+    `Language=` at all is the game's own default: not blocked."""
+    from installer import editions, preflight
+    try:
+        live = plat.live_ini(game_dir)[0]
+    except OSError:
+        return None
+    text = preflight.ini_language_text(live)
+    if text is None:
+        return None
+    # An old manifest (v2.0 before languages) holds the one language.
+    names = made.languages or [made.edition or "English"]
+    wanted = {n.lower() for n in names}
+    # As the game reads it: atoi, and an out-of-range value (or none, or not
+    # a number: 0) takes the text switch's default branch, English.
+    index = preflight._atoi(text)
+    if 0 <= index < len(editions.EDITIONS) and (
+            text.lstrip("+-")[:1].isdigit()):
+        name = editions.EDITIONS[index].name
+        shown = name
+    else:
+        name = editions.ENGLISH.name
+        shown = f"Language={text}"
+    return None if name.lower() in wanted else shown
+
+
 def check(game_dir, wine_probe=None, screen=_ASK):
     """Blocked (and why), or Ready (and how to start). `wine_probe`: a
     callable returning `(Wine | None, code)` that replaces `find_wine` (the
@@ -138,6 +194,12 @@ def check(game_dir, wine_probe=None, screen=_ASK):
     plat = platforms.current()
     if plat.game_running(game_dir):
         return Blocked("running", "Beach Life is already running.")
+    if _loader_damaged(game_dir, made):
+        return Blocked("loader-missing", LOADER_MISSING)
+    shown = _unremastered_language(plat, game_dir, made)
+    if shown:
+        return Blocked("language-not-remastered",
+                       LANGUAGE_NOT_REMASTERED.format(language=shown))
     if plat.NAME != "linux":
         return Ready(game_dir, None, None)
 

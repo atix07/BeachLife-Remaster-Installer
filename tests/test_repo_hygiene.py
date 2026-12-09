@@ -45,6 +45,7 @@ FORBIDDEN_NAMES = [
     "blsprite.hdr",
     "mss32.dll",
     "ijl15.dll",
+    "ijl15_game.dll",
     "autorun.exe",
     "sp.bin",
     "text_uk.ble",
@@ -59,7 +60,21 @@ FORBIDDEN_SUFFIXES = [".exe", ".dat", ".hdr", ".tiff", ".sav", ".bin",
 # `.ble` is denied above, but the patches are `.diff` and the crash fixture
 # is not here at all -- so nothing legitimate needs an exception.
 
+# The one exception, by exact path: the remaster's runtime loader is built
+# from native/loader and installed AS `ijl15.dll`, in place of the player's
+# JPEG library. It is our code, recorded in assets/loader/LOADER.json
+# (test_the_loader_is_our_build holds it to that). In the repo it is
+# `assets/loader/ijl15.dll`; in the payload, `loader/ijl15.dll`.
+OUR_LOADER = frozenset({"assets/loader/ijl15.dll"})
+OUR_LOADER_IN_PAYLOAD = frozenset({"loader/ijl15.dll"})
+GAME_IJL15_MD5 = "1aa06c81a0621e277e755b965b5e4b5f"
+
 MUST_BE_IGNORED = [
+    "ijl15.dll",
+    "assets/ijl15.dll",
+    "assets/loader/sub/ijl15.dll",
+    "ijl15_game.dll",
+    "assets/loader/ijl15_game.dll",
     "payload/anything",
     "dist/BeachLifeRemaster.exe",
     "build/whatever",
@@ -84,6 +99,7 @@ MUST_NOT_BE_IGNORED = [
     "assets/islands/scenarioscreen_lit.png",
     "assets/config/BeachLife.ini",
     "assets/ddraw.dll",
+    "assets/loader/ijl15.dll",
 ]
 
 
@@ -101,11 +117,13 @@ def tracked_files():
     return out.stdout.splitlines()
 
 
-def violations(paths):
+def violations(paths, allowed=OUR_LOADER):
     bad = []
     for path in paths:
         low = path.lower()
         name = low.rsplit("/", 1)[-1]
+        if low in allowed:
+            continue
         if any(low.startswith(p) for p in FORBIDDEN_PREFIXES):
             bad.append(path)
         elif name in FORBIDDEN_NAMES:
@@ -124,6 +142,8 @@ def test_violations_detects_known_bad_paths():
         "assets/BLSprite.hdr",
         "installer/data/ble/MainMenu.ble",
         "some/nested/text_uk.ble",
+        "ijl15_game.dll",
+        "assets/loader/ijl15_game.dll",
     ]
     assert violations(samples) == samples
 
@@ -137,9 +157,34 @@ def test_violations_passes_what_we_do_ship():
         "assets/islands/scenarioscreen_lit.png",
         "assets/config/DDrawCompat-BeachLife.ini",
         "assets/ddraw.dll",
+        "assets/loader/ijl15.dll",
         "README.md",
     ]
     assert violations(ours) == []
+
+
+def test_the_loader_exception_is_exact():
+    """Only the loader's own two paths: the name anywhere else is still the
+    game's library."""
+    samples = ["ijl15.dll", "assets/ijl15.dll", "assets/loader/x/ijl15.dll",
+               "loader/ijl15.dll", "payload/loader/ijl15.dll"]
+    assert violations(samples) == samples
+    assert violations(["loader/ijl15.dll", "ijl15.dll"],
+                      OUR_LOADER_IN_PAYLOAD) == ["ijl15.dll"]
+
+
+def test_the_loader_is_our_build():
+    """assets/loader/ijl15.dll is the build LOADER.json records, and not the
+    player's JPEG library."""
+    import hashlib
+    import json
+    dll = ROOT / "assets" / "loader" / "ijl15.dll"
+    if not dll.is_file():
+        pytest.skip("no assets/loader/ijl15.dll")
+    data = dll.read_bytes()
+    assert hashlib.md5(data).hexdigest() != GAME_IJL15_MD5
+    rec = json.loads((ROOT / "assets" / "loader" / "LOADER.json").read_text("ascii"))
+    assert hashlib.sha256(data).hexdigest() == rec["dll_sha256"]
 
 
 def test_no_game_content_tracked():
@@ -172,9 +217,20 @@ def test_the_payload_carries_no_game_content():
     names = [str(p.relative_to(payload)).replace("\\", "/")
              for p in payload.rglob("*") if p.is_file()]
     assert names, "the payload is empty"
-    assert not violations(names), (
-        "the payload contains game content:\n  "
-        + "\n  ".join(violations(names)))
+    # payload/loader/ijl15.dll is the remaster's loader, by that exact path.
+    bad = violations(names, OUR_LOADER_IN_PAYLOAD)
+    assert not bad, "the payload contains game content:\n  " + "\n  ".join(bad)
+
+
+def test_the_payload_loader_is_our_build():
+    """payload/loader/ijl15.dll is the committed loader, not the game's."""
+    import hashlib
+    dll = ROOT / "payload" / "loader" / "ijl15.dll"
+    if not dll.is_file():
+        pytest.skip("no payload/loader/ijl15.dll -- run tools/build_payload.py")
+    data = dll.read_bytes()
+    assert hashlib.md5(data).hexdigest() != GAME_IJL15_MD5
+    assert data == (ROOT / "assets" / "loader" / "ijl15.dll").read_bytes()
 
 
 def test_building_the_payload_leaves_nothing_behind():

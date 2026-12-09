@@ -1,8 +1,15 @@
 """A small read-only ISO 9660 reader (with Joliet), standard library only.
 
 Used to pull files out of the player's own disc image without mounting it.
-Names are listed with forward slashes in the disc's own case; lookups ignore
+Names are given with forward slashes in the disc's own case; lookups ignore
 case and accept either slash.
+
+A path is resolved one folder at a time from the root, as `disc.FolderSource`
+does: the root's records are read when the image is opened, and a folder's
+records only when a lookup passes through it. A folder no lookup names is
+never read, so whatever lies in it (damaged records, names that differ only
+in case, deep nesting) cannot fail the image. Only `names()` walks every
+folder; the launcher never calls it.
 """
 SECTOR = 2048
 _MAX_DEPTH = 64             # ISO 9660 allows 8 levels of folders
@@ -16,17 +23,13 @@ class IsoError(Exception):
     pass
 
 
-def _norm(name):
-    return name.replace("\\", "/").strip("/").lower()
-
-
 class IsoImage:
     def __init__(self, path):
         self._f = open(path, "rb")
         try:
             # seek / tell, not fstat: a block device (/dev/sr0) has size 0 there
             self._size = self._f.seek(0, 2)
-            self._files = {}   # normalised name -> (display name, extent, length)
+            self._listings = {}   # folder extent -> its records (_listing)
             self._load()
         except BaseException:
             self._f.close()
@@ -62,23 +65,24 @@ class IsoImage:
         chosen = joliet or primary
         if chosen is None:
             raise IsoError(_NOT_ISO)
-        self._walk(chosen[156:190], "", joliet is not None, set(), 0)
+        self._joliet = joliet is not None
+        root = chosen[156:190]
+        self._root = (int.from_bytes(root[2:6], "little"),
+                      int.from_bytes(root[10:14], "little"))
+        self._listing(self._root, "/")          # the root is always read
 
-    def _walk(self, rec, prefix, joliet, seen, depth):
-        extent = int.from_bytes(rec[2:6], "little")
-        length = int.from_bytes(rec[10:14], "little")
-        where = prefix or "/"
-        if depth > _MAX_DEPTH:
-            raise IsoError(f"{where}: damaged directory tree (folders nested "
-                           f"more than {_MAX_DEPTH} deep)")
-        if extent in seen:
-            raise IsoError(f"{where}: damaged directory tree (a folder contains itself)")
-        seen.add(extent)
+    def _listing(self, folder, where):
+        """The records of one folder, `(extent, length)`, read once:
+        {lower-case name: [(name, extent, length, is_folder), ...]}."""
+        if folder in self._listings:
+            return self._listings[folder]
+        extent, length = folder
         if extent * SECTOR + length > self._size:
             raise IsoError(f"{where}: the directory runs past the end of the image")
         if length > _MAX_DIR:
             raise IsoError(f"{where}: damaged directory (it claims {length} bytes)")
         data = self._at(extent * SECTOR, length)
+        out = {}
         pos = 0
         while pos < len(data):
             n = data[pos]
@@ -93,28 +97,85 @@ class IsoImage:
             if raw in (b"\x00", b"\x01"):
                 continue
             try:
-                name = raw.decode("utf-16-be" if joliet else "latin-1")
+                name = raw.decode("utf-16-be" if self._joliet else "latin-1")
             except UnicodeDecodeError:
                 raise IsoError(f"{where}: damaged directory record") from None
             if name.endswith(";1"):
                 name = name[:-2]
-            full = prefix + name
-            if r[25] & 2:
-                self._walk(r, full + "/", joliet, seen, depth + 1)
-            else:
-                if _norm(full) in self._files:
-                    raise IsoError(f"{full}: the image lists this name twice")
-                self._files[_norm(full)] = (
-                    full, int.from_bytes(r[2:6], "little"), int.from_bytes(r[10:14], "little"))
+            out.setdefault(name.lower(), []).append(
+                (name, int.from_bytes(r[2:6], "little"),
+                 int.from_bytes(r[10:14], "little"), bool(r[25] & 2)))
+        self._listings[folder] = out
+        return out
+
+    def _pick(self, listing, part, where):
+        """The record `part` names in a folder's listing: the one in that
+        case, else the only one in any case. KeyError when absent."""
+        found = listing.get(part.lower(), ())
+        exact = [e for e in found if e[0] == part]
+        if len(exact) == 1:
+            return exact[0]
+        if len(found) == 1:
+            return found[0]
+        if found:
+            raise IsoError(f"{where}{part}: the image lists this name twice")
+        raise KeyError(part)
 
     def _entry(self, name):
+        """(path in the disc's case, extent, length) of a file, resolved one
+        folder at a time; only the folders on its path are read."""
+        parts = [p for p in name.replace("\\", "/").split("/") if p]
+        if not parts:
+            raise KeyError(name)
+        if len(parts) - 1 > _MAX_DEPTH:
+            raise IsoError(f"{name}: damaged directory tree (folders nested "
+                           f"more than {_MAX_DEPTH} deep)")
+        folder, where, path = self._root, "/", []
+        ancestors = {self._root[0]}
         try:
-            return self._files[_norm(name)]
+            for i, part in enumerate(parts):
+                shown, extent, length, is_folder = self._pick(
+                    self._listing(folder, where), part, "" if where == "/" else where)
+                path.append(shown)
+                last = i == len(parts) - 1
+                if last:
+                    if is_folder:
+                        raise KeyError(name)
+                    return "/".join(path), extent, length
+                if not is_folder:
+                    raise KeyError(name)
+                if extent in ancestors:
+                    raise IsoError(f"{'/'.join(path)}/: damaged directory tree "
+                                   "(a folder contains itself)")
+                ancestors.add(extent)
+                folder, where = (extent, length), "/".join(path) + "/"
         except KeyError:
             raise KeyError(name) from None
 
     def names(self):
-        return [v[0] for v in self._files.values()]
+        """Every file on the image, walking every folder (tests and tools
+        only: an install names its files and never lists the disc)."""
+        out, seen = [], set()
+
+        def walk(folder, prefix, depth):
+            where = prefix or "/"
+            if depth > _MAX_DEPTH:
+                raise IsoError(f"{where}: damaged directory tree (folders nested "
+                               f"more than {_MAX_DEPTH} deep)")
+            if folder[0] in seen:
+                raise IsoError(f"{where}: damaged directory tree (a folder contains itself)")
+            seen.add(folder[0])
+            for entries in self._listing(folder, where).values():
+                if len(entries) > 1:
+                    raise IsoError(f"{prefix}{entries[0][0]}: the image lists this name twice")
+                for name, extent, length, is_folder in entries:
+                    if is_folder:
+                        walk((extent, length), prefix + name + "/", depth + 1)
+                    else:
+                        out.append(prefix + name)
+
+        walk(self._root, "", 0)
+        return out
 
     def size(self, name):
         return self._entry(name)[2]

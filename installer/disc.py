@@ -4,18 +4,43 @@ A disc is read through a "source": an ISO 9660 image (`IsoImage`) or a folder
 or drive holding the disc's files (`FolderSource`). Both list names, give a
 file's size and read a piece of it, with lookups that ignore case.
 
-The game is the files of six InstallShield file groups (`GAME_GROUPS`) in the
-disc's `data1.hdr`. A compressed entry is expanded from `data<volume>.cab`; an
-uncompressed one lies loose on the disc at its own path; a placeholder in a
-sub-folder stands for an empty folder the 2002 setup created.
+The game is the files of InstallShield file groups in the disc's `data1.hdr`.
+The 2002 setup was built in two layouts (`UK`, `EURO`): the same shared
+groups, the layout's own `<UK|EURO> Comp` / `Uncomp` groups, and one
+`Ess_<Language>` group per language, holding that language's
+`BeachLife.ini` (`Language=N`) and web links. The English disc has only
+`Ess_English`; the European disc, one pressing for five countries, has five,
+and the player chooses one. A compressed entry is expanded from
+`data<volume>.cab`; an uncompressed one lies loose on the disc at the path
+the header names; a placeholder in a sub-folder stands for an empty folder
+the 2002 setup created.
 
-`recognise` decides whether a disc is the one a manifest describes, without
-writing anything. `unpack` writes the game into `<target>.partial` beside the
-target, checking every file against the manifest as it goes, and renames it
-to the target only when everything is right. On any failure the partial
-folder is deleted. If another program holds a file in it open so that it
-cannot be deleted completely, what is left keeps the marker file, and the
-next unpack into the same target removes it.
+Only the cabinet is read: its header, its volumes, and the loose files the
+chosen groups name (the exe, its DLLs, the readmes). Never another
+language's group, or anything else on the disc beside the cabinets; an
+image's folders are read only on the path to such a file (`IsoImage`). The
+autorun (`NOT_THE_GAME`) is left out of a disc taken by its header; the
+English v1.1 disc's exact file list (`english.json`) keeps it, as every
+disc install has since 1.3.
+
+`recognise` decides whether a disc can be installed, without writing
+anything. The English v1.1 disc is the one `payload/disc/english.json`
+describes, file for file. Another disc of a known layout is taken by its
+header, every file checked against the header's own size and md5; the one
+exception is a SecuROM-wrapped loose exe, whose header entry records the
+unwrapped build: it is taken as the disc holds it (the official patch's
+prescan and the loader check it later). A v1.0 disc is taken only when the
+official patch the launcher uses updates its exe (`preflight.v10_patch`, by
+the exe's bytes as the disc holds them); any other v1.0 disc, the first
+English disc among them, is refused here, before anything is unpacked. The
+US release and unknown layouts are refused (`describe`).
+
+`unpack` writes the game, in the chosen language, into `<target>.partial`
+beside the target, checking every file as it goes, and renames it to the
+target only when everything is right. On any failure the partial folder is
+deleted. If another program holds a file in it open so that it cannot be
+deleted completely, what is left keeps the marker file, and the next unpack
+into the same target removes it.
 """
 import dataclasses
 import hashlib
@@ -54,17 +79,47 @@ _INCOMPLETE = "The disc is incomplete: {} is missing."
 _DAMAGED_EXE = ("The game exe on this disc did not read back correctly; "
                 "the disc or image may be damaged.")
 _MAX_DIFFERENCES = 5
+_NOT_A_LANGUAGE = "{} is not one of this disc's languages ({})."
 
-# Another Beach Life disc is described rather than just refused. The 2002
-# setup was built in a "UK" and a "EURO" layout; the European disc adds one
-# `Ess_<Language>` group per language. Its header records the unwrapped v1.0
-# August 2002 build, while the disc holds that exe SecuROM-wrapped.
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Layout:
+    """One of the 2002 setup's two disc layouts: its game groups and, per
+    edition name, that language's `Ess_` group."""
+    name: str                  # "uk" or "euro"
+    groups: tuple              # the game, in every language
+    language_groups: dict      # edition name -> "Ess_<Language>"
+    title: str                 # what the player is told the disc is
+
+    @property
+    def marker(self):
+        """The group only this layout has."""
+        return self.groups[2]
+
+
+_SHARED = ("BeachLife Comp Ess", "Blanks")
+UK = Layout("uk", _SHARED + ("UK Comp", "BeachLife Uncomp Esss", "UK Uncomp"),
+            {"English": "Ess_English"}, "Beach Life, UK disc")
+EURO = Layout("euro", _SHARED + ("EURO Comp", "BeachLife Uncomp Esss", "EURO Uncomp"),
+              {e.name: f"Ess_{e.name}" for e in editions.EDITIONS
+               if not e.is_english}, "Beach Life, European disc")
+LAYOUTS = (UK, EURO)
+# Named by the layout's loose group, but the disc's own start menu, not the
+# game: left out of a disc taken by its header (never read, never installed).
+# The English v1.1 disc's exact file list (english.json) keeps them, as every
+# disc install has since 1.3.
+NOT_THE_GAME = ("autorun.inf", "autorun.exe")
+
+# Every layout's header records the unwrapped v1.0 August 2002 build; the
+# European disc holds that exe SecuROM-wrapped.
 V10_EXE_MD5 = "685d45994b9784cdb2a2d6ac99f40949"
-# The end of a refused disc's first line, which is all the disc tile shows of
-# it (3 lines: tests/test_refusal_fit.py); the rest goes to Details.
-NEEDS_ENGLISH_CD = "The remaster needs the English v1.1 CD."
-LAYOUTS = (("EURO Comp", "the European Beach Life disc"),
-           ("UK Comp", "a UK Beach Life disc"))
+# A refused disc's first line is all the disc tile shows of it (3 lines:
+# tests/test_refusal_fit.py); the rest goes to Details.
+US_DISC = ("This is the US Virtual Resort: Spring Break disc. Its game is "
+           f"{preflight.US_EXE_NAME}, a different program the remaster does "
+           "not fit.")
+_UNKNOWN_LAYOUT = "in a layout the launcher cannot unpack"
+_NO_EXE = f"but its file list has no {EXE}"
 
 
 class DiscError(Exception):
@@ -225,8 +280,24 @@ def layout(source):
 
 @dataclasses.dataclass
 class DiscReport:
+    """`recognise`'s verdict. When `ok`, the first message is the disc's
+    title and the rest are notices for Details (its languages, the v1.0
+    update, the copy protection); when not, the first says why, standing
+    alone (the window shows only that line)."""
     ok: bool
     messages: list
+    layout: Layout | None = None
+    version: str = ""              # "1.0", "1.1", or "" when not known
+    languages: list = dataclasses.field(default_factory=list)   # EDITIONS order
+    protected: bool = False        # the exe is SecuROM-wrapped: an advisory
+    # What an unpack writes, per language: the files and the empty folders.
+    files: dict = dataclasses.field(default_factory=dict)       # name -> Manifest
+    # The header's groups each language's unpack takes.
+    groups: dict = dataclasses.field(default_factory=dict)      # name -> tuple
+
+    @property
+    def title(self):
+        return self.messages[0] if self.ok and self.messages else ""
 
 
 class _VolumeReader:
@@ -253,14 +324,16 @@ class _VolumeReader:
         return self._buf[i:i + length]
 
 
-def _pieces(source, cab, f):
-    """The file's bytes in pieces: expanded from its cabinet, or copied."""
+def _pieces(source, cab, f, size=None):
+    """The file's bytes in pieces: expanded from its cabinet, or copied
+    (`size` bytes of a loose file: the header's size unless given)."""
     if f.compressed:
         yield from cab.expand(f, _VolumeReader(source, f))
         return
+    size = f.size if size is None else size
     pos = 0
-    while pos < f.size:
-        n = min(_PIECE, f.size - pos)
+    while pos < size:
+        n = min(_PIECE, size - pos)
         data = source.read(f.path, pos, n)
         if len(data) != n:
             raise OSError(f"{f.path}: the disc ends before the file does")
@@ -307,33 +380,178 @@ def _exe_head(source, cab, f):
         return b""
 
 
-def describe(source, cab, manifest):
-    """Why a Beach Life disc that is not the manifest's cannot be installed:
-    its edition, languages, version and copy protection, in one first line
-    that stands alone (the window shows only that line)."""
-    name = next((text for group, text in LAYOUTS if group in cab.groups),
-                "a Beach Life disc")
-    if _header_exe(cab, preflight.US_EXE_NAME) is not None:
-        name = "the US Virtual Resort: Spring Break disc"
+_DISC_NAMES = {"uk": "a UK Beach Life disc", "euro": "the European Beach Life disc"}
+_VERSION_TEXT = {"1.0": ", version 1.0", "1.1": ", version 1.1"}
+
+
+def _version(md5):
+    """The build the header's exe entry records: "1.0", "1.1" or ""."""
+    md5 = md5.lower()
+    if md5 == V10_EXE_MD5:
+        return "1.0"
+    if md5 == preflight.PRISTINE_EXE_MD5:
+        return "1.1"
+    return ""
+
+
+def _layout_of(cab):
+    return next((lay for lay in LAYOUTS if lay.marker in cab.groups), None)
+
+
+def _languages(cab, lay):
+    """The layout's languages this disc holds, in the game's order. A layout
+    of one language (the UK's) holds it whatever its groups are called."""
+    if len(lay.language_groups) == 1:
+        return list(lay.language_groups)
+    return sorted((name for name, group in lay.language_groups.items()
+                   if group in cab.groups), key=_language_order)
+
+
+def _selection(cab, groups):
+    """The groups' files, {path: CabFile} (a later group wins a path both
+    name), and their empty folders. The autorun is not the game's."""
+    entries, dirs = {}, set()
+    for group in groups:
+        for f in cab.groups.get(group, ()):
+            if f.placeholder:
+                if f.directory:
+                    dirs.add(f.directory)
+            elif f.path.lower() not in NOT_THE_GAME:
+                entries[f.path] = f
+    return entries, tuple(sorted(dirs))
+
+
+def describe(source, cab):
+    """Why a Beach Life disc cannot be installed: what it is (its edition,
+    version and copy protection) and why not, in one first line that stands
+    alone (the window shows only that line); then its languages, and where
+    it can be played instead."""
+    exe = _header_exe(cab)
+    if exe is None and _header_exe(cab, preflight.US_EXE_NAME) is not None:
+        return [US_DISC, preflight.OPENBEACH]
+    lay = _layout_of(cab)
+    name = _DISC_NAMES[lay.name] if lay is not None else "a Beach Life disc"
+    version = _VERSION_TEXT.get(_version(exe.md5), "") if exe is not None else ""
+    wrapped = exe is not None and protection.is_securom(_exe_head(source, cab, exe))
+    why = (_UNKNOWN_LAYOUT if lay is None else _NO_EXE if exe is None
+           else "but it holds none of the game's languages")
+    out = [f"This is {name}{version}"
+           + (", copy-protected (SecuROM)" if wrapped else "") + f", {why}."]
     langs = sorted((g[len("Ess_"):] for g in cab.groups if g.startswith("Ess_")),
                    key=_language_order)
-    exe = _header_exe(cab)
-    version = ""
-    if exe is not None and exe.md5.lower() == V10_EXE_MD5:
-        version = ", version 1.0"
-    elif exe is not None and exe.md5.lower() == manifest.exe_md5.lower():
-        version = ", version 1.1"
-    wrapped = exe is not None and protection.is_securom(_exe_head(source, cab, exe))
-    first = (f"This is {name}{version}"
-             + (", copy-protected (SecuROM)" if wrapped else "")
-             + ". " + NEEDS_ENGLISH_CD)
-    out = [first]
     if langs:
         out.append(f"Its languages: {', '.join(langs)}.")
-    out.append(preflight.NEEDED_VERSION)
-    if wrapped and version == ", version 1.0":
-        out.append(preflight.PATCH_KEEPS_PROTECTION)
     return out + [preflight.OPENBEACH]
+
+
+def _not_covered(lay, languages):
+    """Why a v1.0 disc whose exe the official patch the launcher uses does
+    not update is refused: one first line for the disc tile, then Details."""
+    out = [f"This is {_DISC_NAMES[lay.name]}, version 1.0, a pressing the "
+           f"remaster does not cover."]
+    if len(languages) > 1:
+        out.append(f"Its languages: {', '.join(languages)}.")
+    return out + [preflight.V10_OTHER_BUILDS, preflight.OPENBEACH]
+
+
+def _missing(source, entries, sizes):
+    """The first file of `entries` the disc lacks (a loose file not there at
+    its size, or a cabinet volume), else None. `sizes` overrides a loose
+    file's header size."""
+    for path, f in entries.items():
+        if f.compressed:
+            continue
+        try:
+            if source.size(path) != sizes.get(path, f.size):
+                return path
+        except KeyError:
+            return path
+    for volume in sorted({f.volume for f in entries.values() if f.compressed}):
+        try:
+            source.size(f"data{volume}.cab")
+        except KeyError:
+            return f"data{volume}.cab"
+    return None
+
+
+def _recognise_known(source, cab, manifest):
+    """The English v1.1 disc: exactly the manifest's files."""
+    found, entries = _game(cab)
+    if (found.files, found.dirs) != (manifest.files, manifest.dirs):
+        return DiscReport(False, [_FILES_DIFFER] + _differences(found, manifest))
+    missing = _missing(source, entries, {})
+    if missing is not None:
+        return DiscReport(False, [_INCOMPLETE.format(missing)])
+    exe = next((f for p, f in entries.items() if p.lower() == EXE.lower()), None)
+    if exe is None:
+        return DiscReport(False, describe(source, cab))
+    h = hashlib.md5()
+    for piece in _pieces(source, cab, exe):
+        h.update(piece)
+    if h.hexdigest() != manifest.exe_md5.lower():
+        # the header names the right exe (checked above); its bytes are not it
+        return DiscReport(False, [_DAMAGED_EXE])
+    return DiscReport(True, [manifest.title], layout=UK, version="1.1",
+                      languages=["English"], files={"English": manifest},
+                      groups={"English": GAME_GROUPS})
+
+
+def _recognise_by_header(source, cab, lay):
+    """A disc of a known layout: every language's files, by the header."""
+    languages = _languages(cab, lay)
+    base, _ = _selection(cab, lay.groups)
+    exe = next((f for p, f in base.items() if p.lower() == EXE.lower()), None)
+    if exe is None or not languages:
+        return DiscReport(False, describe(source, cab))
+    # The exe as the disc holds it. A loose exe may be SecuROM-wrapped, the
+    # header recording the unwrapped build: it is taken as it is.
+    try:
+        size = exe.size if exe.compressed else source.size(exe.path)
+    except KeyError:
+        return DiscReport(False, [_INCOMPLETE.format(exe.path)])
+    h, pieces = hashlib.md5(), []
+    for piece in _pieces(source, cab, exe, size):
+        h.update(piece)
+        pieces.append(piece)
+    data = b"".join(pieces)                       # about 2 MB
+    n, digest = len(data), h.hexdigest()
+    protected = protection.is_securom(data[:protection.HEAD_BYTES])
+    if (n, digest) != (exe.size, exe.md5.lower()) and (
+            exe.compressed or not protected or n != size):
+        return DiscReport(False, [_DAMAGED_EXE])
+    version = _version(exe.md5)
+    # A v1.0 disc is installed only when the official patch the launcher
+    # uses updates its exe; any other is refused now, before an unpack.
+    if version == "1.0" and not all(
+            preflight.v10_patch(data, editions.by_name(language), lay.name)
+            for language in languages):
+        return DiscReport(False, _not_covered(lay, languages))
+
+    files, groups = {}, {}
+    for language in languages:
+        group = lay.language_groups[language]
+        chosen = lay.groups + ((group,) if group in cab.groups else ())
+        entries, dirs = _selection(cab, chosen)
+        missing = _missing(source, entries, {exe.path: size})
+        if missing is not None:
+            return DiscReport(False, [_INCOMPLETE.format(missing)])
+        listed = [(p, size, digest) if f is exe else (p, f.size, f.md5.lower())
+                  for p, f in entries.items()]
+        files[language] = Manifest(
+            title=f"{lay.title} ({language})", exe_md5=digest,
+            files=tuple(sorted(listed, key=lambda t: t[0].lower())), dirs=dirs)
+        groups[language] = chosen
+
+    messages = [lay.title + _VERSION_TEXT.get(version, "")]
+    if len(languages) > 1:
+        messages.append(f"Its languages: {', '.join(languages)}.")
+    if version == "1.0":
+        messages.append(preflight.V10_NOTICE)
+    if protected:
+        messages.append(preflight.PROTECTED_ADVISORY)
+    return DiscReport(True, messages, layout=lay, version=version,
+                      languages=languages, protected=protected, files=files,
+                      groups=groups)
 
 
 def _recognise(source, manifest):
@@ -343,51 +561,73 @@ def _recognise(source, manifest):
         return DiscReport(False, [_NO_HEADER])
     except CabError:
         return DiscReport(False, [_NOT_BEACH_LIFE])
-    if not any(g in cab.groups for g in GAME_GROUPS + tuple(g for g, _ in LAYOUTS)):
+    if not any(g in cab.groups
+               for g in GAME_GROUPS + tuple(lay.marker for lay in LAYOUTS)):
         return DiscReport(False, [_NOT_BEACH_LIFE])
     header_exe = _header_exe(cab)
     if (header_exe is None and not any(g in cab.groups for g in GAME_GROUPS)
             and _header_exe(cab, preflight.US_EXE_NAME) is None):
         # only a group name shared with other Eidos discs, and no game exe
         return DiscReport(False, [_NOT_BEACH_LIFE])
-    if header_exe is None or header_exe.md5.lower() != manifest.exe_md5.lower():
-        return DiscReport(False, describe(source, cab, manifest))
-    found, entries = _game(cab)
-    if (found.files, found.dirs) != (manifest.files, manifest.dirs):
-        return DiscReport(False, [_FILES_DIFFER] + _differences(found, manifest))
-    for path, _, _ in found.files:
-        f = entries[path]
-        if f.compressed:
-            continue
-        try:
-            if source.size(path) != f.size:
-                return DiscReport(False, [_INCOMPLETE.format(path)])
-        except KeyError:
-            return DiscReport(False, [_INCOMPLETE.format(path)])
-    for volume in sorted({f.volume for f in entries.values() if f.compressed}):
-        try:
-            source.size(f"data{volume}.cab")
-        except KeyError:
-            return DiscReport(False, [_INCOMPLETE.format(f"data{volume}.cab")])
-    exe = next((f for p, f in entries.items() if p.lower() == EXE.lower()), None)
-    if exe is None:
-        return DiscReport(False, describe(source, cab, manifest))
-    h = hashlib.md5()
-    for piece in _pieces(source, cab, exe):
-        h.update(piece)
-    if h.hexdigest() != manifest.exe_md5.lower():
-        # the header names the right exe (checked above); its bytes are not it
-        return DiscReport(False, [_DAMAGED_EXE])
-    return DiscReport(True, [manifest.title])
+    lay = _layout_of(cab)
+    if header_exe is None or lay is None:
+        return DiscReport(False, describe(source, cab))
+    if (manifest is not None and lay is UK
+            and header_exe.md5.lower() == manifest.exe_md5.lower()):
+        return _recognise_known(source, cab, manifest)
+    return _recognise_by_header(source, cab, lay)
 
 
-def recognise(source, manifest):
-    """Is this the disc `manifest` describes? Reads only; never raises for a
-    bad disc. The first message says why not, or is the manifest's title."""
+def recognise(source, manifest=None):
+    """Can this disc be installed, and in which languages? Reads only; never
+    raises for a bad disc. `manifest` is the English v1.1 disc's
+    (`payload/disc/english.json`): that disc must match it file for file.
+    When the report is not `ok`, its first message says why."""
     try:
         return _recognise(source, manifest)
     except (IsoError, CabError, OSError, KeyError, DiscError) as e:
         return DiscReport(False, [f"The disc could not be read: {e}"])
+
+
+_LANGIDS = {0x09: "English", 0x0C: "French", 0x10: "Italian", 0x07: "German",
+            0x0A: "Spanish", 0x15: "Polish"}       # Windows primary language ids
+_LOCALES = {"en": "English", "fr": "French", "it": "Italian", "de": "German",
+            "es": "Spanish", "pl": "Polish"}
+
+
+def system_language():
+    """The edition named by the system's display language (Windows' UI
+    language; elsewhere the locale), or "" when it is none of the six."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            langid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            return _LANGIDS.get(langid & 0x3FF, "")
+        for key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+            value = os.environ.get(key, "")
+            if value:
+                code = value.split(".")[0].split("_")[0].split("@")[0].lower()
+                return _LOCALES.get(code, "")
+    except Exception:                                  # noqa: BLE001
+        pass
+    return ""
+
+
+def choose_language(report, language=""):
+    """The language an unpack of this disc installs: `language`, which must
+    be one of the disc's; or, when "", the system's language when the disc
+    has it, else the disc's first in the game's order. Raises DiscError."""
+    if language:
+        if language not in report.languages:
+            raise DiscError(_NOT_A_LANGUAGE.format(
+                language, ", ".join(report.languages) or "none"))
+        return language
+    if not report.languages:
+        raise DiscError("This disc holds none of the game's languages.")
+    mine = system_language()
+    if mine in report.languages:
+        return mine
+    return sorted(report.languages, key=_language_order)[0]
 
 
 def space_needed(manifest):
@@ -451,8 +691,10 @@ def _remove_empty(folders):
             break
 
 
-def unpack(source, target, manifest, log, progress):
-    """Write the game from `source` into `target`, verified, atomically.
+def unpack(source, target, report, language, log, progress):
+    """Write the game from `source` into `target`, verified, atomically: the
+    files `recognise` found (`report`) for `language` ("": `choose_language`'s
+    pick), each checked against its size and md5 as it is written.
 
     `progress(done_bytes, total_bytes)`. Raises `DiscError`; on any failure
     the partial folder is deleted (or, if a file in it is held open, left
@@ -460,9 +702,10 @@ def unpack(source, target, manifest, log, progress):
     was: an empty target is removed before writing and put back on failure.
     An exception raised from `progress` (a cancel) cleans up the same way.
     """
-    report = recognise(source, manifest)
     if not report.ok:
-        raise DiscError(report.messages[0])
+        raise DiscError(report.messages[0] if report.messages else _NOT_BEACH_LIFE)
+    language = choose_language(report, language)
+    manifest = report.files[language]
     target = Path(os.path.abspath(target))
     _refuse_target(target)
     for path in [p for p, _, _ in manifest.files] + list(manifest.dirs):
@@ -479,7 +722,9 @@ def unpack(source, target, manifest, log, progress):
         cab = _header(source)
     except (IsoError, CabError, OSError, KeyError) as e:
         raise DiscError(f"{HEADER}: {e}") from e
-    entries = _game(cab)[1]
+    # Only the chosen groups' entries: nothing else on the disc is read.
+    entries = {f.path: f for g in report.groups[language]
+               for f in cab.groups.get(g, ()) if not f.placeholder}
 
     partial = target.with_name(target.name + ".partial")
     made_parents = []       # folders above the target that this run creates
@@ -537,6 +782,8 @@ def unpack(source, target, manifest, log, progress):
     total = manifest.total_bytes
     current = str(partial)
     try:
+        if len(report.languages) > 1:
+            log(f"Language: {language}.")
         log(f"Unpacking {len(manifest.files)} files ({total / 1e6:.0f} MB) "
             f"from the disc...")
         done = 0
@@ -547,7 +794,7 @@ def unpack(source, target, manifest, log, progress):
             dest.parent.mkdir(parents=True, exist_ok=True)
             h, n, reported = hashlib.md5(), 0, 0
             with open(dest, "xb") as out:
-                for piece in _pieces(source, cab, entries[path]):
+                for piece in _pieces(source, cab, entries[path], size):
                     out.write(piece)
                     h.update(piece)
                     n += len(piece)

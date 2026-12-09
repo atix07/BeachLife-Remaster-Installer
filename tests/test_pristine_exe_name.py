@@ -2,8 +2,11 @@
 
 `BeachLife-old.exe` said "an old build". It is the opposite -- it is the
 untouched original that every patch is built FROM, and the one file in the
-folder that must never be edited. The installer will create it on the
-player's machine, so the name has to say what it is.
+folder that must never be edited. Remaster 1.2 to 1.4 made it on the
+player's machine and the development folder keeps it, so the name has to say
+what it is. A new install makes none: the remaster's loader patches the game
+in memory and `BeachLife.exe` itself stays the original, so the tools that
+read the original exe read `BeachLife.exe`.
 
 The legacy name survives in exactly one place: a trailing fallback entry, so
 folders that predate the rename still resolve.
@@ -37,9 +40,22 @@ def test_no_script_references_the_old_name_except_as_a_legacy_fallback():
     assert not offenders, "stale references to the old name:\n  " + "\n  ".join(offenders)
 
 
-def test_make_cursors_reads_the_backup():
+def test_make_cursors_reads_the_live_exe():
+    """A new install has no BeachLife-backup.exe; BeachLife.exe is the
+    original (step 1 puts it back over an older install's patched exe)."""
     text = (SCRIPTS / "make_cursors.py").read_text(encoding="utf-8")
-    assert f'EXE = "{BACKUP_NAME}"' in text
+    assert 'EXE = "BeachLife.exe"' in text
+
+
+def test_make_cursors_runs_in_a_folder_with_only_beachlife_exe(tmp_path):
+    """Run it for real: no BeachLife-backup.exe, so it must say it cannot
+    find a cursor resource in BeachLife.exe, not that the exe is missing."""
+    import subprocess, sys
+    (tmp_path / "BeachLife.exe").write_bytes(b"MZ not a real exe")
+    r = subprocess.run([sys.executable, str(SCRIPTS / "make_cursors.py")],
+                       cwd=tmp_path, capture_output=True, text=True)
+    assert "not found" not in r.stderr + r.stdout
+    assert "BeachLife-backup.exe" not in r.stderr + r.stdout
 
 
 def test_patcher_default_src():

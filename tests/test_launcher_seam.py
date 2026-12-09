@@ -8,6 +8,7 @@ write probe; a folder cannot be made unwritable the same way on every test
 runner) and the platform's `game_running` (the process list). Everything
 between them and the dock is the product's own code.
 """
+import hashlib
 import types
 
 import pytest
@@ -59,10 +60,15 @@ def remastered(w, version=None):
     w.payload = make_payload(w.tmp)
     assert runner.install(game, w.payload, steps.Options(), quiet,
                           lambda *a: None)
+    # the emptied plan puts no loader in: stand in the files the record names
+    (game / "ijl15.dll").write_bytes(b"loader")
+    (game / "ijl15_game.dll").write_bytes(b"jpeg")
+    (game / "BeachLifeRemaster.blp").write_bytes(b"patch")
+    made = manifest.read(game)
+    made.loader = hashlib.sha256(b"loader").hexdigest()
     if version is not None:
-        made = manifest.read(game)
         made.version = version
-        manifest.write(game, made)
+    manifest.write(game, made)
     return game
 
 
@@ -134,7 +140,11 @@ def test_a_failed_update_leaves_an_installable_original(world, monkeypatch):
                           quiet, lambda *a: None) is False
     v = ls.classify(game)
     assert (v.kind, v.title) == (ls.Kind.ORIGINAL, "Not remastered yet")
-    assert v.report.state is preflight.State.REINSTALL
+    # The rollback leaves the original exe and no manifest (and an install
+    # made with the loader keeps no BeachLife-backup.exe), so preflight sees
+    # an original game; the backup is still there and the next install
+    # restores from it first.
+    assert v.report.state is preflight.State.FRESH and v.report.ok
     assert ls.check_run("install", game) is None
 
 

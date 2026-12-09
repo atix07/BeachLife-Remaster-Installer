@@ -9,6 +9,9 @@ import pytest
 from installer import (disc, launch, launcher_state as ls, manifest,
                        preflight, steps)
 
+# The launcher's own version, read before the rig replaces it with "1.2".
+RELEASED = steps.REMASTER_VERSION
+
 
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
@@ -31,6 +34,7 @@ def rig(tmp_path, monkeypatch):
 
 
 def make(rig, version="1.2", **kw):
+    kw.setdefault("loader", "ab" * 32)      # a loader install, by default
     manifest.write(rig.game, manifest.Manifest(
         version=version, installed_at="now", source_md5="x",
         options={"resolution": "1920x1080"}, **kw))
@@ -52,6 +56,30 @@ def test_original(rig):
                         "click puts them back.")
     assert v.action == "install-remaster"
     assert v.report is rig.report
+
+
+def test_a_protected_copy_says_so_in_the_detail(rig):
+    """The dock's one line: the protected advisory, whole (the folder tile
+    has the v1.0 notice; the two together do not fit one dock line)."""
+    for needs_update in (False, True):
+        rig.report = preflight.Report(preflight.State.FRESH, str(rig.game),
+                                      protected=True, needs_update=needs_update)
+        v = ls.classify(rig.game)
+        assert v.kind is ls.Kind.ORIGINAL
+        assert v.detail == preflight.PROTECTED_ADVISORY
+
+
+def test_a_v10_copy_has_no_backup_promise_in_the_detail(rig):
+    """A v1.0 copy's update stays after Uninstall, so "one click puts them
+    back" would not be true: the detail is the folder (the window's default),
+    and the notice is the tile's line."""
+    rig.report = preflight.Report(preflight.State.FRESH, str(rig.game),
+                                  needs_update=True,
+                                  messages=[preflight.V10_STATE,
+                                            preflight.V10_NOTICE],
+                                  advisories=[preflight.V10_NOTICE])
+    v = ls.classify(rig.game)
+    assert (v.kind, v.detail) == (ls.Kind.ORIGINAL, "")
 
 
 def test_ready_uses_manifest_resolution(rig):
@@ -80,6 +108,55 @@ def test_blocked(rig):
     assert v.kind is ls.Kind.BLOCKED
     assert v.title == "Beach Life is already running."
     assert v.action == "none"
+    assert v.blocked is rig.blocked
+
+
+def test_a_manifest_without_a_loader_is_outdated_at_the_current_version(rig):
+    """1.2 to 1.4 installs patched the exe: outdated even at the launcher's
+    own version number, so the loader decides."""
+    rig.platform.NAME = "windows"
+    make(rig, "1.2", loader="")
+    v = ls.classify(rig.game)
+    assert (v.kind, v.action) == (ls.Kind.OUTDATED, "update")
+    make(rig, "1.2")
+    assert ls.classify(rig.game).kind is ls.Kind.READY
+
+
+@pytest.mark.parametrize("old", ["1.2", "1.3", "1.4"])
+def test_a_pre_loader_install_is_offered_the_update(rig, monkeypatch, old):
+    """With the launcher's real version: a 1.2 to 1.4 manifest (no loader) is
+    OUTDATED by its number too, and the title names both versions."""
+    monkeypatch.setattr(ls.steps, "REMASTER_VERSION", RELEASED)
+    assert ls._version(RELEASED) > ls._version("1.4")
+    make(rig, old, loader="")
+    v = ls.classify(rig.game)
+    assert (v.kind, v.action) == (ls.Kind.OUTDATED, "update")
+    assert v.title == (f"Remaster {old} installed; this launcher has "
+                       f"{RELEASED}")
+
+
+def test_loader_missing_view(rig):
+    make(rig)
+    rig.blocked = launch.Blocked("loader-missing", "gone")
+    v = ls.classify(rig.game)
+    assert v.kind is ls.Kind.BLOCKED
+    assert v.title == "The remaster's files are incomplete"
+    assert v.detail == "gone"
+    assert v.action == "choose-folder"      # the damaged-record view's action
+    assert v.blocked is rig.blocked
+
+
+def test_language_not_remastered_view(rig):
+    make(rig)
+    rig.blocked = launch.Blocked(
+        "language-not-remastered",
+        "BeachLife.ini sets German, which this remaster does not cover. "
+        "Choose a language in Options.")
+    v = ls.classify(rig.game)
+    assert v.kind is ls.Kind.BLOCKED
+    assert v.title == "This language is not remastered"
+    assert v.detail == rig.blocked.detail
+    assert v.action == "choose-folder"
     assert v.blocked is rig.blocked
 
 
@@ -317,6 +394,14 @@ def test_the_runners_refusal_in_the_players_words(run_rig, code, reason,
     assert (r.code, r.title, r.action) == (code, title, action)
 
 
+def test_a_refusal_after_the_update_keeps_its_detail(run_rig):
+    """The runner's detail ("updated to 1.1, and stays so") is the dock's
+    detail line."""
+    from installer import runner
+    r = ls.explain(runner.Refused("refused", "Why not.", runner.UPDATED_ONLY))
+    assert (r.title, r.detail) == ("Why not.", runner.UPDATED_ONLY)
+
+
 # the disc
 
 class FakeSource:
@@ -337,7 +422,10 @@ def discrig(monkeypatch, tmp_path):
     monkeypatch.setattr(ls.disc, "open_source", lambda p: FakeSource())
     monkeypatch.setattr(ls.disc, "space_needed", lambda m: 1_234_000_000)
     monkeypatch.setattr(ls.disc, "recognise",
-                        lambda s, m: disc.DiscReport(True, ["ok"]))
+                        lambda s, m: disc.DiscReport(
+                            True, ["Beach Life, English disc"], layout=disc.UK,
+                            version="1.1", languages=["English"],
+                            files={"English": known}))
     return payload
 
 
@@ -352,7 +440,68 @@ def test_check_disc_ready(discrig, monkeypatch):
                         "checked file by file, then remastered.")
     assert v.action == "install"
     assert v.facts == {"disc": "Beach Life, English disc", "needs_gb": 1.2,
-                       "target": "E:\\Games\\Beach Life"}
+                       "target": "E:\\Games\\Beach Life",
+                       "languages": ["English"], "language": "English",
+                       "version": "1.1", "protected": False}
+    assert v.log == []
+
+
+def test_check_disc_ready_for_a_european_disc(discrig, monkeypatch):
+    """The languages to choose from, the one taken when none is chosen, the
+    version and the protection go to the window; the notices to Details.
+    The space is the default language's."""
+    monkeypatch.setattr(ls.platforms, "current",
+                        lambda: SimpleNamespace(NAME="windows"))
+    monkeypatch.setattr(ls.disc, "system_language", lambda: "German")
+    files = {name: disc.Manifest(name, "ab", (("a", 1, "00"),), ())
+             for name in ("French", "German")}
+    sized = []
+    monkeypatch.setattr(ls.disc, "space_needed",
+                        lambda m: sized.append(m.title) or 2_000_000_000)
+    messages = ["Beach Life, European disc, version 1.0",
+                "Its languages: French, German.", preflight.V10_NOTICE,
+                preflight.PROTECTED_ADVISORY]
+    monkeypatch.setattr(ls.disc, "recognise", lambda s, m: disc.DiscReport(
+        True, messages, layout=disc.EURO, version="1.0",
+        languages=["French", "German"], protected=True, files=files))
+    v = ls.check_disc("D:\\", "t", discrig)
+    assert v.kind is ls.Kind.DISC_READY
+    assert v.facts == {"disc": messages[0], "needs_gb": 2.0, "target": "t",
+                       "languages": ["French", "German"], "language": "German",
+                       "version": "1.0", "protected": True}
+    assert v.log == messages[1:] and sized == ["German"]
+
+
+@pytest.mark.parametrize("version, protected, detail", [
+    ("1.0", True, ls.DISC_V10 + " " + ls.DISC_PROTECTED),
+    ("1.0", False, ls.DISC_V10),
+    ("1.1", True, preflight.PROTECTED_ADVISORY),
+    ("", False, ls.DISC_DETAIL),
+])
+def test_a_v10_or_protected_disc_says_so_before_install(discrig, monkeypatch,
+                                                        version, protected,
+                                                        detail):
+    """The dock's detail line before INSTALL (pre-review Fix A): a v1.0
+    disc is updated with Eidos' official patch, internet needed; a protected
+    disc asks for itself. Both, when both, on the one line."""
+    monkeypatch.setattr(ls.platforms, "current",
+                        lambda: SimpleNamespace(NAME="windows"))
+    files = {"French": disc.Manifest("French", "ab", (("a", 1, "00"),), ())}
+    monkeypatch.setattr(ls.disc, "recognise", lambda s, m: disc.DiscReport(
+        True, ["Beach Life, European disc"], layout=disc.EURO,
+        version=version, languages=["French"], protected=protected,
+        files=files))
+    v = ls.check_disc("D:\\", "t", discrig)
+    assert (v.kind, v.detail) == (ls.Kind.DISC_READY, detail)
+
+
+def test_the_short_disc_notices_keep_their_facts():
+    assert ls.DISC_V10 == ("Version 1.0: updated to 1.1 with Eidos' official "
+                           "patch (internet needed).")
+    for fact in ("1.0", "Eidos' official", "1.1", "internet needed"):
+        assert fact in ls.DISC_V10
+    for fact in ("Copy-protected", "SecuROM", "asks for its disc"):
+        assert fact in ls.DISC_PROTECTED
 
 
 def test_check_disc_not_recognised(discrig, monkeypatch):

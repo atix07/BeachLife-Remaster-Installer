@@ -152,6 +152,18 @@ def test_windows_game_running_matches_the_exe_path():
     assert windows.game_running(r"C:\Games\Other", processes=procs) is False
 
 
+@pytest.mark.windows_only
+def test_windows_game_running_matches_a_relative_folder(tmp_path, monkeypatch):
+    """`--game-dir ..` reaches game_running as typed (the CLI passes it on to
+    runner and launch.check unresolved); process images are absolute."""
+    game = tmp_path / "Beach Life"
+    (game / "sub").mkdir(parents=True)
+    monkeypatch.chdir(game / "sub")
+    procs = lambda: [str(game / "BeachLife.exe")]
+    assert windows.game_running("..", processes=procs) is True
+    assert windows.game_running(".", processes=procs) is False
+
+
 def test_linux_game_running_by_cwd_or_cmdline(tmp_path):
     game = tmp_path / "game"
     game.mkdir()

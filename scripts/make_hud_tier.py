@@ -11,6 +11,8 @@ existing sprite stay byte-identical.
     python installer/scripts/make_hud_tier.py --tier 15|20 [--dry-run] [--force]
     python installer/scripts/make_hud_tier.py --check     # exit 1 if stale, missing
                                                           # or rejected by the parser
+    ... --skip GUI_Polish.ble   # leave a stock script out (build and check):
+                                # the installer's, for a language it left out
     python installer/scripts/make_hud_tier.py --restore   # remove what this made
 
 Run from the game root, or pass --game-dir. --restore never restores anything
@@ -88,8 +90,11 @@ def paths(game_dir):
     }
 
 
-def stock_scripts(p):
-    return [n for n in STOCK_SCRIPTS if os.path.isfile(os.path.join(p["gui"], n))]
+def stock_scripts(p, skip=()):
+    """The stock HUD scripts present, less those in `skip` (any case)."""
+    skip = {n.lower() for n in skip}
+    return [n for n in STOCK_SCRIPTS if os.path.isfile(os.path.join(p["gui"], n))
+            and n.lower() not in skip]
 
 
 def sprite_dims(ar):
@@ -129,13 +134,13 @@ def split_known(ar, names):
             [n for n in names if n not in ar.by_name])
 
 
-def plan(game_dir, tier):
+def plan(game_dir, tier, skip=()):
     """{stock script: (tier script bytes, sprite names, font names)}."""
     p = paths(game_dir)
     ar = B.Archive(p["hdr"], p["dat"])
     dims = sprite_dims(ar)
     out = {}
-    for name in stock_scripts(p):
+    for name in stock_scripts(p, skip):
         stock = open(os.path.join(p["gui"], name), "rb").read()
         data, _stats = scale_hud.make_tier_script(stock, tier, dims)
         out[name] = (data, sprite_names(data, tier), font_names(stock))
@@ -234,9 +239,9 @@ def font_current(game_dir, src, tier):
         fs_retry.remove_tree(tmp)
 
 
-def build(game_dir, tier, dry_run=False, force=False):
+def build(game_dir, tier, dry_run=False, force=False, skip=()):
     p = paths(game_dir)
-    scripts, ar = plan(game_dir, tier)
+    scripts, ar = plan(game_dir, tier, skip)
     for name, (data, sprites, fonts) in scripts.items():
         sprites, absent = split_known(ar, set(sprites) | set(RUNTIME_SPRITES))
         for n in absent:
@@ -268,7 +273,7 @@ def build(game_dir, tier, dry_run=False, force=False):
     return 0
 
 
-def check(game_dir):
+def check(game_dir, skip=()):
     p = paths(game_dir)
     if not os.path.isfile(p["hdr"]):
         print(f"{p['hdr']} not found: run from the game root or pass --game-dir")
@@ -277,7 +282,7 @@ def check(game_dir):
     for tier in T.TIERS:
         w, h = T.TIER_SCREENS[tier]
         try:
-            scripts, ar = plan(game_dir, tier)
+            scripts, ar = plan(game_dir, tier, skip)
         except ValueError as exc:          # the generator's own validation
             bad.append(f"tier {tier}: cannot generate: {exc}")
             continue
@@ -342,14 +347,16 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true", help="regenerate the fonts")
     ap.add_argument("--game-dir", default=os.getcwd())
+    ap.add_argument("--skip", action="append", default=[], metavar="SCRIPT",
+                    help="a stock script to leave out (repeatable)")
     a = ap.parse_args(argv)
     if a.check:
-        return check(a.game_dir)
+        return check(a.game_dir, a.skip)
     if a.restore:
         return restore(a.game_dir, [a.tier] if a.tier else sorted(T.TIERS))
     if not a.tier:
         ap.error("--tier is required (or --check / --restore)")
-    return build(a.game_dir, a.tier, a.dry_run, a.force)
+    return build(a.game_dir, a.tier, a.dry_run, a.force, a.skip)
 
 
 if __name__ == "__main__":

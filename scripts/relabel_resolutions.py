@@ -21,6 +21,7 @@ they are the same in every language; each file gets its own backup.
 """
 import argparse
 import os
+import re
 import shutil
 import sys
 
@@ -51,12 +52,13 @@ def save(text):
 
 
 def relabel(text, key, new_label):
-    """Replace only the value line following "key"."""
-    needle = f'"{key}"\r\n"'
-    i = text.find(needle)
-    if i < 0:
+    """Replace only the value line following "key". Blank lines may sit
+    between the two (the French text has them on two of the four keys); they
+    are kept."""
+    m = re.search(rf'"{re.escape(key)}"[ \t\r\n]*"', text)
+    if m is None:
         raise SystemExit(f'key "{key}" not found in {TEXT_BLE}')
-    start = i + len(needle)
+    start = m.end()
     end = text.find('"', start)
     if end < 0:
         raise SystemExit(f'unterminated value for "{key}"')

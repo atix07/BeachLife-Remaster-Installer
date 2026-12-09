@@ -172,6 +172,14 @@ def _blocked_view(result, made, facts) -> View:
                     "Install again here to play it on Linux. Windows will "
                     "need its own install run again.", "install-here",
                     made=made, blocked=result, facts=facts)
+    if code == "loader-missing":
+        return View(Kind.BLOCKED, "The remaster's files are incomplete",
+                    result.detail, "choose-folder", made=made, blocked=result,
+                    facts=facts)
+    if code == "language-not-remastered":
+        return View(Kind.BLOCKED, "This language is not remastered",
+                    result.detail, "choose-folder", made=made, blocked=result,
+                    facts=facts)
     return View(Kind.BLOCKED, result.detail, "", "none", made=made,
                 blocked=result, facts=facts)
 
@@ -198,7 +206,9 @@ def _classify(game_dir, probe=None, screen=launch._ASK) -> View:
             return View(Kind.REFUSED,
                         "This game was remastered by a newer launcher "
                         f"({made.version}).", "", "none", made=made)
-        if have < mine:
+        if have < mine or not made.loader:
+            # An empty loader is a 1.2 to 1.4 install, which patched the exe
+            # on disk: outdated whatever the version number says.
             return View(Kind.OUTDATED,
                         f"Remaster {made.version} installed; this launcher "
                         f"has {steps.REMASTER_VERSION}", "", "update",
@@ -227,9 +237,8 @@ def _classify(game_dir, probe=None, screen=launch._ASK) -> View:
 
     report = preflight.check(game_dir)
     if report.ok:
-        return View(Kind.ORIGINAL, "Not remastered yet",
-                    "Your original files are backed up first, and one click "
-                    "puts them back.", "install-remaster", report=report)
+        return View(Kind.ORIGINAL, "Not remastered yet", _original_detail(report),
+                    "install-remaster", report=report)
     # By the state, not the messages' order: for an unwritable folder the
     # first line is still "original and unmodified".
     title = report.reason or report.state.value
@@ -237,6 +246,23 @@ def _classify(game_dir, probe=None, screen=launch._ASK) -> View:
             and platforms.current().can_elevate()):
         return _refused(title, "restart-elevated", report=report)
     return _refused(title, report=report)
+
+
+BACKED_UP_FIRST = ("Your original files are backed up first, and one click "
+                   "puts them back.")
+
+
+def _original_detail(report) -> str:
+    """The dock's one line for a game the launcher can remaster. A
+    copy-protected copy says so (`PROTECTED_ADVISORY`, one dock line). A
+    v1.0 copy's notice is the folder tile's line (four tile lines: it does
+    not fit the dock), and its update stays after Uninstall, so the backup
+    line would not be true: "" (the window shows the folder)."""
+    if report.protected:
+        return preflight.PROTECTED_ADVISORY
+    if report.needs_update:
+        return ""
+    return BACKED_UP_FIRST
 
 
 def _can_restore(game_dir, view) -> bool:
@@ -324,11 +350,16 @@ def _refusal(code, reason=""):
 
 def explain(refused: "runner.Refused") -> Refusal:
     """The runner's own refusal (a run it stopped before any change), in
-    the dock's words."""
+    the dock's words; the runner's detail (after the 1.1 update: the update
+    stays) on the detail line, where the refusal has none of its own."""
+    detail = getattr(refused, "detail", "")
     try:
-        return _refusal(refused.code, refused.reason)
+        r = _refusal(refused.code, refused.reason)
     except Exception:                                  # noqa: BLE001
-        return Refusal("refused", refused.reason)
+        r = Refusal("refused", refused.reason)
+    if detail and not r.detail:
+        r.detail = detail
+    return r
 
 
 def check_run(kind, game_dir, target=None) -> Refusal | None:
@@ -362,8 +393,33 @@ def check_run(kind, game_dir, target=None) -> Refusal | None:
     return None
 
 
+DISC_DETAIL = ("The game is unpacked from your disc image and checked file "
+               "by file, then remastered.")
+# A v1.0 disc and a protected one, before INSTALL, on the dock's one line
+# beside it: the constraint sentences (preflight.V10_NOTICE, 892 px, and
+# PROTECTED_ADVISORY, 471 px) do not fit there together (about 800 px), so
+# these keep their facts: version 1.0, Eidos' official 1.1 patch, internet
+# needed; copy-protected, SecuROM, asks for its disc. The whole sentences are
+# in Details.
+DISC_V10 = ("Version 1.0: updated to 1.1 with Eidos' official patch "
+            "(internet needed).")
+DISC_PROTECTED = "Copy-protected (SecuROM): the game asks for its disc."
+
+
+def _disc_detail(report) -> str:
+    """The dock's line for a disc the launcher can install: what a v1.0 or
+    protected disc means for the player, else how the install goes."""
+    if report.version == "1.0":
+        return DISC_V10 + (f" {DISC_PROTECTED}" if report.protected else "")
+    if report.protected:
+        return preflight.PROTECTED_ADVISORY
+    return DISC_DETAIL
+
+
 def check_disc(disc_path, target_dir, payload_dir) -> View:
-    """DISC_READY when the disc is the one the payload knows, else REFUSED."""
+    """DISC_READY when the disc can be installed (the English v1.1 disc the
+    payload knows, or a UK or European disc taken by its header), else
+    REFUSED."""
     facts = _linux_facts()
     try:
         manifest_file = disc.manifest_path(payload_dir)
@@ -377,13 +433,21 @@ def check_disc(disc_path, target_dir, payload_dir) -> View:
             return _refused(report.messages[0] if report.messages
                             else "This is not the Beach Life disc.",
                             log=list(report.messages[1:]))
-        gb = round(disc.space_needed(known) / 1e9, 1)
+        # The language installed when the player chooses none, and the space
+        # that one needs (the languages differ by a few hundred bytes).
+        language = disc.choose_language(report)
+        gb = round(disc.space_needed(report.files[language]) / 1e9, 1)
     except disc.DiscError as exc:
         return _refused(str(exc))
     except Exception as exc:
         return _refused(f"Could not check this disc: {exc}")
+    # the title on the tile; the languages and the whole v1.0 and protection
+    # notices to Details, their short forms on the dock's line
     return View(Kind.DISC_READY, "Ready to install",
-                "The game is unpacked from your disc image and checked file "
-                "by file, then remastered.", "install",
-                facts={**facts, "disc": DISC_NAME, "needs_gb": gb,
-                       "target": str(target_dir)})
+                _disc_detail(report), "install",
+                facts={**facts, "disc": report.title or DISC_NAME,
+                       "needs_gb": gb, "target": str(target_dir),
+                       "languages": list(report.languages),
+                       "language": language, "version": report.version,
+                       "protected": report.protected},
+                log=list(report.messages[1:]))

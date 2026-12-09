@@ -137,6 +137,7 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
         self._step = (0, 0)          # the run's last (i, n)
         self._run_t0 = 0.0           # the run's start, on `clock`
         self._run_from = 0           # the run's first line in log_lines
+        self._run_updated = False    # the run updated a v1.0 copy to 1.1
         self._focus_checked = None   # `clock` at the last focus re-check
         self.named = {}
         self.focusables = []
@@ -205,6 +206,11 @@ class LauncherWindow(DockMixin, TilesMixin, PanelsMixin, RunsMixin):
         self.hud_scale_var = tk.StringVar(root, value=steps.HUD_SCALES["auto"])
         self.display_filter_var = tk.StringVar(
             root, value=steps.FILTER_LABELS["smooth"])
+        # Options -> Language: one of the remaster's languages ("" keeps the
+        # current one; the row is there only when there is a choice).
+        self.language_var = tk.StringVar(root, value="")
+        # The disc tile's language, for a disc of more than one.
+        self.disc_language_var = tk.StringVar(root, value="")
         self.wrapper_var.trace_add("write", lambda *_: self._sync_scaling())
 
         self.log_font = tkfont.Font(root=root, family=_log_family(root),

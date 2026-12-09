@@ -64,6 +64,19 @@ DISPLAY_PTR = 0x005A88B0             # the display object: screen size at +4 / +
 SETTINGS_OFF = 0x54                  # [app+0x54] -> the settings object
 SET_INI_PATH, SET_W, SET_H, SET_LANG = 0x04, 0x2C, 0x30, 0x3C
 POLISH = 5
+LOADER_STATUS = 0x0060BFF8           # 0 = the loader never ran, 1 = applied
+LOADER_BLOCK = 0x0060BFFC            # where the loader put the remaster block
+BLOCK_VA = 0x0060E000                # where an on-disk build has the block
+
+
+def probe_base(read) -> int:
+    """Where the remaster block (.wzoom/.hudsc/.fastr) is in the game now:
+    the loader's address, or BLOCK_VA for an older build that has it on disk.
+    A probe adds `probe_base(read) - BLOCK_VA` to an address from the block.
+    `read(va, n) -> bytes` is `Process.read`."""
+    if struct.unpack("<I", read(LOADER_STATUS, 4))[0] == 0:
+        return BLOCK_VA
+    return struct.unpack("<I", read(LOADER_BLOCK, 4))[0]
 PATH_MAX = 520
 
 PROCESS_VM_READ = 0x0010

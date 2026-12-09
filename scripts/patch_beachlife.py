@@ -5988,48 +5988,65 @@ def check_constraints(t):
     return ok
 
 
-def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
-          camera_fix=False, frontend=None, loading_bar=None,
-          loading_screens=None, photo_mode=False, credits_font=None,
-          cursors=None, controls=False, wide_zoom=False, hud_scale=False,
-          fast_render=False):
-    data = bytearray(open(src, "rb").read())
-    md5 = hashlib.md5(data).hexdigest()
-    if md5 != EXPECTED_MD5:
-        print(f"ERROR: {src} md5 is {md5}")
-        print(f"       expected pristine {EXPECTED_MD5}")
-        print("       Patch from the untouched binary, not an already-patched one.")
-        return False
+class PatchError(ValueError):
+    """A patch that cannot be applied. `printed` is True when the failing step
+    already printed its own explanation; patch() prints the message otherwise."""
+
+    def __init__(self, message, printed=False):
+        super().__init__(message)
+        self.printed = printed
+
+
+def patch_image(image, targets, *, sea=None, maps_root=None, check_md5=True,
+                src_name="the image", cap_zoom=False, zoom_fix=None,
+                camera_fix=False, frontend=None, loading_bar=None,
+                loading_screens=None, photo_mode=False, credits_font=None,
+                cursors=None, controls=False, wide_zoom=False, hud_scale=False,
+                fast_render=False):
+    """The patcher as a function on bytes: returns the patched image.
+
+    The keywords from cap_zoom on are patch()'s. `sea` is (table 0x600 bytes,
+    keys 96 bytes) for --wide-zoom; with None the table is read from the maps
+    under `maps_root`. Raises PatchError (a ValueError) with the text patch()
+    prints; check_md5=False skips the pristine check (for images that already
+    have a section added)."""
+    data = bytearray(image)
+    if check_md5:
+        md5 = hashlib.md5(data).hexdigest()
+        if md5 != EXPECTED_MD5:
+            raise PatchError(
+                f"ERROR: {src_name} md5 is {md5}\n"
+                f"       expected pristine {EXPECTED_MD5}\n"
+                "       Patch from the untouched binary, not an already-patched one.")
 
     if not check_constraints(targets):
-        return False
+        raise PatchError("constraints", printed=True)
 
     if wide_zoom and (zoom_fix is None or not camera_fix):
-        print("--wide-zoom needs --zoom-fix (the gate it relaxes) and "
-              "--camera-fix (the clamp it wraps)")
-        return False
+        raise PatchError("--wide-zoom needs --zoom-fix (the gate it relaxes) and "
+                         "--camera-fix (the clamp it wraps)")
 
     # Verify every site still holds its pristine value before writing anything.
     ok = True
+    mism = []
     for slot in range(4):
         ow, oh = SLOTS[slot]["original"]
         for off, desc in SLOTS[slot]["width"]:
             got = struct.unpack_from("<I", data, off)[0]
             if got != ow:
-                print(f"  MISMATCH 0x{off:06X}: found {got}, expected {ow} ({desc})")
+                mism.append(f"  MISMATCH 0x{off:06X}: found {got}, expected {ow} ({desc})")
                 ok = False
         for off, desc in SLOTS[slot]["height"]:
             got = struct.unpack_from("<I", data, off)[0]
             if got != oh:
-                print(f"  MISMATCH 0x{off:06X}: found {got}, expected {oh} ({desc})")
+                mism.append(f"  MISMATCH 0x{off:06X}: found {got}, expected {oh} ({desc})")
                 ok = False
     doff, dorig, ddesc = DELTA_SITE
     if data[doff] != dorig:
-        print(f"  MISMATCH 0x{doff:06X}: found {data[doff]}, expected {dorig} ({ddesc})")
+        mism.append(f"  MISMATCH 0x{doff:06X}: found {data[doff]}, expected {dorig} ({ddesc})")
         ok = False
     if not ok:
-        print("Aborting - binary does not match expected layout.")
-        return False
+        raise PatchError("\n".join(mism + ["Aborting - binary does not match expected layout."]))
 
     for slot in range(4):
         w, h = targets[slot]
@@ -6049,87 +6066,90 @@ def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
     if cap_zoom:
         zoff, zorig, znew, zdesc = ZOOM_CAP_SITE
         if data[zoff] != zorig:
-            print(f"  MISMATCH 0x{zoff:06X}: found {data[zoff]}, "
-                  f"expected {zorig}  ({zdesc})")
-            return False
+            raise PatchError(f"  MISMATCH 0x{zoff:06X}: found {data[zoff]}, "
+                             f"expected {zorig}  ({zdesc})")
         data[zoff] = znew
         print(f"zoom cap:\n  0x{zoff:06X}  {zorig:>5} -> {znew:<5}  {zdesc}")
 
     if zoom_fix is not None:
         print("zoom fix:")
         if not apply_zoom_fix(data, None if zoom_fix == 0 else zoom_fix, wide_zoom):
-            return False
+            raise PatchError("step failed", printed=True)
 
     if camera_fix:
         print("camera fix:")
         if not apply_camera_fix(data):
-            return False
+            raise PatchError("step failed", printed=True)
 
     if frontend:
         print("front-end resolution:")
         cl = credits_font[2] if credits_font else None
         if not apply_frontend(data, *frontend, credits_line_h=cl):
-            return False
+            raise PatchError("step failed", printed=True)
 
     if credits_font:
         print("credits font:")
         if not frontend:
-            print("  --credits-font needs --frontend (the line rect is sized there)")
-            return False
+            raise PatchError("  --credits-font needs --frontend (the line rect is sized there)")
         if not apply_credits_font(data, *credits_font):
-            return False
+            raise PatchError("step failed", printed=True)
 
     if loading_bar:
         print("loading progress bar:")
         if not apply_loading_bar(data, *loading_bar):
-            return False
+            raise PatchError("step failed", printed=True)
 
     if loading_screens:
         print("loading screen pool:")
         if not apply_loading_screens(data, loading_screens):
-            return False
+            raise PatchError("step failed", printed=True)
 
     if photo_mode:
         print("photo mode:")
         if not apply_photo_mode(data):
-            return False
+            raise PatchError("step failed", printed=True)
 
     if cursors:
         print("mouse cursors:")
         if not apply_cursors(data, cursors):
-            return False
+            raise PatchError("step failed", printed=True)
 
     if controls:
         print("controls:")
         if not apply_controls(data):
-            return False
+            raise PatchError("step failed", printed=True)
 
     if hud_scale:
         print("HUD scale (the in-game HUD script follows the resolution):")
         try:
             apply_hud_scale(data)
         except ValueError as e:
-            print(f"  {e}")
-            return False
+            raise PatchError(f"  {e}") from e
 
     if wide_zoom:
         print("wide zoom (zoom level 2 on screens wider than the map):")
         # The sea blocks are chosen from the maps beside the pristine exe --
-        # the game root, wherever the tool is run from.
+        # the game root, wherever the tool is run from -- unless the caller
+        # hands them in as `sea`.
         # A map that cannot be read must not cost the player the whole
         # remaster: an all-zero table and keys match no map, so every map
         # takes the exe's own fallback -- the row's edge block, mirrored.
-        root = os.path.dirname(os.path.abspath(src))
-        print(f"  choosing the sea blocks from the twelve maps under {root} "
-              f"(about 25 s)...")
-        try:
-            import sea_fill
-            table = sea_fill.build_table(root)
-            keys = sea_fill.key_bytes(root)
-        except Exception as e:                       # noqa: BLE001 -- fail soft
-            print(f"  WARNING: cannot read the maps ({type(e).__name__}: {e});")
-            print("  every map uses the edge fallback: its own edge blocks, mirrored")
-            table, keys = bytes(0x600), bytes(12 * 8)
+        if sea is not None:
+            table, keys = sea
+            if len(table) != 0x600 or len(keys) != 12 * 8:
+                raise PatchError("sea wants (0x600 table bytes, 96 key bytes)")
+        else:
+            root = maps_root
+            print(f"  choosing the sea blocks from the twelve maps under {root} "
+                  f"(about 25 s)...")
+            try:
+                import sea_fill
+                table = sea_fill.build_table(root)
+                keys = sea_fill.key_bytes(root)
+            except Exception as e:                   # noqa: BLE001 -- fail soft
+                print(f"  WARNING: cannot read the maps ({type(e).__name__}: {e});")
+                print("  every map uses the edge fallback: its own edge blocks, mirrored")
+                table, keys = bytes(0x600), bytes(12 * 8)
         try:
             name, _, _, raw = WIDE_SECTION
             sec_off, sec_va = add_section(data, name, raw)
@@ -6141,8 +6161,7 @@ def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
             radar = apply_wide_radar(data, sec_off, sec_va,
                                      WIDE_CODE_OFF + used + drew + picked)
         except ValueError as e:
-            print(f"  {e}")
-            return False
+            raise PatchError(f"  {e}") from e
         print(f"  new section {name.decode()} at file 0x{sec_off:X} / VA 0x{sec_va:08X}")
         print(f"  {len(WIDE_CLAMP_CALLERS)} ClampMapPosition calls -> centring wrapper "
               f"({used} bytes at VA 0x{sec_va + WIDE_CODE_OFF:08X})")
@@ -6159,32 +6178,27 @@ def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
         try:
             apply_hud_pictures(data)
         except ValueError as e:
-            print(f"  {e}")
-            return False
+            raise PatchError(f"  {e}") from e
         print("HUD scale (exe code that assumes stock HUD sizes):")
         try:
             apply_hud_geometry(data)
         except ValueError as e:
-            print(f"  {e}")
-            return False
+            raise PatchError(f"  {e}") from e
         print("HUD scale (the minimap follows the tier):")
         try:
             apply_hud_radar(data)
         except ValueError as e:
-            print(f"  {e}")
-            return False
+            raise PatchError(f"  {e}") from e
         print("HUD scale (the controls the exe builds inside widgets):")
         try:
             apply_hud_controls(data)
         except ValueError as e:
-            print(f"  {e}")
-            return False
+            raise PatchError(f"  {e}") from e
         print("HUD scale (BeachLife.ini HudScale survives the game's settings saves):")
         try:
             apply_hud_ini(data)
         except ValueError as e:
-            print(f"  {e}")
-            return False
+            raise PatchError(f"  {e}") from e
 
     if fast_render:
         # After --hud-scale, so .wzoom and .hudsc keep their VAs and .fastr
@@ -6193,8 +6207,29 @@ def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
         try:
             apply_fast_render(data)
         except ValueError as e:
-            print(f"  {e}")
-            return False
+            raise PatchError(f"  {e}") from e
+
+    return bytes(data)
+
+
+def patch(src, dst, targets, dry_run=False, cap_zoom=False, zoom_fix=None,
+          camera_fix=False, frontend=None, loading_bar=None,
+          loading_screens=None, photo_mode=False, credits_font=None,
+          cursors=None, controls=False, wide_zoom=False, hud_scale=False,
+          fast_render=False):
+    image = open(src, "rb").read()
+    try:
+        data = patch_image(
+            image, targets, maps_root=os.path.dirname(os.path.abspath(src)),
+            src_name=src, cap_zoom=cap_zoom, zoom_fix=zoom_fix,
+            camera_fix=camera_fix, frontend=frontend, loading_bar=loading_bar,
+            loading_screens=loading_screens, photo_mode=photo_mode,
+            credits_font=credits_font, cursors=cursors, controls=controls,
+            wide_zoom=wide_zoom, hud_scale=hud_scale, fast_render=fast_render)
+    except PatchError as e:
+        if not e.printed:
+            print(e)
+        return False
 
     if dry_run:
         print("\n(dry run - nothing written)")

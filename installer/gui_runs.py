@@ -7,11 +7,12 @@ The work runs on a background thread and talks back through `self.messages`;
 nothing here touches a widget from that thread.
 """
 import dataclasses
+import os
 import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 from PIL import ImageTk
 
@@ -23,8 +24,8 @@ from installer.gui_layout import (BACKDROP_EVERY, BUSY_BAR_H, BUSY_BAR_Y,
     BUSY_COUNT_Y, BUSY_LABELS, BUSY_LINK_GAP, BUSY_STEP_Y, DETAILS_LINK,
     DISC_KEPT, DOCK, DOCK_PAD_LEFT, DOCK_PAD_RIGHT, ELEVATION_REFUSED, FAILED,
     FAILED_BAR_H, FAILED_BAR_Y, FAILED_DETAIL_Y, FAILED_DISC_KEPT,
-    FAILED_TITLE_Y, FROST_BLUR, GET_WINE, PANEL, PANEL_PAD_X, PANEL_PAD_Y,
-    PANEL_RADIUS, PANEL_TITLE_H, RUNS, SIZE, SMALL_BUTTON_H, START_FAILED,
+    FAILED_DISC_UPDATED, FAILED_TITLE_Y, FAILED_UPDATED, FROST_BLUR, GET_WINE,
+    PANEL, PANEL_PAD_X, PANEL_PAD_Y, PANEL_RADIUS, PANEL_TITLE_H, RUNS, SIZE, SMALL_BUTTON_H, START_FAILED,
     STARTING, TITLE, UNINSTALL_ASK, UNPACKING, WINE_FAILED, _eta, _headline,
     _overlaps)
 
@@ -122,9 +123,13 @@ class RunsMixin:
         what failed and what is left, the bar turns red where it stopped,
         BACK, and Details open."""
         text = FAILED[kind]
-        if kind == "install-disc" and any(
-                DISC_KEPT in line for line in self.log_lines[self._run_from:]):
-            text = FAILED_DISC_KEPT
+        kept = kind == "install-disc" and any(
+            DISC_KEPT in line for line in self.log_lines[self._run_from:])
+        if kept:
+            text = FAILED_DISC_UPDATED if self._run_updated else FAILED_DISC_KEPT
+        elif kind == "install" and self._run_updated:
+            # the update to 1.1 stays after the rollback (runner.UPDATED_KEPT)
+            text = FAILED_UPDATED
         self.kind, self.failure = kind, text
         self.screen = "failed"
         self.panel = None
@@ -311,6 +316,10 @@ class RunsMixin:
                     self._on_play(*payload)
                 elif kind == "precheck":
                     self._on_precheck(*payload)
+                elif kind == "pick":
+                    self._ask_patch(*payload)
+                elif kind == "updated":
+                    self._run_updated = True
                 elif kind == "done":
                     self.busy = False
                     self.finish(*payload)
@@ -406,11 +415,20 @@ class RunsMixin:
             disc = self.disc_path
             target = str(v.facts.get("target") or self.disc_target)
             opts = options if options is not None else self._options()
+            # A disc of several languages: the one the tile's Cycler shows
+            # (its group's BeachLife.ini sets the game's language); one
+            # language: the disc's own ("").
+            languages = v.facts.get("languages") or []
+            language = (self.disc_language_var.get() if len(languages) > 1
+                        and self.disc_language_var.get() in languages else "")
 
             def work(refused):
                 return runner.install_from_disc(disc, target, payload, opts,
                                                 self.log, self._progress_post,
-                                                on_refused=refused)
+                                                on_refused=refused,
+                                                language=language,
+                                                pick_patch=self._pick_patch,
+                                                on_updated=self._updated_post)
         elif kind == "get-wine":
             if not self._linux():
                 return
@@ -463,7 +481,9 @@ class RunsMixin:
 
             def work(refused):
                 return runner.install(game, payload, opts, self.log,
-                                      self._progress_post, on_refused=refused)
+                                      self._progress_post, on_refused=refused,
+                                      pick_patch=self._pick_patch,
+                                      on_updated=self._updated_post)
         self._precheck(kind, game, target, work)
 
     def _precheck(self, kind, game, target, work):
@@ -524,10 +544,12 @@ class RunsMixin:
         v = self.view
         old = dict(v.made.options or {})
         # What the game has now: a resolution picked in the game is not a
-        # change to apply (the panel started from it).
+        # change to apply (the panel started from it); the language is the
+        # manifest's edition when its options do not name one.
         live = self._live_resolution()
         if live:
             old["resolution"] = live
+        old.setdefault("language", getattr(v.made, "edition", "") or "")
         target = old.get("target") or platforms.current().DEFAULT_TARGET
         if v.blocked is not None and v.blocked.code == "windows-copy":
             # remastered for Windows, here on Linux: Apply makes it this
@@ -554,6 +576,7 @@ class RunsMixin:
         self.busy = True
         self._run_t0 = self.clock()
         self._run_from = len(self.log_lines)
+        self._run_updated = False    # the runner's on_updated, this run
         self.show_installing(kind)
         frozen = bool(getattr(sys, "frozen", False))
 
@@ -674,10 +697,49 @@ class RunsMixin:
             # copied ini keeps the shipped value.
             display_filter=(scaling.get(self.display_filter_var.get(), "smooth")
                             if self.wrapper_var.get() else "smooth"),
-            target=platforms.current().DEFAULT_TARGET)
+            target=platforms.current().DEFAULT_TARGET,
+            # Options -> Language, on a remaster of more than one; "" keeps
+            # the language the game is set to (before an install: its INI's)
+            language=(self.language_var.get()
+                      if self.language_var.get() in self._language_choices()
+                      else ""))
 
     def _progress_post(self, i, n, label):
         self.messages.put(("progress", (i, n, label)))
+
+    def _updated_post(self):
+        """Worker thread, the runner's `on_updated`: a v1.0 copy is now 1.1,
+        and stays so whatever the run does next (the failed text says so)."""
+        self.messages.put(("updated", None))
+
+    def _pick_patch(self, pinned):
+        """Worker thread, `runner.install`'s `pick_patch`: the official 1.1
+        patch `pinned` (a patch_fetch.Pinned) could not be downloaded, so the
+        player is asked for the file. The dialog opens on the Tk thread
+        (`_ask_patch`, through the queue), titled with the download-failed
+        sentence for this file; this thread waits for the answer: the path,
+        or None. The fetcher checks the file's md5. patch_fetch is imported
+        here, on the worker, never at the window's start."""
+        from installer import patch_fetch
+        title = patch_fetch.DOWNLOAD_FAILED.format(name=pinned.name,
+                                                   size=pinned.size)
+        answer, answered = [], threading.Event()
+        self.messages.put(("pick", (title, answer, answered)))
+        answered.wait()
+        return answer[0] if answer else None
+
+    def _ask_patch(self, title, answer, answered):
+        """Tk thread: the file dialog for `_pick_patch`; the worker always
+        gets an answer, also when the dialog fails."""
+        try:
+            chosen = filedialog.askopenfilename(
+                parent=self.root, title=title,
+                initialdir=self._start_dir(None),
+                filetypes=[("Zip files", "*.zip"), ("All files", "*.*")])
+            if chosen:
+                answer.append(os.path.normpath(chosen))
+        finally:
+            answered.set()
 
     def _wine_progress_post(self, phase, done, total):
         """The Wine download's progress (`runner.get_wine`): bytes while

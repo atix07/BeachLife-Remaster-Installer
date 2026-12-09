@@ -1,6 +1,8 @@
 """launch.check / launch.start: the start decision, shared by CLI and window."""
+import hashlib
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -26,12 +28,13 @@ def rig(tmp_path, monkeypatch):
     r = SimpleNamespace(game=tmp_path / "game", data=tmp_path / "data",
                         screen=(1920, 1080), running=False, started=[],
                         found=Wine(("wine",), (11, 0), "system"),
-                        reason="", which=None)
+                        reason="", which=None, live_ini=None)
     r.game.mkdir()
     r.platform = SimpleNamespace(
         NAME="linux", data_dir=lambda: r.data, screen_size=lambda: r.screen,
         game_running=lambda g: r.running,
-        start_game=lambda g, popen=None: r.started.append(g))
+        start_game=lambda g, popen=None: r.started.append(g),
+        live_ini=lambda g: (r.live_ini or Path(g) / "BeachLife.ini", None))
     monkeypatch.setattr(launch.platforms, "current", lambda: r.platform)
     monkeypatch.setenv("DISPLAY", ":0")
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
@@ -43,6 +46,139 @@ def rig(tmp_path, monkeypatch):
                                   source_md5="x",
                                   options={"target": target} if target else {}))
     return r
+
+
+def loader_install(rig, **over):
+    """A loader install: the loader as ijl15.dll, the player's library renamed,
+    the patch file, and a manifest that records the loader's hash."""
+    rig.platform.NAME = "windows"
+    (rig.game / "ijl15.dll").write_bytes(b"the loader")
+    (rig.game / "ijl15_game.dll").write_bytes(b"the game's own")
+    (rig.game / "BeachLifeRemaster.blp").write_bytes(b"patch")
+    fields = dict(version="1.4", installed_at="now", source_md5="x",
+                  options={"target": "windows"},
+                  loader=hashlib.sha256(b"the loader").hexdigest())
+    fields.update(over)
+    manifest.write(rig.game, manifest.Manifest(**fields))
+
+
+LOADER_MISSING = launch.Blocked(
+    "loader-missing",
+    "The remaster's loader files are missing or were replaced; an antivirus "
+    "may have removed them. Use Repair in Game files.")
+
+
+def test_an_intact_loader_install_is_ready(rig):
+    loader_install(rig)
+    assert isinstance(launch.check(rig.game), launch.Ready)
+
+
+def test_the_loader_hash_compares_without_case(rig):
+    loader_install(rig, loader=hashlib.sha256(b"the loader").hexdigest().upper())
+    assert isinstance(launch.check(rig.game), launch.Ready)
+
+
+@pytest.mark.parametrize("name", ["ijl15.dll", "ijl15_game.dll",
+                                  "BeachLifeRemaster.blp"])
+def test_a_missing_loader_file_blocks_play(rig, name):
+    loader_install(rig)
+    (rig.game / name).unlink()
+    assert launch.check(rig.game) == LOADER_MISSING
+
+
+def test_the_original_library_put_back_blocks_play(rig):
+    """An antivirus restore or a player's hand: ijl15.dll is the game's own
+    again while ijl15_game.dll stays, and the game would start unpatched."""
+    loader_install(rig)
+    (rig.game / "ijl15.dll").write_bytes(b"the game's own")
+    assert launch.check(rig.game) == LOADER_MISSING
+
+
+def test_a_manifest_without_a_loader_is_not_blocked_here(rig):
+    rig.remaster()          # 1.2 to 1.4: loader == ""
+    assert isinstance(launch.check(rig.game), launch.Ready)
+    loader_install(rig, loader="")
+    assert isinstance(launch.check(rig.game), launch.Ready)
+
+
+def _language_install(rig, languages, edition="English"):
+    loader_install(rig, languages=languages, edition=edition)
+
+
+def _set_language(path, text):
+    path.write_text(text, encoding="latin-1")
+
+
+def _not_remastered(shown):
+    return launch.Blocked(
+        "language-not-remastered",
+        f"BeachLife.ini sets {shown}, which this remaster does not cover. "
+        "Choose a language in Options.")
+
+
+def test_a_hand_set_language_outside_the_install_blocks_play(rig):
+    _language_install(rig, ["English", "French"])
+    ini = rig.game / "BeachLife.ini"
+    _set_language(ini, "[Video]\nResWidth=1920\n[Language]\nLanguage=3\n")
+    assert launch.check(rig.game) == _not_remastered("German")
+    # On Linux the live INI is the prefix's copy, not the folder's.
+    _set_language(ini, "[Language]\nLanguage=0\n")
+    live = rig.game.parent / "live.ini"
+    _set_language(live, "[Language]\nLanguage=4\n")
+    rig.live_ini = live
+    assert launch.check(rig.game) == _not_remastered("Spanish")
+
+
+@pytest.mark.parametrize("value", ["7", "", "abc", "-1", "99"])
+def test_an_unmapped_language_is_english_as_the_game_reads_it(rig, value):
+    """The game's text switch sends an out-of-range, empty or non-numeric
+    value to English: it plays on an English install and blocks, showing the
+    raw value, on a European one that has no English."""
+    ini = rig.game / "BeachLife.ini"
+    _set_language(ini, f"[Language]\nLanguage={value}\n")
+    _language_install(rig, ["English"])
+    assert isinstance(launch.check(rig.game), launch.Ready)
+    _language_install(rig, ["French", "Italian", "German", "Spanish", "Polish"],
+                      "French")
+    assert launch.check(rig.game) == _not_remastered(f"Language={value}")
+    _language_install(rig, ["English", "French"])
+    assert isinstance(launch.check(rig.game), launch.Ready)
+
+
+def test_a_remastered_language_plays(rig):
+    _language_install(rig, ["English", "French", "Polish"], "French")
+    ini = rig.game / "BeachLife.ini"
+    for value in ("0", "1", " 5 "):
+        _set_language(ini, f"[language]\n language = {value}\n")
+        assert isinstance(launch.check(rig.game), launch.Ready), value
+    # Names match without case.
+    _language_install(rig, ["english", "FRENCH"])
+    _set_language(ini, "[Language]\nLanguage=1\n")
+    assert isinstance(launch.check(rig.game), launch.Ready)
+
+
+def test_no_language_setting_is_the_games_default_and_plays(rig):
+    _language_install(rig, ["French"], "French")
+    assert isinstance(launch.check(rig.game), launch.Ready)     # no INI
+    ini = rig.game / "BeachLife.ini"
+    _set_language(ini, "[Video]\nResWidth=1920\n")             # no section
+    assert isinstance(launch.check(rig.game), launch.Ready)
+    _set_language(ini, "[Language]\nOther=1\n")                # no key
+    assert isinstance(launch.check(rig.game), launch.Ready)
+
+
+def test_an_old_manifest_counts_as_english(rig):
+    ini = rig.game / "BeachLife.ini"
+    _language_install(rig, [])                  # written by v2.0 before languages
+    _set_language(ini, "[Language]\nLanguage=0\n")
+    assert isinstance(launch.check(rig.game), launch.Ready)
+    _set_language(ini, "[Language]\nLanguage=2\n")
+    assert launch.check(rig.game) == _not_remastered("Italian")
+    # With the edition set, that one is the install's language.
+    _language_install(rig, [], "Italian")
+    assert isinstance(launch.check(rig.game), launch.Ready)
+    _set_language(ini, "[Language]\nLanguage=0\n")
+    assert launch.check(rig.game) == _not_remastered("English")
 
 
 def test_not_remastered(rig):

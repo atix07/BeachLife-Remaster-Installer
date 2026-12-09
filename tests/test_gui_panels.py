@@ -46,10 +46,11 @@ def original(game):
                 report=report)
 
 
-def made(version="1.2", options=None):
-    return types.SimpleNamespace(version=version, edition="English",
+def made(version="1.2", options=None, edition="English", languages=()):
+    return types.SimpleNamespace(version=version, edition=edition,
                                  options=dict(MADE if options is None
-                                              else options))
+                                              else options),
+                                 languages=list(languages))
 
 
 def ready(game, options=None):
@@ -120,7 +121,8 @@ class Runner:
         log("did a thing")
         return self.result
 
-    def install(self, game, payload, options, log, progress, on_refused=None):
+    def install(self, game, payload, options, log, progress, on_refused=None,
+                pick_patch=None, on_updated=None):
         return self._go("install", (str(game), options), log, progress)
 
     def reconfigure(self, game, payload, options, log, progress,
@@ -247,6 +249,94 @@ def test_the_open_fold_still_fits_above_the_buttons(make, game):
         x0, y0, x1, y1 = win.named[name].box
         assert panel[0] <= x0 and x1 <= panel[2] and panel[1] <= y0
         assert y1 <= buttons
+    note = next(i for i in win.canvas.find_all()
+                if win.canvas.type(i) == "text" and text(win, i) == NOTE)
+    assert win.canvas.bbox(note)[3] <= buttons
+
+
+def remastered_in(game, languages=("Polish", "German", "French"),
+                  edition="Polish", language=True):
+    """A remaster of several languages, `edition` the current one; an older
+    manifest's options lack "language" (`language=False`)."""
+    options = {**MADE, "language": edition} if language else dict(MADE)
+    return View(Kind.READY, "Ready to play", "", "play",
+                made=made("1.2", options, edition, languages))
+
+
+def test_options_lists_only_remastered_languages(make, game):
+    win = make(game, remastered_in(game))
+    win.show_panel("options")
+    row = win.named["language"]
+    assert label(win, "language") == "Language"
+    assert row.values == ["French", "German", "Polish"]      # the game's order
+    assert win.language_var.get() == "Polish"                 # the current one
+    # a cycler row: after Picture scaling, before the tick boxes
+    assert top(win, "scaling") < top(win, "language") < top(win, "controls")
+
+
+@pytest.mark.parametrize("languages", [(), ("English",)])
+def test_one_language_has_no_language_row(make, game, rec, languages):
+    """A remaster of one language (or from before languages) has nothing to
+    switch: no row, as Picture scaling has none where it does not apply, and
+    Apply never names a language."""
+    win = make(game, remastered_in(game, languages, "English"))
+    win.show_panel("options")
+    assert "language" not in win.named
+    assert [label(win, n) for n in ROWS] == LABELS
+    assert win._options().language == ""                     # noqa: SLF001
+
+
+def test_before_an_install_there_is_no_language_row(make, game, rec):
+    win = make(game, original(game))
+    win.show_panel("options")
+    assert "language" not in win.named
+    win.close_panel()
+    win.run("install")
+    assert wait(win, lambda: not win.busy and rec.calls)
+    assert rec.calls[0][1][1].language == ""      # the game's own Language=
+
+
+def test_switching_language_is_a_reconfigure(make, game, rec):
+    win = make(game, remastered_in(game))
+    win.show_panel("options")
+    win.named["language"].step(-1)                            # Polish -> German
+    new = win._options()                                      # noqa: SLF001
+    assert new.language == "German"
+    assert runner.apply_kind({**MADE, "language": "Polish"}, new) == "reconfigure"
+    win.named["Apply"].invoke()
+    assert wait(win, lambda: not win.busy and rec.calls)
+    name, (where, options) = rec.calls[0]
+    assert (name, where) == ("reconfigure", str(game))
+    assert options.language == "German"
+    assert options.controls is False and options.resolution == "2560x1440"
+
+
+@pytest.mark.parametrize("language", [True, False])
+def test_the_current_language_is_no_change(make, game, rec, language):
+    """Apply with the language as it is closes the panel, also for a
+    manifest whose options lack the key (its edition is the language)."""
+    win = make(game, remastered_in(game, language=language))
+    win.show_panel("options")
+    win.named["Apply"].invoke()
+    assert win.panel is None and not win.busy and rec.calls == []
+
+
+def test_the_language_row_and_the_open_fold_fit_above_the_buttons(make, game):
+    """Eight rows (the language and DDrawCompat's): every row, and the note,
+    above Apply and Close, and no two rows overlap."""
+    win = make(game, remastered_in(game))
+    win.show_panel("options")
+    win.named["advanced"].invoke()
+    names = ["resolution", "hud", "scaling", "language", "controls", "cursors",
+             "multicore", "wrapper"]
+    panel = tuple(win.px(v) for v in gui_layout.PANEL)
+    buttons = min(win.named[n].box[1] for n in ("Apply", "Close"))
+    boxes = [win.named[n].box for n in names]
+    for x0, y0, x1, y1 in boxes:
+        assert panel[0] <= x0 and x1 <= panel[2] and panel[1] <= y0
+        assert y1 <= buttons
+    for a, b in zip(boxes, boxes[1:]):
+        assert a[3] <= b[1], (a, b)
     note = next(i for i in win.canvas.find_all()
                 if win.canvas.type(i) == "text" and text(win, i) == NOTE)
     assert win.canvas.bbox(note)[3] <= buttons

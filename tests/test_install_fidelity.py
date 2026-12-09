@@ -36,7 +36,6 @@ from paths import GAME_ROOT, PAYLOAD, ROOT, have_game   # noqa: E402
 
 # Deterministic outputs that must match the live build exactly.
 EXACT = [
-    "BeachLife.exe",
     "Data/text_uk.ble",
     "Data/Script/GUI/MainMenu.ble",
     "Data/Script/GUI/Intro.ble",
@@ -62,6 +61,13 @@ EXACT = [
      for font in ("GuiFont8", "GuiFont8b", "GuiFont14b", "GuiFont7")
      for tier in ("15", "20")
      for ext in (".tiff", ".dat", "TexCoord.dat")]
+
+# The exe (the original: it is never written now) and the loader's three
+# files, compared with the development folder in their own test (that folder
+# is switched to the loader by `tools/build_patch_file.py --dev-install`).
+LOADER_FILES = ["BeachLife.exe", "ijl15.dll", "ijl15_game.dll",
+                "BeachLifeRemaster.blp"]
+PRISTINE_MD5 = "e1ba27d63a379b83093abc1c67a31bea"
 
 SPRITES = (
     [f"ui3_fe_ss_island{i}" for i in range(1, 13)]
@@ -109,6 +115,21 @@ def test_headless_install_matches_the_live_build(pristine_game):
             mismatches.append(rel)
 
     assert compared >= 35, f"only {compared} files were actually compared"
+    assert not mismatches, (
+        "these differ from the build confirmed in-game:\n  "
+        + "\n  ".join(mismatches))
+    for rel in LOADER_FILES:
+        assert (pristine_game / rel).is_file(), f"the installer did not produce {rel}"
+    assert md5(pristine_game / "BeachLife.exe") == PRISTINE_MD5
+    assert not (pristine_game / "BeachLife-backup.exe").exists()
+
+
+@pytest.mark.slow
+def test_headless_install_matches_the_live_loader_files(pristine_game):
+    assert do_install(pristine_game) == 0
+    mismatches = [rel for rel in LOADER_FILES
+                  if not (GAME_ROOT / rel).is_file()
+                  or md5(pristine_game / rel) != md5(GAME_ROOT / rel)]
     assert not mismatches, (
         "these differ from the build confirmed in-game:\n  "
         + "\n  ".join(mismatches))
@@ -192,7 +213,7 @@ def test_install_then_restore_returns_to_pristine(pristine_game):
     # BLSprite.dat keeps its appended blocks as dead space -- the header
     # points past them, which tests/test_hdr_restore.py proves is exact.
     dat = str(Path("Data") / "Sprites" / "BLSprite.dat")
-    added = set(after) - set(before) - {"BeachLife-backup.exe"}
+    added = set(after) - set(before)
     assert not added, f"restore left files behind: {sorted(added)}"
     for rel, digest in before.items():
         if rel == dat:
@@ -205,7 +226,7 @@ def test_a_second_install_is_identical_to_the_first(pristine_game):
     """Re-running must not compound its own work on the sprite art."""
     assert do_install(pristine_game) == 0
     first = {rel: md5(pristine_game / rel)
-             for rel in EXACT if (pristine_game / rel).is_file()}
+             for rel in EXACT + LOADER_FILES if (pristine_game / rel).is_file()}
 
     assert do_install(pristine_game) == 0
     for rel, digest in first.items():

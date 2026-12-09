@@ -61,6 +61,20 @@ def test_the_window_reads_no_backup_and_imports_no_wine(name):
         assert module not in found, module
 
 
+@pytest.mark.parametrize("name", MODULES)
+def test_the_patch_fetcher_is_imported_on_the_worker_only(name):
+    """The 1.1 patch's fetch runs on the worker (runner.install); the window
+    names patch_fetch only inside a function, never at its start, and never
+    net (urllib)."""
+    top = _imports(ast.Module(body=[n for n in _tree(name).body
+                                    if isinstance(n, (ast.Import,
+                                                      ast.ImportFrom))],
+                              type_ignores=[]))
+    for module in ("installer.patch_fetch", "installer.net"):
+        assert module not in top, module
+    assert "installer.net" not in _imports(_tree(name))
+
+
 def _tree(name):
     return ast.parse((PACKAGE / name).read_text(encoding="utf-8"))
 

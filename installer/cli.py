@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from installer import disc, launch, platforms, preflight, runner, steps
+from installer import disc, editions, launch, platforms, preflight, runner, steps
 
 # What --from-disc accepts; README.md and docs/reference/installer.md use the
 # same words.
@@ -76,6 +76,18 @@ def build_parser() -> argparse.ArgumentParser:
                          "--game-dir first, then remaster it. PATH is "
                          + DISC_PATH_IS + ". With --check: only say "
                          "whether the disc is recognised")
+    ap.add_argument("--language", default=None, metavar="NAME",
+                    help="the game's language: "
+                         + ", ".join(e.name for e in editions.EDITIONS)
+                         + " (any case). With --from-disc: the language the "
+                           "disc's files are installed in (left out: the "
+                           "system's when the disc has it, else its first); "
+                           "otherwise the language the remastered game is "
+                           "set to (left out: the one it is set to now)")
+    ap.add_argument("--patch-file", default=None, metavar="PATH",
+                    help="a version 1.0 copy: Eidos' official 1.1 patch "
+                         "(the zip), used when it cannot be downloaded. Its "
+                         "checksum is checked")
     ap.add_argument("--restore", action="store_true",
                     help="undo a previous install and exit")
     ap.add_argument("--check", action="store_true",
@@ -108,6 +120,14 @@ def parse_args(argv=None):
                      "use --get-wine alone, or with --play")
     if args.get_wine and (args.check or args.restore or args.from_disc):
         parser.error("--get-wine can only be combined with --play")
+    if args.language is not None:
+        names = {e.name.lower(): e.name for e in editions.EDITIONS}
+        found = names.get(args.language.strip().lower())
+        if found is None:
+            parser.error(f"--language: {args.language!r} is not a language "
+                         f"of the game; one of "
+                         f"{', '.join(e.name for e in editions.EDITIONS)}")
+        args.language = found
     if args.game_dir is None:
         plat = platforms.current()
         if args.from_disc:
@@ -301,6 +321,53 @@ def _play(args, log) -> int:
     return 0
 
 
+def _md5_of(path) -> str | None:
+    """The file's md5, None when it cannot be read."""
+    import hashlib
+    digest = hashlib.md5(usedforsecurity=False)
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _pick_patch(patch_file, log):
+    """The command line's `pick_patch` for runner.install: the official 1.1
+    patch could not be downloaded, so `--patch-file` is the player's file.
+    It is hashed once and offered only to the patch whose pinned md5 it has
+    (None to the others: the runner tries every candidate, and a file meant
+    for one is no wrong file for another). A file that is none of the
+    candidates is offered to the first one asked for, so the fetcher refuses
+    it with the wrong-file sentence naming that patch; a file that cannot
+    be read too, so the fetcher says why. Without --patch-file: how to give
+    one."""
+    seen = {}
+
+    def pick(pinned):
+        if not patch_file:
+            log(f"If you have {pinned.name}, run again with --patch-file and "
+                "its path.")
+            return None
+        if "md5" not in seen:
+            seen["md5"] = _md5_of(patch_file)
+            try:
+                from installer import patch_fetch
+                known = {p.md5 for p in patch_fetch.load_pinned().values()}
+            except Exception:                          # noqa: BLE001
+                known = set()
+            seen["known"] = seen["md5"] in known
+        if seen["md5"] == pinned.md5:
+            return Path(patch_file)
+        if not seen["known"] and not seen.get("offered"):
+            seen["offered"] = pinned.name
+            return Path(patch_file)
+        return None
+    return pick
+
+
 def _run(args, payload, log) -> int:
     if args.get_wine:
         code = _get_wine(log)
@@ -334,12 +401,17 @@ def _run(args, payload, log) -> int:
         hud_scale=args.hud_scale,
         display_filter=args.scaling,
         multicore=not args.no_multicore,
-        target=args.target)
+        target=args.target,
+        # A disc install's language is its group's (the unpacked INI says
+        # it): passed to install_from_disc instead.
+        language="" if args.from_disc else (args.language or ""))
 
     def progress(i, total, label):
         if args.quiet:
             return
         print(f"  ({i}/{total}) {label}", flush=True)
+
+    pick_patch = _pick_patch(args.patch_file, log)
 
     if args.from_disc:
         # Command-line advice stays here, out of the runner, which the window
@@ -353,7 +425,9 @@ def _run(args, payload, log) -> int:
             log(warning)
         try:
             ok = runner.install_from_disc(args.from_disc, args.game_dir,
-                                          payload, options, log, progress)
+                                          payload, options, log, progress,
+                                          language=args.language or "",
+                                          pick_patch=pick_patch)
         finally:
             if warning:
                 log(warning)
@@ -365,7 +439,8 @@ def _run(args, payload, log) -> int:
         if warning:
             log(warning)
         try:
-            ok = runner.install(args.game_dir, payload, options, log, progress)
+            ok = runner.install(args.game_dir, payload, options, log, progress,
+                                pick_patch=pick_patch)
         finally:
             if warning:
                 log(warning)

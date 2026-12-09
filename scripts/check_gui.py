@@ -12,6 +12,7 @@ happened:
   - a negative number: the parser has no minus sign and reads "-66" as -234.
 
     python installer/scripts/check_gui.py
+    python installer/scripts/check_gui.py --skip MainMenu_ita.ble   # leave one out
 
 The rules are modelled in gui_parse.py (anchors, Define bodies, tabs, tables'
 scroll rects), and tests/test_gui_parse.py runs the real 0x004AAD30 on every
@@ -21,6 +22,7 @@ is used at (gui_parse.screens_for): the HUD tier scripts GUI15/GUI20 at
 the front-end scripts at 1920x1080. Every DialogItem must also be fully on
 that screen. Plus the CRLF rule and brace balance.
 """
+import argparse
 import glob
 import os
 import sys
@@ -47,8 +49,17 @@ def check_file(path):
 
 
 def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--skip", action="append", default=[], metavar="SCRIPT",
+                    help="a script to leave unchecked (repeatable): the "
+                         "installer's, for a language it did not remaster")
+    a = ap.parse_args()
+    skip = {n.lower() for n in a.skip}
     problems = 0
     for path in sorted(glob.glob(os.path.join(GUI_DIR, "*.ble"))):
+        if os.path.basename(path).lower() in skip:
+            continue
         for p in check_file(path):
             print("  " + p)
             problems += 1

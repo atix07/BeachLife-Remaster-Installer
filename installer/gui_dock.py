@@ -232,6 +232,14 @@ class DockMixin:
                     self._append_log(message)
         else:
             self.disc_view = view
+            # The disc tile's language starts on the one the check took with
+            # no choice: the system's display language when the disc has it,
+            # else the disc's first in the game's order.
+            languages = view.facts.get("languages") or []
+            language = view.facts.get("language", "")
+            self.disc_language_var.set(
+                language if language in languages
+                else (languages[0] if languages else ""))
             self._log_advice(kind, view)
             if log:
                 for message in view.log:

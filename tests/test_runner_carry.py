@@ -78,6 +78,48 @@ def test_reinstall_carries_the_players_ini(world):
     assert manifest.read(world.game).options["multicore"] is True
 
 
+def _hold_the_carry(monkeypatch, failures):
+    """`shutil.rmtree` of the carry folder fails `failures` times (a file
+    in it held open, as a virus scanner does on Windows); the attempts."""
+    real = runner.shutil.rmtree
+    tries = []
+
+    def rmtree(path, *a, **k):
+        if str(path).replace("\\", "/").endswith(runner.CARRY_DIR):
+            tries.append(path)
+            if len(tries) <= failures:
+                raise PermissionError(13, "held open by another program",
+                                      str(path))
+        return real(path, *a, **k)
+    monkeypatch.setattr(runner.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(runner, "_CARRY_DELAY", 0)
+    return tries
+
+
+def test_a_carry_held_open_for_a_moment_is_still_removed(world, monkeypatch):
+    """The flaky `test_reinstall_carries_the_players_ini`: the carry's removal
+    used `ignore_errors`, so a file held open for a moment left it behind.
+    It is retried now."""
+    first_install(world)
+    tries = _hold_the_carry(monkeypatch, failures=3)
+    assert go(world, resolution="2560x1440")
+    assert len(tries) == 4
+    assert not (world.game / runner.CARRY_DIR).exists()
+
+
+def test_a_carry_that_stays_held_is_logged_and_harmless(world, monkeypatch):
+    first_install(world)
+    tries = _hold_the_carry(monkeypatch, failures=10 ** 6)
+    log = []
+    assert runner.install(world.game, world.payload,
+                          steps.Options(resolution="2560x1440"), log.append,
+                          lambda *a: None)
+    assert len(tries) == runner._CARRY_TRIES
+    assert any(m.startswith("Could not remove") and "harmless" in m for m in log)
+    assert log[-1] == "Done."
+    assert manifest.read(world.game) is not None
+
+
 def test_carry_reads_the_virtualstore_copy(world, tmp_path):
     first_install(world)
     vs = tmp_path / "vs.ini"

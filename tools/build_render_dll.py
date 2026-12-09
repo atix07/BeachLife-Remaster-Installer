@@ -27,6 +27,15 @@ kernels and pool), 32-bit like the game's DLL: the passes timed at 1..8
 threads on generated full-screen buffers. Run it as
 `OUT_DIR/bench.exe [width height]` (default 2560 1440).
 
+`--loader` builds the runtime loader (`native/loader/loader.c`), the
+32-bit `ijl15.dll` that takes the place of the game's JPEG library, into
+`assets/loader/` reproducibly (/Brepro) and writes `LOADER.json` beside it;
+`--loader-observe OUT_DIR` builds the observe build (BLR_OBSERVE: the
+exports skip the status test) into OUT_DIR, for a gate launch.
+`--passcheck OUT_DIR` builds `passcheck.exe`
+(`native/loader/test/passcheck.c`), the 32-bit test helper with which
+`tests/test_loader_proxy.py` loads the loader beside the player's library.
+
 MSVC is found through `vcvars32.bat` / `vcvars64.bat`: vswhere when it is
 installed, else the standard Visual Studio folders.
 """
@@ -62,6 +71,20 @@ DLL_LINK_FLAGS = ("/Brepro", "/DYNAMICBASE", "/NXCOMPAT")
 # (API-MS-Win-Core-Synch-l1-2-0, an API set the loader maps to KERNELBASE on
 # Windows 8+; KERNEL32.dll does not export them).
 LIBS = ("synchronization.lib",)
+
+# The runtime loader (native/loader): no C runtime (/Zl, /NODEFAULTLIB, its
+# own entry point, no /GS cookie), kernel32 and user32 only, plus the
+# player's library through an import library made from ijl15_game.def.
+# loader_sources_sha256 hashes these switches too.
+LOADER_NATIVE = ROOT / "native" / "loader"
+LOADER_ASSETS = ROOT / "assets" / "loader"
+LOADER_JSON = LOADER_ASSETS / "LOADER.json"
+LOADER_NAME = "ijl15.dll"
+LOADER_CL_FLAGS = ("/nologo", "/O1", "/W4", "/GS-", "/Zl", "/LD", "/Brepro")
+LOADER_LINK_FLAGS = ("/Brepro", "/DYNAMICBASE", "/NXCOMPAT", "/NODEFAULTLIB",
+                     "/ENTRY:blr_dll_main")
+LOADER_LIBS = ("kernel32.lib", "user32.lib")
+PASSCHECK_EXE = "passcheck.exe"
 
 VCVARS = {"x86": "vcvars32.bat", "x64": "vcvars64.bat"}
 
@@ -115,23 +138,37 @@ def find_vcvars(arch: str) -> Path:
     raise FileNotFoundError(f"{VCVARS[arch]} (Visual Studio with the C++ tools)")
 
 
-def _msvc(arch: str, workdir: Path, cl_args: list) -> None:
-    """Run `cl` with `cl_args` under vcvars for `arch`, in `workdir`."""
+def _vc(arch: str, workdir: Path, tool: str, args: list) -> None:
+    """Run the MSVC `tool` (cl, lib) with `args` under vcvars for `arch`, in
+    `workdir`."""
     vcvars = find_vcvars(arch)
     workdir.mkdir(parents=True, exist_ok=True)
     bat = workdir / "build.cmd"
     # vcvars prints a harmless "'vswhere.exe' is not recognized" when vswhere
-    # is not on PATH: silence it. cl's own output is what matters.
+    # is not on PATH: silence it. The tool's own output is what matters.
     bat.write_text(
         "@echo off\r\n"
         f'call "{vcvars}" >nul 2>&1\r\n'
         f'cd /d "{workdir}"\r\n'
-        "cl " + " ".join(cl_args) + "\r\n"
+        f"{tool} " + " ".join(args) + "\r\n"
         "exit /b %errorlevel%\r\n", encoding="ascii")
     r = subprocess.run(["cmd", "/d", "/c", str(bat)], capture_output=True,
                        text=True, cwd=workdir)
     if r.returncode != 0:
-        raise RuntimeError(f"cl failed ({r.returncode}):\n{r.stdout}{r.stderr}")
+        raise RuntimeError(f"{tool} failed ({r.returncode}):\n{r.stdout}{r.stderr}")
+
+
+def _msvc(arch: str, workdir: Path, cl_args: list) -> None:
+    """Run `cl` with `cl_args` under vcvars for `arch`, in `workdir`."""
+    _vc(arch, workdir, "cl", cl_args)
+
+
+def _import_lib(workdir: Path, def_file: Path, out_name: str) -> Path:
+    """A 32-bit import library made from `def_file` (lib /DEF), in workdir."""
+    lib = workdir / out_name
+    _vc("x86", workdir, "lib",
+        ["/nologo", "/Brepro", "/MACHINE:X86", f'/DEF:"{def_file}"', f'/OUT:"{lib}"'])
+    return lib
 
 
 def build_test_lib(out_dir: Path) -> Path:
@@ -175,6 +212,91 @@ def build_loadcheck(out_dir: Path) -> Path:
     return exe
 
 
+def build_loader(out_dir: Path = LOADER_ASSETS, observe: bool = False,
+                 unhookable: bool = False) -> Path:
+    """Build the 32-bit runtime loader, ijl15.dll, into out_dir,
+    reproducibly (/Brepro), and return its path. The plain build into
+    assets/loader also writes LOADER.json beside it; `observe` defines
+    BLR_OBSERVE (the exports skip the status test); `unhookable` defines
+    BLR_TEST_UNHOOKABLE (a TEST build whose hook cannot be armed: it looks
+    for an export msvcrt does not have). Neither ever goes into assets/:
+    ValueError for such a build into assets/loader."""
+    out_dir = Path(out_dir).resolve()
+    if (observe or unhookable) and out_dir == LOADER_ASSETS.resolve():
+        raise ValueError(f"the observe and test builds never go into {LOADER_ASSETS}")
+    dll = out_dir / LOADER_NAME
+    work = out_dir / "_build"
+    try:
+        game_lib = _import_lib(work, LOADER_NATIVE / "ijl15_game.def", "ijl15_game.lib")
+        _msvc("x86", work,
+              [*LOADER_CL_FLAGS, *(("/DBLR_OBSERVE",) if observe else ()),
+               *(("/DBLR_TEST_UNHOOKABLE",) if unhookable else ()),
+               f'/Fo"{work.as_posix()}/"', f'"{LOADER_NATIVE / "loader.c"}"',
+               f'/Fe"{dll}"',
+               "/link", *LOADER_LINK_FLAGS,
+               f'/DEF:"{LOADER_NATIVE / "ijl15.def"}"',
+               f'/IMPLIB:"{work / "ijl15.lib"}"',
+               *LOADER_LIBS, f'"{game_lib}"'])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if not dll.is_file():
+        raise RuntimeError(f"cl reported success but {dll} is missing")
+    if out_dir == LOADER_ASSETS.resolve() and not (observe or unhookable):
+        LOADER_JSON.write_text(json.dumps({
+            "sources_sha256": loader_sources_sha256(),
+            "dll_sha256": _file_sha256(dll),
+            "toolset": _cl_version(),
+        }, indent=2) + "\n", encoding="ascii")
+    return dll
+
+
+def build_passcheck(out_dir: Path) -> Path:
+    """Build the 32-bit passcheck.exe (a test helper, no C runtime) into
+    out_dir and return its path. It imports ijl15.dll (ordinal 1) and
+    msvcrt.dll's __set_app_type, both through import libraries made from .def
+    files."""
+    out_dir = Path(out_dir).resolve()
+    exe = out_dir / PASSCHECK_EXE
+    test = LOADER_NATIVE / "test"
+    work = out_dir / "_build"
+    try:
+        crt = _import_lib(work, test / "msvcrt.def", "msvcrt_import.lib")
+        ijl = _import_lib(work, LOADER_NATIVE / "ijl15.def", "ijl15_import.lib")
+        _msvc("x86", work,
+              ["/nologo", "/O1", "/W4", "/GS-", "/Zl", f'/Fo"{work.as_posix()}/"',
+               f'"{test / "passcheck.c"}"', f'/Fe"{exe}"',
+               "/link", "/NODEFAULTLIB", "/ENTRY:passcheck_main",
+               "/SUBSYSTEM:CONSOLE", "kernel32.lib", "user32.lib",
+               f'"{crt}"', f'"{ijl}"'])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if not exe.is_file():
+        raise RuntimeError(f"cl reported success but {exe} is missing")
+    return exe
+
+
+def _hash_tree(h, folder: Path) -> None:
+    """Each *.c, *.h and *.def at the top of `folder`, sorted by name: its
+    name, then its bytes with CRLF read as LF."""
+    files = sorted(p for p in folder.iterdir()
+                   if p.is_file() and p.suffix in (".c", ".h", ".def"))
+    for p in files:
+        h.update(p.name.encode("ascii") + b"\0")
+        h.update(p.read_bytes().replace(b"\r\n", b"\n"))
+        h.update(b"\0")
+
+
+def loader_sources_sha256() -> str:
+    """sha256 over the loader's switches (LOADER_CL_FLAGS, LOADER_LINK_FLAGS,
+    LOADER_LIBS) and native/loader's *.c, *.h and *.def (top level only:
+    test/ is not shipped), as sources_sha256 does for the renderer."""
+    h = hashlib.sha256()
+    for flag in LOADER_CL_FLAGS + ("/link",) + LOADER_LINK_FLAGS + ("libs",) + LOADER_LIBS:
+        h.update(b"flag\0" + flag.encode("ascii") + b"\0")
+    _hash_tree(h, LOADER_NATIVE)
+    return h.hexdigest()
+
+
 def sources_sha256() -> str:
     """sha256 over native/render/*.c, *.h and *.def, sorted by name, each
     file's name then its bytes, and then the DLL's compiler and linker
@@ -186,12 +308,7 @@ def sources_sha256() -> str:
     h = hashlib.sha256()
     for flag in DLL_CL_FLAGS + ("/link",) + DLL_LINK_FLAGS + ("libs",) + LIBS:
         h.update(b"flag\0" + flag.encode("ascii") + b"\0")
-    files = sorted(p for p in NATIVE.iterdir()
-                   if p.is_file() and p.suffix in (".c", ".h", ".def"))
-    for p in files:
-        h.update(p.name.encode("ascii") + b"\0")
-        h.update(p.read_bytes().replace(b"\r\n", b"\n"))
-        h.update(b"\0")
+    _hash_tree(h, NATIVE)
     return h.hexdigest()
 
 
@@ -248,22 +365,32 @@ def build_dll(out_dir: Path = ASSETS) -> Path:
     return dll
 
 
-def check() -> int:
-    """0 when BUILD.json matches the sources and the committed DLL. Hashes
-    only: needs no compiler."""
+def _stale(record: Path, dll: Path, sources: str, what: str) -> list:
+    """The reasons `dll` and its `record` (BUILD.json / LOADER.json) are
+    stale against `sources` (a sources hash), or []."""
     try:
-        rec = json.loads(BUILD_JSON.read_text(encoding="ascii"))
-        dll_hash = _file_sha256(ASSETS / DLL_NAME)
+        rec = json.loads(record.read_text(encoding="ascii"))
+        dll_hash = _file_sha256(dll)
     except (OSError, ValueError) as exc:
-        print(f"stale: {exc}", file=sys.stderr)
-        return 1
+        return [str(exc)]
     bad = []
-    if rec.get("sources_sha256") != sources_sha256():
-        bad.append("native/render sources changed since the DLL was built")
+    if rec.get("sources_sha256") != sources:
+        bad.append(f"{what} sources changed since {dll.name} was built")
     if rec.get("dll_sha256") != dll_hash:
-        bad.append("BeachLifeRender.dll does not match BUILD.json")
-    for msg in bad:
-        print(f"stale: {msg}; run python tools/build_render_dll.py",
+        bad.append(f"{dll.name} does not match {record.name}")
+    return bad
+
+
+def check() -> int:
+    """0 when BUILD.json matches the renderer's sources and the committed
+    DLL, and LOADER.json the loader's sources and assets/loader/ijl15.dll.
+    Hashes only: needs no compiler."""
+    bad = [(m, "") for m in _stale(BUILD_JSON, ASSETS / DLL_NAME,
+                                   sources_sha256(), "native/render")]
+    bad += [(m, " --loader") for m in _stale(LOADER_JSON, LOADER_ASSETS / LOADER_NAME,
+                                             loader_sources_sha256(), "native/loader")]
+    for msg, flag in bad:
+        print(f"stale: {msg}; run python tools/build_render_dll.py{flag}",
               file=sys.stderr)
     return 1 if bad else 0
 
@@ -272,13 +399,21 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     what = ap.add_mutually_exclusive_group()
     what.add_argument("--check", action="store_true",
-                      help="exit 1 if assets/render/ is stale (hashes only)")
+                      help="exit 1 if assets/render/ or assets/loader/ is stale "
+                           "(hashes only)")
     what.add_argument("--test-lib", metavar="OUT_DIR", type=Path,
                       help="build the x64 render_test.dll into OUT_DIR")
     what.add_argument("--bench", metavar="OUT_DIR", type=Path,
                       help="build the 32-bit bench.exe into OUT_DIR")
     what.add_argument("--loadcheck", metavar="OUT_DIR", type=Path,
                       help="build the 32-bit loadcheck.exe test helper into OUT_DIR")
+    what.add_argument("--loader", action="store_true",
+                      help="build the runtime loader ijl15.dll into assets/loader "
+                           "and write LOADER.json")
+    what.add_argument("--loader-observe", metavar="OUT_DIR", type=Path,
+                      help="build the loader's observe build into OUT_DIR")
+    what.add_argument("--passcheck", metavar="OUT_DIR", type=Path,
+                      help="build the 32-bit passcheck.exe test helper into OUT_DIR")
     args = ap.parse_args(argv)
     if args.check:
         return check()
@@ -289,10 +424,16 @@ def main(argv=None) -> int:
             print(build_loadcheck(args.loadcheck))
         elif args.test_lib:
             print(build_test_lib(args.test_lib))
+        elif args.loader or args.loader_observe:
+            dll = (build_loader(args.loader_observe, observe=True)
+                   if args.loader_observe else build_loader())
+            print(f"{dll} ({dll.stat().st_size} bytes)")
+        elif args.passcheck:
+            print(build_passcheck(args.passcheck))
         else:
             dll = build_dll()
             print(f"{dll} ({dll.stat().st_size} bytes)")
-    except (FileNotFoundError, RuntimeError) as exc:
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0

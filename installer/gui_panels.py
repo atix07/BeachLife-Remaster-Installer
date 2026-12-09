@@ -4,12 +4,13 @@ pre-selection from the manifest or the live INI), Game files and About.
 import sys
 from pathlib import Path
 
-from installer import platforms, steps
+from installer import editions, platforms, steps
 from installer import gui_widgets as W
 from installer.gui_layout import (ABOUT_LINE, ACTS_GAP, ADD_MENU_ROW, ADVANCED,
-    APPLY_UNWRITABLE, CONTROLS_LABEL, CURSORS_LABEL, FILE_ROWS, LICENCES,
-    LICENCES_TITLE, MENU_ADDED, MENU_REMOVED, MENU_ROW, MULTICORE_LABEL, NO_MENU_ENTRY,
-    OPTIONS_NOTE, PANEL, PANELS, PANEL_PAD_X, PANEL_PAD_Y, PANEL_TITLE_H,
+    APPLY_UNWRITABLE, CONTROLS_LABEL, CURSORS_LABEL, FILE_ROWS, LANGUAGE_LABEL,
+    LICENCES, LICENCES_TITLE, MENU_ADDED, MENU_REMOVED, MENU_ROW,
+    MULTICORE_LABEL, NO_MENU_ENTRY, OPTIONS_NOTE, OPTIONS_NOTE_ROOM, PANEL,
+    PANELS, PANEL_PAD_X, PANEL_PAD_Y, PANEL_TITLE_H,
     PILLS, RESTART_LABEL, ROW_H, SITE_LABEL, SITE_URL, SIZE, SMALL_BUTTON_H,
     TOO_LARGE, ABOUT_LINUX, WRAPPER_LABEL, _fit, _is_dir)
 
@@ -107,20 +108,32 @@ class PanelsMixin:
             self.canvas, self.px(x), self.px(y), w, self.px(SMALL_BUTTON_H),
             label, command, kind, size=size, enabled=enabled))
 
-    def row_y(self, body, i):
-        """The middle of panel row `i` in `body` (base px)."""
-        return body[1] + ROW_H * i + ROW_H / 2
+    def row_y(self, body, i, pitch=ROW_H):
+        """The middle of panel row `i` in `body` (base px), rows `pitch`
+        apart."""
+        return body[1] + pitch * i + pitch / 2
 
-    def _rule(self, body, i):
-        y = self.px(body[1] + ROW_H * (i + 1))
+    def _rule(self, body, i, pitch=ROW_H):
+        y = self.px(body[1] + pitch * (i + 1))
         self.canvas.create_line(self.px(body[0]), y, self.px(body[2]), y,
                                 fill=W.RULE, width=max(1, self.px(1.3)))
 
+    def _language_choices(self):
+        """Options -> Language: the languages the installed remaster was made
+        in (its manifest's), in the game's order; [] before an install, and
+        for a remaster of one language (nothing to switch)."""
+        made = self.view.made if self._remastered() else None
+        held = set(getattr(made, "languages", None) or [])
+        names = [e.name for e in editions.EDITIONS if e.name in held]
+        return names if len(names) > 1 else []
+
     def _options_body(self, body):
         """Mockup 4: Resolution, HUD size, Picture scaling (Windows), the
-        three tick boxes, DDrawCompat when the Advanced fold is open, the
-        note (or why Apply could not run)."""
-        x0, _, x1, _ = body
+        Language of a remaster made in more than one, the three tick boxes,
+        DDrawCompat when the Advanced fold is open, the note (or why Apply
+        could not run). Rows are ROW_H apart, closer when there are so many
+        that the note would reach the buttons."""
+        x0, _, x1, y1 = body
         width = self.px(x1 - x0)
         size = self.px(SIZE["row"])
         windows = self._windows()
@@ -131,27 +144,35 @@ class PanelsMixin:
         if windows:
             rows.append(("scaling", "Picture scaling", self.display_filter_var,
                          list(steps.FILTER_LABELS.values())))
-        for i, (name, label, var, values) in enumerate(rows):
-            self._add(name, W.Cycler(self.canvas, self.px(x0),
-                                     self.px(self.row_y(body, i)), label, var,
-                                     values, size=size, width=width))
-            self._rule(body, i)
+        languages = self._language_choices()
+        if languages:
+            rows.append(("language", LANGUAGE_LABEL, self.language_var,
+                         languages))
         ticks = [("controls", CONTROLS_LABEL, self.controls_var),
                  ("cursors", CURSORS_LABEL, self.cursors_var),
                  ("multicore", MULTICORE_LABEL, self.multicore_var)]
         if windows and self.advanced_open:
             ticks.append(("wrapper", WRAPPER_LABEL, self.wrapper_var))
+        n = len(rows) + len(ticks)
+        skipped = len(slots) < len(steps.SLOTS)
+        room = y1 - body[1] - 8 - OPTIONS_NOTE_ROOM - (20 if skipped else 0)
+        pitch = min(ROW_H, int(room // n))
+        for i, (name, label, var, values) in enumerate(rows):
+            self._add(name, W.Cycler(self.canvas, self.px(x0),
+                                     self.px(self.row_y(body, i, pitch)),
+                                     label, var, values, size=size,
+                                     width=width))
+            self._rule(body, i, pitch)
         for j, (name, label, var) in enumerate(ticks, start=len(rows)):
             self._add(name, W.TickBox(self.canvas, self.px(x0),
-                                      self.px(self.row_y(body, j)), label,
-                                      var, size=size, width=width))
-            self._rule(body, j)
-        n = len(rows) + len(ticks)
-        top = body[1] + ROW_H * n + 8
+                                      self.px(self.row_y(body, j, pitch)),
+                                      label, var, size=size, width=width))
+            self._rule(body, j, pitch)
+        top = body[1] + pitch * n + 8
         # "Larger than this screen" is drawn whenever slots were skipped,
         # and shown for the slot chosen now (`_show_too_large`).
         self._too_large_id = None
-        if len(slots) < len(steps.SLOTS):
+        if skipped:
             self._too_large_id = self._text(x0, top, TOO_LARGE, SIZE["note"],
                                             fill=W.AMBER, anchor="nw",
                                             width=width)
@@ -355,6 +376,11 @@ class PanelsMixin:
         the game has it now (`_made_options`)."""
         try:
             self._set_choices(self._made_options(made))
+            # Options -> Language starts on the language the game is set to
+            # now (the manifest's edition), when there is one to switch.
+            choices = self._language_choices()
+            edition = getattr(made, "edition", "")
+            self.language_var.set(edition if edition in choices else "")
         except Exception as exc:                       # noqa: BLE001
             self.log(f"Could not read the remaster's options: {exc}")
 
@@ -381,3 +407,4 @@ class PanelsMixin:
                                                     steps.HUD_SCALES["auto"]))
         self.display_filter_var.set(steps.FILTER_LABELS.get(
             o.display_filter, steps.FILTER_LABELS["smooth"]))
+        self.language_var.set(o.language or "")

@@ -2,8 +2,10 @@
 
 Order matters, and most of it is forced rather than chosen:
 
-* the exe is patched first, from `BeachLife-backup.exe`, because everything
-  downstream assumes the patched binary's geometry
+* the loader goes in first: `BeachLife.exe` itself is never written (the
+  loader patches the game in memory), so step 1 only puts the original exe
+  back over an older install's patched one, then installs the loader and the
+  patch file for the chosen options
 * fonts and cursors are GENERATED from the player's own game files, so they
   need the originals still in place
 * the island sprites are re-cut from art that has to be on disk first, and
@@ -32,15 +34,20 @@ have to be seeded before it could work at all. Copying finished files is
 smaller, faster and has fewer ways to go wrong. The two `scenarioscreen`
 PNGs still ship, because `make_islands.py` cuts the island frames from them.
 """
+import errno
+import os
 import re
 import shutil
-import struct
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from installer import editions
+from installer import backup, blp, editions, manifest
 from installer.editions import ENGLISH
+from installer.preflight import (BACKUP_NAME, EXE_NAME, LEGACY_BACKUP_NAME,
+                                 is_v11_build)
 
 SLOTS = ["1280x720", "1366x768", "1920x1080", "2560x1440"]
 FRONTEND = "1920x1080"
@@ -48,7 +55,7 @@ CURSOR_SIZE = 48
 LOADING_SCREENS = 6
 CREDITS_FONT = "5,6,21"
 FONT_SCALE = "1.5"
-REMASTER_VERSION = "1.4"
+REMASTER_VERSION = "2.0"
 
 ISLAND_SPRITES = [f"ui3_fe_ss_island{i}" for i in range(1, 13)]
 CAMERA_SPRITES = ["ui3_cam_c_top", "ui3_cam_c_bottom", "ui3_cam_c_left",
@@ -80,6 +87,10 @@ class Options:
     # "wine" installs no DDrawCompat (it crashes under Wine, whose own
     # DirectDraw works); `wrapper` and `display_filter` are ignored then.
     target: str = "windows"
+    # BeachLife.ini [Language] Language=, by edition name ("German"): one of
+    # the languages the install remastered (Options -> Language, a disc's
+    # chosen language). "" keeps the folder's own.
+    language: str = ""
 
 
 TARGETS = ("windows", "wine")
@@ -112,19 +123,81 @@ class Step:
     tool: str | None = None
 
 
+def _wxh(text: str) -> tuple[int, int]:
+    w, h = text.lower().split("x")
+    return int(w), int(h)
+
+
+def patch_kwargs(cursors: bool, controls: bool) -> dict:
+    """The patcher's arguments for an install, as keyword arguments for
+    patch_beachlife.patch_image, from the constants above. No install step
+    runs the patcher: tools/build_patch_file.py builds the four patch files
+    the loader step installs with exactly these."""
+    return {
+        "targets": {i: _wxh(r) for i, r in enumerate(SLOTS)},
+        "zoom_fix": 0,
+        "camera_fix": True,
+        "frontend": _wxh(FRONTEND),
+        "loading_bar": _wxh(FRONTEND),
+        "loading_screens": LOADING_SCREENS,
+        "photo_mode": True,
+        "credits_font": tuple(int(v) for v in CREDITS_FONT.split(",")),
+        "cursors": CURSOR_SIZE if cursors else None,
+        "controls": bool(controls),
+        "wide_zoom": True,
+        "hud_scale": True,
+        "fast_render": True,
+    }
+
+
+def _remastered(edition, languages) -> list:
+    """The languages to remaster, in `EDITIONS` order: `languages`, or the
+    current `edition` alone. The current one must be among them."""
+    chosen = [edition] if languages is None else list(languages)
+    if edition not in chosen:
+        raise ValueError(f"the current language {edition.name} is not among "
+                         f"the languages to remaster "
+                         f"({', '.join(e.name for e in chosen)})")
+    return [e for e in editions.EDITIONS if e in chosen]
+
+
+def _skipped(langs, left_out) -> tuple[list[str], list[str]]:
+    """(HUD scripts, GUI scripts) of the left-out languages that no
+    remastered language loads: make_hud_tier builds no tier from those, and
+    check_gui leaves them alone. A HUD script no held language loads at all
+    (GUI_Polish.ble in an English folder) is still built, as it always was."""
+    keep = {n for e in langs for n in (e.main_menu, e.gamewon, e.hud)}
+    out = [e for e in left_out if e not in langs]
+    huds = sorted({e.hud for e in out} - keep)
+    scripts = sorted({n for e in out for n in (e.main_menu, e.gamewon, e.hud)}
+                     - keep)
+    return huds, scripts
+
+
 def build(game_dir, payload_dir, options, log=None,
-          edition=ENGLISH) -> list[Step]:
+          edition=ENGLISH, languages=None, left_out=()) -> list[Step]:
     """The whole install, as steps that can be run and counted.
 
-    `edition` is the language the game loads (preflight detects it). It
-    decides which text file, which menu scripts and which button sprites are
-    touched, and which stock font the front-end fonts are generated from.
+    `edition` is the language the game loads (preflight detects it, or the
+    player chose it). `languages` are every language to remaster
+    (preflight's `Report.languages`, as editions; None: `edition` alone);
+    `left_out` the ones the folder holds that the dry run left out. Each
+    remastered language gets its own text (labels, badge), menu scripts (a
+    script two languages share, once), buttons and menu fonts (one pair per
+    font family: FeFont16/16b from GuiFont8/8b, FeFontPol16/16b from
+    GuiFontPol8/8b). A left-out language gets nothing, and its HUD tiers
+    are not built. With one language the plan is exactly the one-language
+    install's.
     """
     from installer.runner import run_tool
 
     if options.target not in TARGETS:
         raise ValueError(
             f"unknown target {options.target!r}; expected one of TARGETS {TARGETS}")
+    langs = _remastered(edition, languages)
+    left_out = [e if isinstance(e, editions.Edition) else editions.by_name(e)
+                for e in left_out]
+    skip_huds, skip_scripts = _skipped(langs, left_out)
     game_dir, payload_dir = Path(game_dir), Path(payload_dir)
     scripts_dir = payload_dir / "scripts"
     plan: list[Step] = []
@@ -136,30 +209,18 @@ def build(game_dir, payload_dir, options, log=None,
     def action(label, fn):
         plan.append(Step(label, fn))
 
+    def named(label, e):
+        """The label, with the language when there is more than one."""
+        return f"{label} ({e.name})" if len(langs) > 1 else label
+
     # --- 1. the executable -------------------------------------------------
-    patch_argv = [
-        "--src", "BeachLife-backup.exe", "--dst", "BeachLife.exe",
-        "--slot0", SLOTS[0], "--slot1", SLOTS[1],
-        "--slot2", SLOTS[2], "--slot3", SLOTS[3],
-        "--zoom-fix", "--camera-fix",
-        "--frontend", FRONTEND,
-        "--loading-bar", FRONTEND,
-        "--loading-screens", str(LOADING_SCREENS),
-        "--photo-mode", "--credits-font", CREDITS_FONT,
-        # zoom level 2 on screens wider than the map: centred, sea past the
-        # sides. Reads the twelve maps beside --src to choose the sea blocks.
-        "--wide-zoom",
-        # the in-game HUD at 1.25x / 1.75x; needs the tier files built below
-        "--hud-scale",
-        # the renderer's loader stub; harmless with no DLL beside the exe
-        "--fast-render",
-    ]
-    if options.cursors:
-        patch_argv += ["--cursors", str(CURSOR_SIZE)]
-    if options.controls:
-        patch_argv += ["--controls"]
-    tool("Patching the game executable", "patch_beachlife.py", patch_argv)
-    # Beside the exe; the patched exe looks for it at start-up and runs
+    # BeachLife.exe stays the player's original: the loader (installed as
+    # ijl15.dll) patches the game in memory from BeachLifeRemaster.blp. An
+    # older install's patched exe is replaced by its pristine backup first.
+    action("Putting the original game executable back", _exe_restorer(game_dir))
+    action("Installing the remaster loader",
+           _loader_installer(game_dir, payload_dir, options, log))
+    # Beside the exe; the patched game looks for it at start-up and runs
     # its original code when it is not there.
     if options.multicore:
         action("Installing the multi-core renderer",
@@ -169,11 +230,12 @@ def build(game_dir, payload_dir, options, log=None,
         action("Removing any old renderer files", _renderer_remover(game_dir))
 
     # The binary slots, these labels and DDrawCompat's SupportedResolutions
-    # must all agree or a mode is listed but dead.
-    text_file = f"Data/{edition.text}"
-    tool("Updating the resolution list", "relabel_resolutions.py",
-         ["--slot0", SLOTS[0], "--slot1", SLOTS[1],
-          "--slot2", SLOTS[2], "--slot3", SLOTS[3], "--text", text_file])
+    # must all agree or a mode is listed but dead. Every language's own text.
+    for e in langs:
+        tool(named("Updating the resolution list", e), "relabel_resolutions.py",
+             ["--slot0", SLOTS[0], "--slot1", SLOTS[1],
+              "--slot2", SLOTS[2], "--slot3", SLOTS[3],
+              "--text", f"Data/{e.text}"])
     # --- 2. generated from the player's own files --------------------------
     action("Preparing the toolchain's reference copies",
            _seed_tool_backups(game_dir))
@@ -182,24 +244,44 @@ def build(game_dir, payload_dir, options, log=None,
              "make_cursors.py", ["--size", str(CURSOR_SIZE)])
     # Polish text needs the GuiFontPol* atlases, which are CP1250; gen_fonts
     # picks the codepage from the source font's family.
-    family = edition.font_family
-    tool("Generating the front-end font", "gen_fonts.py",
-         ["--only", f"{family}8", "--scale", FONT_SCALE, "--as", "FeFont16"])
-    tool("Generating the front-end font (bold)", "gen_fonts.py",
-         ["--only", f"{family}8b", "--scale", FONT_SCALE, "--as", "FeFont16b"])
+    # Polish's are FeFontPol16/16b, the names its MainMenu_pol.ble declares,
+    # so both families' fonts sit side by side when Polish is one of several.
+    families = {}
+    for e in langs:
+        families.setdefault(e.font_family, e)
+    for family, e in families.items():
+        which = "" if len(families) == 1 or family == ENGLISH.font_family \
+            else f"{e.name} "
+        tool(f"Generating the {which}front-end font", "gen_fonts.py",
+             ["--only", f"{family}8", "--scale", FONT_SCALE,
+              "--as", e.font("FeFont16")])
+        tool(f"Generating the {which}front-end font (bold)", "gen_fonts.py",
+             ["--only", f"{family}8b", "--scale", FONT_SCALE,
+              "--as", e.font("FeFont16b")])
 
     # --- 3. the script changes --------------------------------------------
+    # Each language's own copy of every patched script; a script several
+    # languages load (Intro.ble, gamewon.ble) once, patched as the current
+    # language's when it loads it.
     for name in sorted(_ble_patches(payload_dir)):
-        action(f"Updating {edition.script_for(name)}",
-               _ble_applier(game_dir, payload_dir, name, edition))
+        done = set()
+        for e in langs:
+            target = e.script_for(name)
+            if target in done:
+                continue
+            done.add(target)
+            owner = edition if edition.script_for(name) == target else e
+            action(f"Updating {target}",
+                   _ble_applier(game_dir, payload_dir, name, owner))
 
     # AFTER the patches and the fonts, both of which it checks against:
     # set_version_text.py measures the rendered badge against the widget box
     # in MainMenu.ble and refuses to write a string that would not fit. Run
     # earlier, it sees the stock 95x15 box built for 800x600 and fails.
-    tool("Setting the version badge", "set_version_text.py",
-         ["--remaster", REMASTER_VERSION, "--text", text_file,
-          "--menu", f"Data/Script/GUI/{edition.main_menu}"])
+    for e in langs:
+        tool(named("Setting the version badge", e), "set_version_text.py",
+             ["--remaster", REMASTER_VERSION, "--text", f"Data/{e.text}",
+              "--menu", f"Data/Script/GUI/{e.main_menu}"])
 
     # --- 4. the screens ----------------------------------------------------
     action("Installing the remastered screens",
@@ -217,8 +299,9 @@ def build(game_dir, payload_dir, options, log=None,
     tool("Enlarging the scenario photos", "make_scenario_pics.py", [])
     tool("Resizing the photo-mode camera frame", "make_camera_frame.py",
          ["--res", FRONTEND])
-    tool("Scaling the front-end buttons", "make_fe_buttons.py",
-         ["--lang", edition.suffix])
+    for e in langs:
+        tool(named("Scaling the front-end buttons", e), "make_fe_buttons.py",
+             ["--lang", e.suffix])
 
     # The first import copies the 467 MB archive to modding/backup/Sprites/,
     # which is why this is the slow part of the install.
@@ -232,7 +315,7 @@ def build(game_dir, payload_dir, options, log=None,
         tool(f"Installing camera sprite {name}", "blsprite.py",
              ["--import", name, "--indir", "modding/camera_frame/new",
               "--resize"])
-    for name in (edition.sprite(n) for n in BUTTON_SPRITES):
+    for name in (e.sprite(n) for e in langs for n in BUTTON_SPRITES):
         tool(f"Installing button sprite {name}", "blsprite.py",
              ["--import", name, "--indir", "modding/fe_buttons/new",
               "--resize"])
@@ -244,16 +327,20 @@ def build(game_dir, payload_dir, options, log=None,
     # and it APPENDS to the sprite archive, whose 467 MB backup the first
     # `blsprite --import` makes. Run before that import, the backup would
     # already hold the tier sprites. The verification (section 7) follows it.
-    tool("Building the 1.25x HUD", "make_hud_tier.py", ["--tier", "15"])
-    tool("Building the 1.75x HUD", "make_hud_tier.py", ["--tier", "20"])
+    # A left-out language's own HUD script gets no tiers: the dry run left
+    # it out, and its tiers might not build (`_skipped`).
+    skip = [a for name in skip_huds for a in ("--skip", name)]
+    tool("Building the 1.25x HUD", "make_hud_tier.py", ["--tier", "15"] + skip)
+    tool("Building the 1.75x HUD", "make_hud_tier.py", ["--tier", "20"] + skip)
 
     # --- 6. configuration --------------------------------------------------
     action("Writing the configuration",
            _config_writer(game_dir, payload_dir, options, edition, log))
 
     # --- 7. verification ---------------------------------------------------
-    tool("Verifying the HUD tiers", "make_hud_tier.py", ["--check"])
-    tool("Verifying the GUI scripts", "check_gui.py", [])
+    tool("Verifying the HUD tiers", "make_hud_tier.py", ["--check"] + skip)
+    tool("Verifying the GUI scripts", "check_gui.py",
+         [a for name in skip_scripts for a in ("--skip", name)])
     tool("Verifying the sprite archive", "blsprite.py", ["--check"])
 
     return plan
@@ -286,16 +373,16 @@ def _ble_patches(payload_dir) -> list[str]:
 def _ble_applier(game_dir, payload_dir, name, edition=ENGLISH):
     """Apply the patch for English script `name` to the edition's own copy.
 
-    For English this is exactly `ble_diff.apply_diff`. For a localised
-    edition the script's language-specific names are mapped to English and
-    back around it; see editions.py.
+    For English this is exactly `ble_diff.apply_diff`. A localised edition's
+    own script takes its own patch when the payload has one (the real
+    localised menus), else the English one with the script's
+    language-specific names mapped to English and back around it; see
+    editions.py.
     """
     def run():
         target = (Path(game_dir) / "Data" / "Script" / "GUI"
                   / edition.script_for(name))
-        patch = ble_dir(payload_dir) / (name + ".diff")
-        with open(patch, encoding="latin-1", newline="") as f:
-            text = f.read()
+        text = editions.diff_for(ble_dir(payload_dir), name, edition)
         # Binary throughout: .ble files are CRLF and text mode rewrites them.
         result, _ = editions.apply_patch(target.read_bytes(), text, edition)
         target.write_bytes(result)
@@ -353,6 +440,173 @@ def _island_art_copier(game_dir, payload_dir):
     return run
 
 
+# The runtime loader's files (fixed names: the loader DLL reads them), as
+# backup names them: GAME_LIBRARY is the game's own ijl15.dll, which the
+# install renames RENAMED_LIBRARY; the loader takes the library's name.
+GAME_LIBRARY = backup.GAME_LIBRARY
+RENAMED_LIBRARY = backup.RENAMED_LIBRARY
+PATCH_FILE = backup.PATCH_FILE
+LOADER_NAME = GAME_LIBRARY           # the loader, in the payload and the game
+LOADER_DIR = "loader"                # in the payload
+# The tool the loader step imports (not runs) for the sea table; Step.tool
+# names only tools a step runs, so tools/build_payload.py adds this one.
+SEA_TOOL = "sea_fill.py"
+
+
+def _exe_restorer(game_dir):
+    """BeachLife.exe back to the original: when it is not the v1.1 build
+    and a BeachLife-backup.exe (or the legacy name) that is, is beside it,
+    copy that over it; otherwise nothing. The v1.1 build is the English
+    original by its md5 or the wrapped European and Polish exe by its build
+    hash (`is_v11_build`). Only an install made by 1.2 to 1.4 has a patched
+    exe (a reinstall's restore already puts the exe back from the same file;
+    this step does not depend on that)."""
+    def run():
+        game = Path(game_dir)
+        exe = game / EXE_NAME
+        if exe.is_file() and is_v11_build(exe):
+            return
+        for name in (BACKUP_NAME, LEGACY_BACKUP_NAME):
+            pristine = game / name
+            if pristine.is_file() and is_v11_build(pristine):
+                shutil.copy2(pristine, exe)
+                return
+    return run
+
+
+def _sea(game_dir, payload_dir, log) -> tuple[bytes, bytes]:
+    """`--wide-zoom`'s sea table and map keys for the folder's own maps,
+    from `sea_fill` (as the patcher computed them). Any failure costs only
+    the table: zeros match no map, and every map takes the exe's own
+    fallback -- the patcher's rule, with its words."""
+    from installer.runner import load_tool
+    if log:
+        log("  choosing the sea blocks from the twelve maps...")
+    try:
+        sea_fill = load_tool(SEA_TOOL, Path(payload_dir) / "scripts")
+        table = sea_fill.build_table(str(game_dir))
+        keys = sea_fill.key_bytes(str(game_dir))
+        if len(table) != blp.SEA_TABLE or len(keys) != blp.SEA_KEYS:
+            raise ValueError(f"{len(table)} table bytes, {len(keys)} key bytes")
+    except Exception as e:                           # noqa: BLE001 -- fail soft
+        if log:
+            log(f"  WARNING: cannot read the maps ({type(e).__name__}: {e});")
+            log("  every map uses the edge fallback: its own edge blocks, mirrored")
+        return bytes(blp.SEA_TABLE), bytes(blp.SEA_KEYS)
+    return table, keys
+
+
+# An on-access scanner holding a file just written refuses a rename for a
+# moment: access denied (5) or a sharing violation (32). Tried again, as
+# scripts/fs_retry.py does for removals.
+REPLACE_TRIES = 20
+REPLACE_DELAY = 0.1
+_HELD_WINERRORS = {5, 32}
+_HELD_ERRNOS = {errno.EACCES, errno.EBUSY}
+
+
+def _held(exc: OSError) -> bool:
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror in _HELD_WINERRORS
+    return exc.errno in _HELD_ERRNOS
+
+
+def _replace(src, dst) -> None:
+    """os.replace, tried again while a scanner holds the file; the last
+    failure, or any other, propagates."""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if not _held(exc) or attempt + 1 >= REPLACE_TRIES:
+                raise
+        time.sleep(REPLACE_DELAY)
+
+
+def _tmp_prefix(path: Path) -> str:
+    """The prefix of `_write_atomic`'s temporary files for `path`."""
+    return f".{path.stem}-"
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    """Write through a temporary file beside `path`, then os.replace: a
+    reader never sees half a file, and a failure leaves the old one whole."""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=_tmp_prefix(path),
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        _replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _loader_installer(game_dir, payload_dir, options, log=None):
+    """The runtime loader in place of the game's JPEG library.
+
+    Everything is read and checked before the folder changes: the loader,
+    the patch file for the options (`blp.variant_name`), and the sea table
+    of the folder's maps written into it. Then the patch file goes in, the
+    game's `ijl15.dll` is renamed `ijl15_game.dll` -- only when there is no
+    ijl15_game.dll yet: when there is, `ijl15.dll` is a loader (or the
+    library put back beside it) and renaming it would lose the player's
+    library -- and the loader takes its name. Both files are written
+    atomically; temporary files an earlier, killed run left are removed
+    first."""
+    def run():
+        game, src = Path(game_dir), Path(payload_dir) / LOADER_DIR
+        loader = src / LOADER_NAME
+        variant = src / blp.variant_name(options.cursors, options.controls)
+        for p in (loader, variant):
+            if not p.is_file():
+                raise FileNotFoundError(f"missing loader file: {p}")
+        loader_bytes = loader.read_bytes()
+        shipped = variant.read_bytes()
+        blp.load(shipped)                            # a damaged payload stops here
+        data = blp.with_sea(shipped, *_sea(game, payload_dir, log))
+
+        library, renamed = game / GAME_LIBRARY, game / RENAMED_LIBRARY
+        if not renamed.exists():
+            if not library.is_file():
+                raise FileNotFoundError(
+                    f"the game's {GAME_LIBRARY} is missing from {game}; the game "
+                    f"needs it. Put it back (reinstall Beach Life), then install "
+                    f"again.")
+            if backup.is_a_loader(library.read_bytes()):
+                raise RuntimeError(
+                    f"{GAME_LIBRARY} is the remaster's loader but the game's own "
+                    f"JPEG library ({RENAMED_LIBRARY}) is missing from {game}. Put "
+                    f"the game's {GAME_LIBRARY} back (reinstall Beach Life), then "
+                    f"install again.")
+
+        remove_stale_temporaries(game)
+        _write_atomic(game / PATCH_FILE, data)
+        if not renamed.exists():
+            _replace(library, renamed)
+        _write_atomic(library, loader_bytes)
+    return run
+
+
+def remove_stale_temporaries(game_dir) -> None:
+    """`_write_atomic`'s temporary files for the loader and the patch file
+    (`.ijl15-*.tmp`, `.BeachLifeRemaster-*.tmp`), left by a run killed
+    between writing one and renaming it. One that cannot be removed now is
+    left for the next run."""
+    game = Path(game_dir)
+    for name in (GAME_LIBRARY, PATCH_FILE):
+        for p in game.glob(_tmp_prefix(Path(name)) + "*.tmp"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
 RENDERER_FILES = ("BeachLifeRender.dll", "BeachLifeRender.ini")
 
 
@@ -408,33 +662,21 @@ def _renderer_remover(game_dir):
 def read_multicore(game_dir) -> bool:
     """The multi-core tick box's starting state for this game folder.
 
-    Unticked only when the folder's BeachLife.exe is a fast-render build (it
-    has a `.fastr` section) and BeachLifeRender.dll is not beside it: an
-    install with the option off. Ticked in every other case: a stock game, a
-    v1.2 install (no `.fastr`), an install with the DLL, or an exe that
-    cannot be read.
+    Ticked when BeachLifeRender.dll is beside the exe; else the install
+    record's choice; else (a stock game, an unreadable record) ticked. The
+    exe says nothing: the loader patches it in memory, so on disk it is
+    always the original.
     """
     game_dir = Path(game_dir)
     if (game_dir / "BeachLifeRender.dll").exists():
         return True
-    return ".fastr" not in _pe_section_names(game_dir / "BeachLife.exe")
-
-
-def _pe_section_names(exe) -> list[str]:
-    """The section names in a PE file's header; [] when it cannot be read."""
     try:
-        with open(exe, "rb") as f:
-            head = f.read(0x1000)
-        pe = struct.unpack_from("<I", head, 0x3C)[0]
-        if head[pe:pe + 4] != b"PE\0\0":
-            return []
-        count, opt_size = struct.unpack_from("<H12xH", head, pe + 6)
-        table = pe + 24 + opt_size
-        return [head[table + 40 * i:table + 40 * i + 8].rstrip(b"\0")
-                .decode("latin-1") for i in range(count)
-                if table + 40 * (i + 1) <= len(head)]
-    except (OSError, struct.error):
-        return []
+        made = manifest.read(game_dir)
+    except manifest.ManifestError:
+        return True
+    if made is None:
+        return True
+    return bool((made.options or {}).get("multicore", True))
 
 
 def _config_writer(game_dir, payload_dir, options, edition=ENGLISH, log=None):
@@ -468,6 +710,10 @@ def _config_writer(game_dir, payload_dir, options, edition=ENGLISH, log=None):
             # INI of its own was detected from its text file, and Language=0
             # would point it at a text_uk.ble it does not have.
             set_language(ini, edition.index)
+        if options.language:
+            # The player's choice (Options -> Language, a disc's language):
+            # the runner has checked it is one the install remastered.
+            set_language(ini, language_index(options.language))
         set_resolution(ini, options.resolution)
         set_hud_scale(ini, options.hud_scale)
         if not wine:
@@ -661,17 +907,40 @@ def set_cpu_affinity(ini_path, multicore: bool) -> None:
     path.write_bytes(b"\n".join(kept))
 
 
+def language_index(name: str) -> int:
+    """`Language=` for an edition's name; ValueError for a name that is not
+    one (editions.by_name would quietly give English)."""
+    for e in editions.EDITIONS:
+        if e.name == name:
+            return e.index
+    raise ValueError(f"unknown language {name!r}; expected one of "
+                     f"{', '.join(e.name for e in editions.EDITIONS)}")
+
+
 def set_language(ini_path, index) -> None:
-    """Set `[Language] Language=` in an INI that already has the key."""
+    """Set `[Language] Language=`, every other line kept; the key (and its
+    section) is added when the INI lacks it. Same binary / CRLF handling as
+    `set_resolution`."""
     path = Path(ini_path)
     lines = path.read_bytes().decode("latin-1").splitlines()
-    section = None
+    section, found, last = None, False, None
     for i, line in enumerate(lines):
         stripped = line.strip().lower()
         if stripped.startswith("["):
             section = stripped
-        elif section == "[language]" and stripped.startswith("language="):
-            lines[i] = f"Language={index}"
+            if section == "[language]":
+                last = i
+        elif section == "[language]":
+            if stripped.replace(" ", "").startswith("language="):
+                lines[i] = f"Language={index}"
+                found = True
+            elif stripped:
+                last = i
+    if not found:
+        if last is None:
+            lines += ["[Language]", f"Language={index}"]
+        else:
+            lines.insert(last + 1, f"Language={index}")
     path.write_bytes(("\r\n".join(lines) + "\r\n").encode("latin-1"))
 
 

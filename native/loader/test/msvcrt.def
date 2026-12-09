@@ -1,0 +1,5 @@
+; passcheck.exe imports __set_app_type from msvcrt.dll statically (lib /DEF),
+; so that msvcrt is mapped before the loader's DllMain, as in the game.
+LIBRARY msvcrt
+EXPORTS
+    __set_app_type

@@ -18,7 +18,7 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 
 <br><br>
 
-<a href="https://github.com/atix07/BeachLife-Remaster/releases/latest"><img src="https://img.shields.io/badge/latest-v1.4-ff7a59?style=flat-square" alt="Latest release: v1.4"></a>
+<a href="https://github.com/atix07/BeachLife-Remaster/releases/latest"><img src="https://img.shields.io/badge/latest-v2.0-ff7a59?style=flat-square" alt="Latest release: v2.0"></a>
 <img src="https://img.shields.io/github/downloads/atix07/BeachLife-Remaster/total?style=flat-square&label=downloads&color=2ea44f&cacheSeconds=21600" alt="Downloads">
 <img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square&logo=windows&logoColor=white" alt="Windows">
 <img src="https://img.shields.io/badge/platform-Linux_(experimental)-8a8a8a?style=flat-square&logo=linux&logoColor=white" alt="Linux (experimental)">
@@ -28,17 +28,47 @@ today's screens, with remastered menus, modern controls and its crashes fixed.
 
 ---
 
-> ### 🆕 New in 1.4
-> - **Clear about your copy.** When the launcher cannot remaster a game, it
->   now says exactly what you have and why: a copy-protected European or
->   Polish edition, the original v1.0, or the US _Virtual Resort: Spring
->   Break_ release, and what the remaster needs instead.
-> - **Somewhere to play it anyway.** Copies the remaster cannot patch are
->   pointed to [OpenBeach](https://openbeach.app), a free, open-source remake
->   with built-in mod support.
+> ### 🆕 New in 2.0
+> - **Your `BeachLife.exe` stays the original.** The launcher no longer
+>   changes the exe. It puts a small loader in place of the game's JPEG
+>   library (`ijl15.dll`; the game's own is kept as `ijl15_game.dll`) and adds
+>   a patch file, `BeachLifeRemaster.blp`: the remaster is applied in memory
+>   when the game starts. An install of 1.2, 1.3 or 1.4 updates in place (run
+>   the new launcher and press **UPDATE**; it puts your original exe back
+>   first), and **Uninstall remaster** puts back the game's own files.
+> - **More copies.** Besides **the English v1.1 CD**, which has **no copy
+>   protection** (the reference copy, and the one the remaster has been played
+>   on most), the launcher now remasters **the European multi-language
+>   pressing**, in French, Italian, German, Spanish and Polish, as **version
+>   1.0 or 1.1**, from a game folder or from its disc image. It is the pressing
+>   Eidos' Polish 1.1 patch updates.
+> - **A version 1.0 copy is updated for you.** It is updated to 1.1 first
+>   with **Eidos' official Polish 1.1 patch** (`blife11pl.zip`, which updates
+>   every language of that pressing), applied by the launcher itself. The
+>   launcher downloads it from patches-scrolls.de, so **the internet is
+>   needed**, or you choose the zip you already have. The remaster never hosts
+>   the patch. The update stays: uninstalling the remaster leaves the game at
+>   version 1.1.
+> - **Copy-protected copies.** The European pressing's exe is copy-protected
+>   (SecuROM). The launcher accepts it and never asks for or checks the disc:
+>   **the game asks for its disc when it starts**, as it always did. Nothing
+>   removes or bypasses the protection. Copy-protected copies **have not been
+>   seen running past their disc check** (see
+>   [What has been tested](#what-has-been-tested)).
+> - **Every language remastered.** Every language the copy holds gets the
+>   remastered menus, their buttons, the version badge and the HUD, including
+>   the Polish letters, which got new front-end fonts. Installing from a disc,
+>   you choose the language; afterwards **Options → Language** switches it at
+>   any time. If `BeachLife.ini` is set by hand to a language the install did
+>   not remaster, **PLAY** refuses and says so.
+> - **What does not work:** a modified `BeachLife.exe` (changed by another
+>   tool or another patch, or with its copy protection removed), the first
+>   English disc (UK version 1.0), and the European pressings that Eidos'
+>   **European** 1.1 patch updates. See [What you need](#-what-you-need).
 >
-> 1.3 brought the launcher, installing from your disc, multi-core rendering
-> and Linux (experimental).
+> 1.4 made the launcher clear about which copies it supports, and 1.3 brought
+> the launcher, installing from your disc, multi-core rendering and Linux
+> (experimental).
 
 ## ✨ What you get
 
@@ -78,8 +108,9 @@ gone.
 <td valign="top">
 
 ### 💿 Straight from your disc
-Point the launcher at your English v1.1 disc or `.iso` and it installs the
-game and the remaster in one go.
+Point the launcher at your **English v1.1 CD** or your **European disc**
+(the one Eidos' Polish patch updates, where you choose the language), or at
+its `.iso`, and it installs the game and the remaster in one go.
 
 </td>
 </tr>
@@ -94,8 +125,9 @@ so big screens stay smooth.
 <td valign="top">
 
 ### 🛡️ Safe to install
-The launcher finds your game by itself and backs everything up first. One
-button puts your original game back: a **one-click undo**.
+The launcher finds your game by itself, backs everything up first and
+never changes `BeachLife.exe`. **Uninstall remaster** puts your original
+game back.
 
 </td>
 </tr>
@@ -128,18 +160,29 @@ button puts your original game back: a **one-click undo**.
 
 | | |
 | --- | --- |
-| 🏝️ **The game** | _Beach Life_ **version 1.1, English**: the later English CD, installed, or the disc itself (.iso or the drive). Its `BeachLife.exe` is **1,617,920 bytes**, dated 22 October 2002, and the main menu shows a version number |
-| 🔖 **Not supported** | The first English disc (v1.0); the European and Polish editions, whose `BeachLife.exe` is copy-protected (SecuROM) and cannot be patched; the US _Virtual Resort: Spring Break_ release, which has a different exe. The launcher tells you which one you have |
-| 🪟 **Windows** | That's all. No Python, no extra downloads — everything is in the zip |
+| 🏝️ **The game** | _Beach Life_, installed or the disc itself (.iso or the drive), as one of: **the English v1.1 CD** (the later English CD, with **no copy protection**; its `BeachLife.exe` is **1,617,920 bytes**, dated 22 October 2002, and the main menu shows a version number), or **the European multi-language pressing that Eidos' Polish 1.1 patch updates**, version 1.1 or **1.0**, in French, Italian, German, Spanish or Polish. The launcher tells you which you have |
+| 🔄 **Version 1.0** | Of that European pressing: the launcher updates it to 1.1 with Eidos' Polish patch, which it downloads from patches-scrolls.de, so **it needs the internet**, unless you give it the patch file (the window asks, or `--patch-file`). The patch is never shipped with the launcher or hosted by the remaster. The update stays: uninstalling the remaster leaves the game at version 1.1 |
+| 🔒 **Copy-protected copies** | That European pressing's `BeachLife.exe` is wrapped in SecuROM. The launcher installs and remasters it and says so: "This copy is copy-protected (SecuROM): the game asks for its disc when it starts." It never asks for or checks the disc, and nothing removes or bypasses the protection. **Not seen running past its disc check yet** (see the note below) |
+| 🚫 **Modified exes** | Not supported. The remaster patches the game's code at exact addresses, so it works only on the exact builds it was made for. The launcher checks `BeachLife.exe` and refuses one that does not match, before it changes anything: an exe changed by another tool or another patch, or with its copy protection removed, is refused |
+| 🔖 **Not supported** | **The first English disc** (UK version 1.0, or updated to 1.1 with Eidos' UK patch) and **the European pressings Eidos' European 1.1 patch updates**: their official version 1.1 is a different build of the game, which the remaster does not fit (covering it would take a second patch file, made for that build); the launcher refuses their version 1.0 before it changes anything. Also the US _Virtual Resort: Spring Break_ release, which has a different exe, and a disc of another layout. The launcher tells you which one you have, before it changes anything |
+| 🪟 **Windows** | That's all. No Python, nothing else to install — everything is in the zip (a version 1.0 copy also needs Eidos' patch, above) |
 | 🐧 **Or Linux** | Experimental, see [Linux](#-linux-experimental) below. Wine 10.0 or newer, which the launcher can download for you |
 | ⏱️ **Five minutes** | Most of it is a one-time backup of the game's sprite file |
 
-> **Don't have this English v1.1 version?** The remaster patches that one
-> version only. Any other copy of Beach Life (the European, Polish, first
-> English or US _Virtual Resort: Spring Break_ discs) plays in
-> [OpenBeach](https://openbeach.app), a free, open-source remake of the game
-> with built-in mod support. It reads your own disc or `.iso`, in the browser
-> or on your PC.
+<a id="what-has-been-tested"></a>
+
+> **What has been tested.** The English v1.1 CD is the reference copy, and the
+> one the remaster has been played on most. For the European pressing, the
+> update to 1.1, the install and the launcher's checks are tested against a
+> real European disc. **Copy-protected copies have not been seen running past
+> their disc check:** nobody working on the remaster has their disc. If
+> something does not fit, the loader that applies the remaster checks the
+> game's code in memory and refuses with a message, never half-way.
+>
+> **A copy the launcher cannot use** (the US _Virtual Resort: Spring Break_
+> release, say) plays in [OpenBeach](https://openbeach.app), a free,
+> open-source remake of the game with built-in mod support. It reads your own
+> disc or `.iso`, in the browser or on your PC.
 
 ## 🚀 How to install
 
@@ -150,7 +193,10 @@ button puts your original game back: a **one-click undo**.
    If it doesn't, click **Choose game folder…** and pick the folder that
    contains **`BeachLife.exe`**. No installed game, only the disc? Use the
    right-hand tile: **Choose disc image…** (or a disc drive or folder) unpacks
-   the game and remasters it in one go.
+   the game and remasters it in one go. A disc with several languages (the
+   European one) shows a **Language** row: pick yours there.
+   A version 1.0 copy shows a note that it is updated to 1.1 first
+   (the internet is needed).
 4. Press **INSTALL REMASTER**, or first open **Options** to pick your
    resolution, the HUD size and the picture scaling.
 5. If the game is in `Program Files`, the launcher says it cannot write there
@@ -169,8 +215,8 @@ launcher. Your saves and your in-game settings are kept.
 
 | file | md5 |
 | --- | --- |
-| `Beach-Life-Remaster-Windows.zip` (Windows) | `53b3190c3f5f0ab4ff61c05fd786b7fd` |
-| `Beach-Life-Remaster-Linux.tar.gz` (Linux) | `d0ec9df251acd1fbc3f0596c3f2ebee4` |
+| `Beach-Life-Remaster-Windows.zip` (Windows) | `fd72fad4e0ecf013da0a4e3c18d44584` |
+| `Beach-Life-Remaster-Linux.tar.gz` (Linux) | `8b60b70947ce6c0258df19a4fdc1810e` |
 
 > 🛟 **Your files are safe.** Everything is backed up before a single change is
 > made, and if anything goes wrong it is all put back automatically, and the
@@ -178,12 +224,22 @@ launcher. Your saves and your in-game settings are kept.
 > your original files.
 
 **No installed game, only the disc?** The window's disc tile does it (above),
-with the **English v1.1** disc; any other disc is refused with the reason. The
-command line can too (see **Command line** below): it builds the game from
-your own Beach Life disc (an .iso image, or the folder or drive that holds the
-disc's files):
-`BeachLifeRemaster.exe --from-disc Beachlife.iso --game-dir C:\Games\BeachLife`.
-The folder must not exist yet or be empty; add `--check` to only test the disc.
+with the English version 1.1 disc or the European disc Eidos' Polish patch
+updates; the first English disc, another European pressing, a disc of
+another layout, or the US release is refused with the reason, before
+anything is unpacked. The command line can too (see
+**Command line** below): it builds the game from your own Beach Life disc (an
+.iso image, or the folder or drive that holds the disc's files):
+`BeachLifeRemaster.exe --from-disc Beachlife.iso --game-dir C:\Games\BeachLife`,
+and for the European disc `--language Polish` (or French, Italian, German,
+Spanish). The folder must not exist yet or be empty; add `--check` to only
+test the disc.
+
+**Another language later.** Once installed, **Options → Language** lists the
+languages your copy holds and switches between them (press **Apply**). The
+European disc holds five, and the install remasters all of them. If a
+language's files do not fit the remaster, the launcher names it as left out
+and the others still install.
 
 ## ⌨️ Controls
 
@@ -248,8 +304,10 @@ folder, with the same steps:
 ## ↩️ How to uninstall
 
 Open the launcher, then **Game files** → **Uninstall remaster**. Everything
-goes back to how it was, including removing `ddraw.dll` and the folders the
-install created. (The command line's `--restore` does the same.)
+goes back to how it was: the game's own `ijl15.dll` is put back, and
+`ddraw.dll`, the loader's files and the folders the install created are
+removed. A European copy that was updated from version 1.0 stays at 1.1.
+(The command line's `--restore` does the same.)
 
 ## ❓ Common problems
 
@@ -271,8 +329,10 @@ The launcher isn't code-signed (that costs money). Click **More info** →
 Some scanners flag _any_ app packaged with PyInstaller, because some malware is
 packaged the same way. You don't have to just trust me: all of the code is in
 this repository, MIT licensed and unobfuscated, and the launcher prints every
-single thing it does as it runs. On Windows it never uses the internet. On
-Linux it connects only when you press **DOWNLOAD WINE**. At release, the big
+single thing it does as it runs. It uses the internet only when it has to:
+to download Eidos' official 1.1 patch for a version 1.0 copy (and it names
+itself in the request, `BeachLifeRemaster/<version>`, never a browser), and,
+on Linux, when you press **DOWNLOAD WINE**. At release, the big
 scanners on VirusTotal (Microsoft, Kaspersky, ESET, BitDefender) report the
 launcher, its zip and the renderer DLL clean; a few small heuristic engines
 flag one or more of them.
@@ -284,44 +344,116 @@ flag one or more of them.
 
 <br>
 
-The patches go into exact spots in one exact file, so on any other version they
-would produce a broken game that _looks_ installed — the installer stops instead.
-You need version 1.1, English: right-click `BeachLife.exe` → Properties, and it
-should be exactly **1,617,920 bytes**.
+The remaster's changes go into exact spots in one exact build of the game, so
+on any other exe they would produce a broken game that _looks_ installed — the
+launcher stops instead, and the loader checks the same thing again each time
+the game starts. That build is the English version 1.1 exe, exactly
+**1,617,920 bytes** (right-click `BeachLife.exe` → Properties), and the same
+build copy-protected, as Eidos' Polish 1.1 patch makes it on the European
+pressing (2,325,971 bytes). So this means another build: a copy updated with
+Eidos' UK or European patch, the US release, or a modified exe (changed by
+another tool or another patch, or with its copy protection removed), which
+is not supported.
 
 </details>
 
 <details>
-<summary><b>"…is copy-protected (SecuROM)"</b></summary>
+<summary><b>"This copy is version 1.0, but its BeachLife.exe is not the original v1.0 exe the official 1.1 update accepts"</b></summary>
 
 <br>
 
-The European and Polish retail discs install a `BeachLife.exe` wrapped in
-SecuROM copy protection, which encrypts most of its code. The remaster works by
-patching the game's own exe, so it cannot patch a protected one, and it does
-not remove the protection. The official 1.1 patch does not help: the exe it
-produces is still protected. Only the English v1.1 release ships the exe
-unprotected. **Nothing has been changed** when you see this.
-
-Your copy still plays in [OpenBeach](https://openbeach.app), a free,
-open-source remake of Beach Life that reads every retail edition from your own
-disc or `.iso`, never runs the protected exe, and has a built-in mod browser.
+The launcher updates a version 1.0 copy only with Eidos' Polish 1.1 patch,
+because that is the patch whose result is the build the remaster fits. It
+knows such a copy by its `BeachLife.exe` before it downloads or changes
+anything. The first English disc (version 1.0) and the European pressings
+that Eidos' European patch updates become another build of the game at 1.1,
+so the launcher stops here and **nothing has been changed**. A v1.0 exe that
+has been changed is refused with this same text, because it is not the
+original exe the official update accepts.
 
 </details>
 
 <details>
-<summary><b>"…its menu scripts are not laid out the way the remaster expects"</b></summary>
+<summary><b>"This copy is copy-protected (SecuROM): the game asks for its disc when it starts."</b></summary>
 
 <br>
 
-The remaster supports the English game only. The game's exe can load six
-languages, each with its own menu script, but only the English v1.1 release
-ships that exe unprotected, and localised menu scripts are not supported. Before
-changing anything the installer test-patches the scripts and stops rather than
-guess, because a half-patched menu crashes the game. **Nothing has been
-changed** when you see this. To play in your language,
-[OpenBeach](https://openbeach.app) (a free, open-source remake with mod
-support) plays every retail edition.
+The European retail discs install a `BeachLife.exe` wrapped in SecuROM copy
+protection, which encrypts most of its code. On the European pressing that
+Eidos' Polish 1.1 patch updates, this is a note, not a refusal: the launcher
+installs and remasters the copy. It never changes the exe (a small loader is
+meant to apply the remaster in memory once the protection has done its own
+start-up), it does not remove, skip or work around the protection, and it
+never asks for, looks for or checks a disc: the game asks for its disc, as it
+always did, when it starts.
+
+**A protected copy has not been seen running past its disc check.** Nobody
+working on the remaster has its disc; the update, the install and the
+launcher's checks are tested. If something does not fit, the
+loader changes nothing and shows a message saying why instead of starting a
+half-remastered game, and **Uninstall remaster** gives everything back. If you
+try it, [tell me how it went](https://github.com/atix07/BeachLife-Remaster/issues).
+
+</details>
+
+<details>
+<summary><b>"The official 1.1 patch could not be downloaded."</b></summary>
+
+<br>
+
+A version 1.0 copy of the European pressing is updated to 1.1 with Eidos'
+official patch before the remaster goes on. The launcher downloads it from patches-scrolls.de, checks
+its size and checksum, and keeps it in its own data folder. When that fails
+(no internet, the site down), the launcher names the file it wants and its
+size ("Choose the file blife11pl.zip (602568 bytes) if you have it.") and
+opens a file dialog; on the command line, add `--patch-file PATH`. Any copy of
+the file will do, from wherever you have it, because its checksum decides.
+The file is always `blife11pl.zip`, Eidos' Polish patch, which updates every
+language of that pressing. (Eidos' European and UK patches,
+`eubeachlifep1.zip` and `ukbeachlifep1.zip`, make another build of the game,
+so the launcher never uses them.) The launcher does not ship or host the
+patch and has no other source for it. Nothing has been changed when the
+download fails.
+
+</details>
+
+<details>
+<summary><b>"… is not the version the official patch updates, so nothing was changed."</b></summary>
+
+<br>
+
+One of the game's other files is not the version Eidos' patch expects (a fan
+fix or a mod; a changed v1.0 exe is refused with the "version 1.0" text above
+instead). The update is all or nothing, as the official updater
+is, so the launcher stops before it writes anything. Put the original file
+back, or use a clean copy.
+
+</details>
+
+<details>
+<summary><b>"… is left out"</b></summary>
+
+<br>
+
+The launcher test-patches every language's menu scripts and fonts before
+installing, and stops rather than guess, because a half-patched menu crashes
+the game. A language whose files do not fit is **left out**: the install
+remasters the other languages and Details says why. If the language the game
+is set to is the one that does not fit, the launcher refuses the copy and
+**nothing has been changed** (a version 1.0 copy keeps the update, which stays
+in place and says so).
+
+</details>
+
+<details>
+<summary><b>"This language is not remastered"</b></summary>
+
+<br>
+
+PLAY refuses when `BeachLife.ini` sets `Language=` to a language the install
+did not remaster (set by hand, or its files were removed), because the game
+would start with unpatched menus and crash. Choose a language in **Options →
+Language**, or put the original `Language=` back.
 
 </details>
 
@@ -422,6 +554,8 @@ BeachLifeRemaster.exe --game-dir "..." --log-file install.log
 | `--scaling` | how the picture is scaled to your screen: `smooth` (default), `sharp` or `pixel` |
 | `--target` | `windows` (with DDrawCompat) or `wine` (without it); the default follows your system |
 | `--from-disc` | install the game from your own disc (`.iso`, or the folder or drive holding its files) into `--game-dir` first |
+| `--language` | the game's language: `English`, `French`, `Italian`, `German`, `Spanish` or `Polish` (any case). With `--from-disc`: the language the disc's files are installed in (left out: your system's when the disc has it, else its first). Otherwise: the language the remastered game is set to (left out: the one it has now) |
+| `--patch-file` | a version 1.0 copy: Eidos' official 1.1 patch (the zip), used when it cannot be downloaded. Its checksum is checked |
 | `--play` | start the remastered game (Linux: through Wine) |
 | `--get-wine` | Linux: download the Wine build the game runs on |
 | `--restore` | undo a previous install and exit |
@@ -446,7 +580,7 @@ output — and the right thing to attach to a bug report.
 
 ```
 pip install -r requirements-dev.txt
-python -m pytest                                    # about 3600 tests
+python -m pytest                                    # about 4210 tests
 python tools/build_payload.py
 python -m PyInstaller --clean --noconfirm BeachLifeRemaster.spec
 python tools/build_release.py                       # prints the md5 to publish
@@ -468,7 +602,7 @@ scripts/     the toolchain -- these do the actual work, driven unmodified
 tools/       build the payload, author the script patches, cut a release
 assets/      what ships: the screens and charts, ddraw.dll, the renderer DLL, the launcher's art, the Linux stand-in fonts
 docs/        the pictures on this page
-tests/       about 3600 fast, 15 slow (`-m slow`)
+tests/       about 4210 fast, 28 slow (`-m slow`)
 ```
 
 Three things in this build are load-bearing and should not be tidied away:
@@ -486,7 +620,10 @@ Three things in this build are load-bearing and should not be tidied away:
 `tools/make_ble_diffs.py` is the one thing that needs a development install —
 producing a script patch requires the pristine original, which is game content
 and is not in this repo. The generated patches are committed, so this only
-matters if the front-end scripts change.
+matters if the front-end scripts change. The five localised menus' patches
+(`installer/data/ble/localised/`) are rebuilt from a European copy's files
+with `python tools/make_ble_diffs.py --localised <folder at v1.1>`, after any
+change to the English menu patch (a test fails until they are).
 
 </details>
 
@@ -496,19 +633,48 @@ matters if the front-end scripts change.
 <br>
 
 - **Backup first.** Your originals go to `.remaster\backup\` inside the game
-  folder, and your untouched exe is kept beside it as `BeachLife-backup.exe`.
-  Every patch is applied from _that_ pristine copy, never from the current
-  file, so re-running always gives an identical result instead of stacking
+  folder. Every change is made from those originals, never from the current
+  files, so re-running always gives an identical result instead of stacking
   changes. If any step fails, the whole install rolls back.
-- **The exe is patched in place**, at verified offsets: every site's original
-  bytes are checked before anything is written.
-- **One exe, six languages, one supported.** `[Language]` in `BeachLife.ini`
-  picks which text and menu scripts the game loads, but only the English v1.1
-  release has an exe the remaster can patch: the European and Polish retail
-  exes are SecuROM-wrapped, and preflight names them so. The machinery that
-  would patch a localised menu script (mapping its button and font names onto
-  the English patch and back, every replaced line verified, the whole thing
-  dry-run in memory first) is kept, and refuses safely.
+- **Your `BeachLife.exe` is never changed.** The remaster's exe changes are
+  applied in memory each time the game starts, by a small loader that takes
+  the place of the game's JPEG library (`ijl15.dll`; the game's own is kept
+  beside it as `ijl15_game.dll` and still does the JPEG work) and reads
+  `BeachLifeRemaster.blp`. Before it writes anything, it checks the original
+  bytes at every place it will change; if anything differs, it changes
+  nothing and the game does not start, with a message saying so. An install
+  made by an earlier version, which patched the exe on disk, gets its
+  original exe back from `BeachLife-backup.exe` on the next update.
+- **One exe, six languages, all remastered.** `[Language]` in `BeachLife.ini`
+  picks which text and menu scripts the game loads, and the install
+  remasters every language the copy holds. Each language's menu script gets
+  its own forward-only patch (the real files differ from English's by a
+  banner, a moved box and whitespace), every replaced line is verified, and
+  the whole thing is dry-run in memory first; a language that does not fit is
+  left out, and one that does is switched in **Options → Language**. The
+  Polish fonts are their own family (CP1250). Details: `docs/reference/` in
+  the project's main repository.
+- **Version 1.0 is updated first, in Python.** Eidos' official 1.1 patch is
+  an updater exe with a packed payload; the launcher reads it (`v11patch.py`:
+  records, a modified deflate, a directory, copy/insert deltas) and applies it
+  itself, with no updater run, no registry write and no administrator prompt.
+  Every file is checked against the version the patch accepts before anything
+  is written, every new file against its checksum before it replaces the old
+  one, and the whole set swaps in or none of it does. Before the swap, the
+  exe the update would leave is rebuilt in memory and must hash to the patch
+  file's build hash. Only Eidos' Polish patch is used: its old exe is pinned
+  (the patch's own checksum and the size), so a v1.0 copy it does not take
+  is refused before anything is fetched; the European and UK patches make
+  another build. The patch is fetched by `patch_fetch.py` from the sources
+  in `installer/data/patches.json` (name, size, md5, old exe; the patch
+  itself is not in this repository), checked against the pinned md5, and
+  cached in the launcher's data folder.
+- **Copy-protected exes.** The exe is never written, and the loader is meant
+  to apply the remaster in memory after the protection's start-up (untested
+  in the game), so a wrapped exe is accepted when its `.rdata` and `.data`
+  hash to the patch file's build hash (located through the PE section
+  headers). Nothing touches the wrapper's sections, and the launcher never
+  asks for or checks a disc.
 
 </details>
 
@@ -517,11 +683,16 @@ matters if the front-end scripts change.
 
 <br>
 
-- the exe is **patched**, never distributed
+- the exe is **patched in memory**, never distributed: the patch files carry
+  the remaster's own code, and the original bytes only as hashes
 - fonts, cursors and sprite art are **regenerated** on your machine from your
   own files
-- the three changed game scripts ship as **forward-only patches** that carry
-  our new lines and a digest of the originals — never the originals themselves
+- the changed game scripts (the three English ones and the five localised
+  menus) ship as **forward-only patches** that carry our new lines and a
+  digest of the originals — never the originals themselves
+- Eidos' official 1.1 patch is **not shipped or hosted**: the launcher
+  downloads it only when a version 1.0 copy needs it, or uses the file you
+  choose
 - the screens and charts in `assets/` are **our own remasters**
 
 </details>

@@ -26,6 +26,14 @@ def disc_and_payload(tmp_path):
     return iso, payload, files
 
 
+def odd_disc(tmp_path):
+    """A Beach Life disc in a layout the launcher does not know: refused."""
+    iso, _ = build_disc(tmp_path / "other", {"BeachLife.exe": b"MZ", "Data/x": b"1"},
+                        comp_group="Odd Comp", uncomp_group="Odd Uncomp",
+                        extra_groups=[("Blanks", {"Music/x": b"x"})])
+    return iso
+
+
 @needs_pristine
 def test_a_disc_becomes_a_remastered_game(tmp_path, monkeypatch):
     iso, payload, _ = disc_and_payload(tmp_path)
@@ -46,13 +54,12 @@ def test_a_disc_becomes_a_remastered_game(tmp_path, monkeypatch):
 @needs_pristine
 def test_an_unrecognised_disc_writes_nothing(tmp_path):
     iso, payload, _ = disc_and_payload(tmp_path)
-    other, _ = build_disc(tmp_path / "other", {"BeachLife.exe": b"MZ", "Data/x": b"1"})
+    other = odd_disc(tmp_path)
     logged = []
     assert runner.install_from_disc(other, tmp_path / "game", payload, steps.Options(),
                                     logged.append, lambda *a: None) is False
     assert not (tmp_path / "game").exists()
-    assert any("This is a UK Beach Life disc. " + disc.NEEDS_ENGLISH_CD in m
-               for m in logged)
+    assert any("in a layout the launcher cannot unpack" in m for m in logged)
 
 
 @needs_pristine
@@ -94,7 +101,7 @@ def test_a_disc_refused_before_the_unpack_is_a_refusal(tmp_path):
 @needs_pristine
 def test_an_unrecognised_disc_is_a_refusal(tmp_path):
     iso, payload, _ = disc_and_payload(tmp_path)
-    other, _ = build_disc(tmp_path / "other", {"BeachLife.exe": b"MZ", "Data/x": b"1"})
+    other = odd_disc(tmp_path)
     got = []
     assert runner.install_from_disc(other, tmp_path / "game", payload,
                                     steps.Options(), quiet, lambda *a: None,
@@ -211,3 +218,84 @@ def test_cli_installs_from_a_disc(tmp_path, monkeypatch):
     rc = cli.main(["--from-disc", str(iso), "--game-dir", str(tmp_path / "game"),
                    "--payload-dir", str(payload), "--quiet"])
     assert rc == 0 and (tmp_path / "game" / "BeachLife.exe").is_file()
+
+
+# --- a European disc: one language, then the install (and its update) -------
+
+PL_INI = b"[Language]\r\nLanguage=5\r\n"
+
+
+def euro_disc(tmp_path):
+    """A synthetic European disc (Polish and French) and a payload whose
+    English manifest it is not."""
+    from test_disc import _euro
+    iso = _euro(tmp_path / "euro")
+    _, man = build_disc(tmp_path / "en", {"BeachLife.exe": b"MZ" + b"e" * 100})
+    payload = make_payload(tmp_path)
+    (payload / "disc").mkdir()
+    shutil.copy2(man, payload / "disc" / "english.json")
+    return iso, payload
+
+
+def test_a_european_disc_unpacks_the_chosen_language_then_installs(tmp_path, monkeypatch):
+    iso, payload = euro_disc(tmp_path)
+    calls = []
+
+    def install(game_dir, payload_dir, options, log, progress, on_refused=None,
+                pick_patch=None, on_updated=None):
+        calls.append((game_dir, pick_patch, on_updated))
+        return True
+    monkeypatch.setattr(runner, "install", install)
+    pick, told = object(), object()
+    logged = []
+    assert runner.install_from_disc(iso, tmp_path / "game", payload, steps.Options(),
+                                    logged.append, lambda *a: None,
+                                    language="Polish", pick_patch=pick,
+                                    on_updated=told) is True
+    assert calls == [(tmp_path / "game", pick, told)]
+    assert (tmp_path / "game" / "BeachLife.ini").read_bytes() == PL_INI
+    assert not (tmp_path / "game" / "Liens Web").exists()
+    assert "Beach Life, European disc" in logged
+
+
+def test_a_language_the_disc_lacks_is_refused_before_writing(tmp_path):
+    iso, payload = euro_disc(tmp_path)
+    got = []
+    assert runner.install_from_disc(iso, tmp_path / "game", payload, steps.Options(),
+                                    quiet, lambda *a: None, on_refused=got.append,
+                                    language="German") is False
+    assert [r.code for r in got] == ["refused"]
+    assert "German is not one of this disc's languages" in got[0].reason
+    assert not (tmp_path / "game").exists()
+
+
+def test_a_bad_language_group_fails_cleanly_through_the_runner(tmp_path, monkeypatch):
+    """Review Focus 5, end to end: the reason names the file, nothing is
+    installed, and the target is as it was found."""
+    iso, payload = euro_disc(tmp_path)
+    real_open = disc.open_source
+
+    def failing_source(path):
+        src = real_open(path)
+        real = src.read
+        start = min(f.offset for f in disc.Cabinet(real("data1.hdr")).groups["Ess_Polish"])
+
+        def read(name, offset=0, length=None):
+            if name == "data1.cab" and offset >= start:
+                raise OSError("the drive stopped reading")
+            return real(name, offset, length)
+        src.read = read
+        return src
+    monkeypatch.setattr(disc, "open_source", failing_source)
+    monkeypatch.setattr(runner, "install", lambda *a, **k: pytest.fail("installed"))
+    game = tmp_path / "game"
+    game.mkdir()
+    before = sorted(p.name for p in tmp_path.iterdir())
+    logged = []
+    assert runner.install_from_disc(iso, game, payload, steps.Options(), logged.append,
+                                    lambda *a: None, language="Polish") is False
+    assert any("the drive stopped reading" in m and
+               ("BeachLife.ini" in m or "Web Links/Eidos.url" in m) for m in logged), logged
+    assert "Nothing has been installed." in logged
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    assert game.is_dir() and not any(game.iterdir())

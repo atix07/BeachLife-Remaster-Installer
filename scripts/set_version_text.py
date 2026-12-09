@@ -91,12 +91,12 @@ def save(path, text):
 
 
 def value_span(text, key):
-    """Byte-span of the VALUE line following "key". The key must never move."""
-    needle = f'"{key}"\r\n"'
-    i = text.find(needle)
-    if i < 0:
+    """Byte-span of the VALUE line following "key". The key must never move.
+    Blank lines may sit between the two, as in the French text."""
+    m = re.search(rf'"{re.escape(key)}"[ \t\r\n]*"', text)
+    if m is None:
         sys.exit(f'key "{key}" not found in {TEXT_BLE}')
-    start = i + len(needle)
+    start = m.end()
     end = text.find('"', start)
     if end < 0:
         sys.exit(f'unterminated value for "{key}"')

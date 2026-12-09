@@ -1,5 +1,6 @@
-"""The Windows build never connects to the network, so it must not even
-import the network code: wine.py (urllib, ssl, tarfile) is a Linux-only import.
+"""The Windows window must not import the network code at start: wine.py
+(urllib, ssl, tarfile) is a Linux-only import, and net.py (urllib) is loaded
+only when the 1.1 patch is actually downloaded (patch_fetch.get).
 
 `lzma` is not on the list: the standard library's own `shutil` imports it
 (Python 3.14, checked: `import shutil` alone loads it), and the window cannot
@@ -16,7 +17,7 @@ CODE = """
 import sys
 import installer.gui
 bad = [m for m in ("urllib.request", "ssl", "http.client", "tarfile",
-                    "installer.wine")
+                    "installer.wine", "installer.net")
        if m in sys.modules]
 print(",".join(bad))
 """

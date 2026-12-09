@@ -138,14 +138,107 @@ def _snapshot(game):
             for p in game.rglob("*") if p.is_file()}
 
 
-def test_v10_is_named_before_the_script_check(tmp_path):
-    game = make_game_dir(tmp_path, b"a v1.0 exe" * 100)
-    _text_ble(game, '"MAINMENU_PLAY"\r\n"Play"\r\n')
+V10_TEXT = '"MAINMENU_PLAY"\r\n"Play"\r\n'
+V10_EXE = b"a v1.0 exe" * 100
+
+
+def make_v10(tmp_path, exe_bytes=V10_EXE, language=5, name="game"):
+    """A v1.0 folder: no v1.1 version key in its text. Polish (the
+    European pressing) by default; `language=None` leaves it English."""
+    game = make_game_dir(tmp_path, exe_bytes, name=name)
+    if language is None:
+        _text_ble(game, V10_TEXT)
+        return game
+    from installer import editions
+    edition = editions.EDITIONS[language]
+    (game / "Data" / "text_uk.ble").unlink()
+    (game / "Data" / edition.text).write_bytes(
+        bytes(b ^ 0xFF for b in V10_TEXT.encode("utf-16-le")))
+    (game / "BeachLife.ini").write_bytes(
+        f"[Language]\r\nLanguage={language}\r\n".encode())
+    return game
+
+
+def test_v10_is_named_before_the_script_check(tmp_path, monkeypatch):
+    """A v1.0 copy whose exe the official patch the launcher uses updates is
+    installable: the install updates it to 1.1 first. Its v1.0 scripts are
+    not dry-run here: preflight runs again after the update."""
+    from conftest import accept_v10_exe
+    accept_v10_exe(monkeypatch, V10_EXE)
+    game = make_v10(tmp_path)
     before = _snapshot(game)
     r = preflight.check(game)
-    assert r.state is preflight.State.UNKNOWN_BUILD
-    assert r.messages == preflight.V10_MESSAGES
+    assert r.state is preflight.State.FRESH and r.ok, r.messages
+    assert r.needs_update and not r.protected
+    assert r.messages[0] == preflight.V10_STATE
+    assert r.advisories == [preflight.V10_NOTICE]
+    assert preflight.V10_NOTICE in r.messages
+    assert r.languages == []
     assert _snapshot(game) == before
+
+
+@pytest.mark.parametrize("language", [None, 1, 5], ids=["English", "French", "Polish"])
+@pytest.mark.parametrize("exe", [V10_EXE, "wrapped"], ids=["plain", "wrapped"])
+def test_a_v10_copy_the_patch_does_not_update_is_refused_before_install(
+        tmp_path, language, exe):
+    """C1: only the pinned old exe of the official patch the launcher uses is
+    a v1.0 copy it updates (its checksum and size). Any other v1.0 copy,
+    English or European, wrapped or not, is refused by preflight, before
+    INSTALL is offered: nothing is fetched and nothing changes."""
+    exe = WRAPPED if exe == "wrapped" else exe
+    game = make_v10(tmp_path, exe, language)
+    before = _snapshot(game)
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNKNOWN_BUILD and not r.ok
+    assert not r.needs_update
+    assert r.messages == [preflight.V10_NOT_COVERED, preflight.V10_OTHER_BUILDS,
+                          preflight.OPENBEACH]
+    assert r.reason == preflight.V10_NOT_COVERED
+    assert preflight.V10_NOTICE not in r.messages
+    assert (r.md5, r.size) == (hashlib.md5(exe).hexdigest(), len(exe))
+    assert _snapshot(game) == before
+
+
+def test_an_english_v10_copy_is_refused_even_with_the_patch_s_exe(
+        tmp_path, monkeypatch):
+    """No official patch the launcher uses is a candidate for English: the
+    first English disc's patch makes another build."""
+    from conftest import accept_v10_exe
+    accept_v10_exe(monkeypatch, V10_EXE)
+    r = preflight.check(make_v10(tmp_path, language=None))
+    assert r.state is preflight.State.UNKNOWN_BUILD
+    assert r.reason == preflight.V10_NOT_COVERED
+
+
+def test_the_v10_refusal_says_what_is_covered():
+    """I1: plain and technical; no English-only, no CD advice, no claim
+    about the copy protection."""
+    assert preflight.V10_NOT_COVERED == (
+        "This copy is version 1.0, but its BeachLife.exe is not the original "
+        "v1.0 exe the official 1.1 update accepts: another pressing, or a "
+        "changed exe. Nothing has been changed.")
+    joined = preflight.V10_NOT_COVERED + " " + preflight.V10_OTHER_BUILDS
+    assert "Polish 1.1 patch" in joined and "first English disc" in joined
+    for gone in ("English only", "English CD", "unprotected", "SecuROM"):
+        assert gone not in joined, gone
+
+
+def test_patch_for_and_v10_patch(monkeypatch):
+    from conftest import accept_v10_exe
+    from installer import editions
+    for e in editions.EDITIONS:
+        assert preflight.patch_for(e) == ([] if e.is_english
+                                          else ["blife11pl.zip"]), e.name
+    assert preflight.patch_for(editions.ENGLISH, "euro") == ["blife11pl.zip"]
+    assert preflight.patch_for(editions.by_name("Polish"), "uk") == []
+    with pytest.raises(ValueError):
+        preflight.patch_for(editions.ENGLISH, "us")
+    polish = editions.by_name("Polish")
+    assert preflight.v10_patch(V10_EXE, polish) is None
+    accept_v10_exe(monkeypatch, V10_EXE)
+    assert preflight.v10_patch(V10_EXE, polish) == "blife11pl.zip"
+    assert preflight.v10_patch(V10_EXE + b"x", polish) is None
+    assert preflight.v10_patch(V10_EXE, editions.ENGLISH) is None
 
 
 def test_an_unknown_v11_style_exe_keeps_the_old_message(tmp_path):
@@ -153,7 +246,7 @@ def test_an_unknown_v11_style_exe_keeps_the_old_message(tmp_path):
     _text_ble(game, '"MAINMENU_VERSION"\r\n"V %.1f"\r\n')
     r = preflight.check(game)
     assert r.state is preflight.State.UNKNOWN_BUILD
-    assert r.messages != preflight.V10_MESSAGES
+    assert not r.needs_update and preflight.V10_NOTICE not in r.messages
     assert "not the build this remaster supports" in r.messages[0]
 
 
@@ -227,7 +320,7 @@ def test_a_localised_edition_reports_whether_its_exe_is_the_supported_one(
                           "text_polish.ble", language=5)
     r = preflight.check(game)
     assert r.md5 == preflight.PRISTINE_EXE_MD5
-    assert any("identical" in m for m in r.messages)
+    assert preflight.LOCALISED_SCRIPTS in r.messages
 
     other = make_localised(make_game_dir(tmp_path, b"y" * 1000, name="other"),
                            "text_german.ble", language=3)
@@ -657,22 +750,92 @@ def test_a_protected_exe_is_named(tmp_path):
     before = _snapshot(game)
     r = preflight.check(game)
     assert r.state is preflight.State.UNKNOWN_BUILD and not r.ok
+    md5 = hashlib.md5(WRAPPED).hexdigest()
     assert r.messages == [
         "This is the English edition of Beach Life, version 1.1, and its "
-        "BeachLife.exe is copy-protected (SecuROM). " + preflight.NEEDS_ENGLISH_EXE,
-        preflight.NEEDED_VERSION,
+        "BeachLife.exe is a build of the game the remaster does not fit.",
+        "This BeachLife.exe is copy-protected (SecuROM), which the remaster "
+        "allows, but it is not the version 1.1 build the remaster's patch "
+        f"file is made for (md5 {md5}, {len(WRAPPED):,} bytes).",
+        preflight.SUPPORTED_BUILD,
         preflight.OPENBEACH,
         preflight.NOTHING_CHANGED,
-    ], "no patch line for English: the UK patch is untested"
+    ]
     assert _snapshot(game) == before
 
 
-def test_a_protected_v10_copy_says_version_1_0(tmp_path):
-    game = make_game_dir(tmp_path, WRAPPED)
-    _text_ble(game, '"MAINMENU_PLAY"\r\n"Play"\r\n')
+def test_the_supported_build_line_names_exactly_what_is_covered():
+    """I1: no "English only", no CD to get, and the protection is not the
+    reason (a wrapped exe of the build is accepted)."""
+    assert preflight.SUPPORTED_BUILD == (
+        "The remaster fits one build of the game: the version 1.1 "
+        "BeachLife.exe of the later English CD (md5 "
+        "e1ba27d63a379b83093abc1c67a31bea, 1,617,920 bytes), and the same "
+        "build copy-protected, as Eidos' Polish 1.1 patch makes it on the "
+        "European pressing.")
+    assert preflight.NOT_THE_BUILD == "is a build of the game the remaster does not fit."
+    for gone in ("NEEDED_VERSION", "NEEDS_ENGLISH_EXE", "PATCH_KEEPS_PROTECTION"):
+        assert not hasattr(preflight, gone), gone
+
+
+def test_a_protected_v10_copy_takes_the_v10_path(tmp_path, monkeypatch):
+    # Was a "protected" refusal. A wrapped v1.0 the patch updates goes where
+    # an unwrapped one does: the update, with both notices as advisories.
+    from conftest import accept_v10_exe
+    accept_v10_exe(monkeypatch, WRAPPED)
+    game = make_v10(tmp_path, WRAPPED)
+    before = _snapshot(game)
     r = preflight.check(game)
-    assert ", version 1.0, " in r.messages[0]
-    assert r.messages != preflight.V10_MESSAGES, "protection is named first"
+    assert r.state is preflight.State.FRESH and r.ok
+    assert r.needs_update and r.protected and r.languages == []
+    assert r.advisories == [preflight.V10_NOTICE, preflight.PROTECTED_ADVISORY]
+    assert r.messages[1:3] == r.advisories
+    assert _snapshot(game) == before
+
+
+def test_an_unwritable_v10_copy_is_still_refused(tmp_path, monkeypatch):
+    from conftest import accept_v10_exe
+    accept_v10_exe(monkeypatch, V10_EXE)
+    game = make_v10(tmp_path)
+    monkeypatch.setattr(preflight, "writable", lambda folder: False)
+    r = preflight.check(game)
+    assert r.state is preflight.State.NOT_WRITABLE and not r.ok
+    assert r.needs_update
+
+
+def test_a_protected_v11_copy_is_fresh_with_the_advisory(tmp_path, wrapped_v11_exe,
+                                                         pristine_bytes):
+    game = make_game_dir(tmp_path, pristine_bytes)
+    shutil.copy2(wrapped_v11_exe, game / "BeachLife.exe")
+    before = _snapshot(game)
+    r = preflight.check(game)
+    assert r.state is preflight.State.FRESH and r.ok
+    assert r.protected
+    assert preflight.PROTECTED_ADVISORY in r.advisories
+    assert preflight.PROTECTED_ADVISORY in r.messages
+    assert r.advisories[0] == preflight.PROTECTED_ADVISORY
+    # The owner's wording: nothing about being untested (the README says it).
+    assert preflight.PROTECTED_ADVISORY == (
+        "This copy is copy-protected (SecuROM): the game asks for its disc "
+        "when it starts.")
+    assert not r.needs_update
+    assert _snapshot(game) == before
+
+
+def test_a_protected_v11_backup_is_a_reinstall(tmp_path, wrapped_v11_exe,
+                                               pristine_bytes):
+    game = make_game_dir(tmp_path, pristine_bytes)
+    shutil.copy2(wrapped_v11_exe, game / "BeachLife.exe")
+    shutil.copy2(wrapped_v11_exe, game / "BeachLife-backup.exe")
+    r = preflight.check(game)
+    assert r.state is preflight.State.REINSTALL and r.ok and r.protected
+
+
+def test_an_unwrapped_copy_is_not_protected(tmp_path, pristine_bytes):
+    r = preflight.check(make_game_dir(tmp_path, pristine_bytes))
+    assert r.state is preflight.State.FRESH
+    assert not r.protected
+    assert preflight.PROTECTED_ADVISORY not in r.messages
 
 
 def test_a_protected_localised_copy_names_its_edition(tmp_path):
@@ -680,10 +843,12 @@ def test_a_protected_localised_copy_names_its_edition(tmp_path):
     r = preflight.check(game)
     assert r.state is preflight.State.UNKNOWN_BUILD
     assert r.edition == "Polish"
-    assert r.messages[0].startswith("This is the Polish edition of Beach Life")
-    assert r.messages[0].endswith("copy-protected (SecuROM). "
-                                  + preflight.NEEDS_ENGLISH_EXE)
-    assert preflight.PATCH_KEEPS_PROTECTION in r.messages,         "the European and Polish patches keep the wrapper (proven)"
+    assert r.messages[0] == ("This is the Polish edition of Beach Life, and "
+                             "its BeachLife.exe " + preflight.NOT_THE_BUILD)
+    joined = " ".join(r.messages)
+    assert "does not help" not in joined and "English" not in joined.replace(
+        "English CD", ""), "the official patch is applied; English is not needed"
+    assert preflight.SUPPORTED_BUILD in r.messages
 
 
 def test_a_protected_backup_is_refused_even_beside_a_pristine_exe(
@@ -692,15 +857,16 @@ def test_a_protected_backup_is_refused_even_beside_a_pristine_exe(
     (game / "BeachLife-backup.exe").write_bytes(WRAPPED)
     r = preflight.check(game)
     assert r.state is preflight.State.UNKNOWN_BUILD and not r.ok
-    assert "BeachLife-backup.exe is copy-protected" in r.messages[0]
+    assert "its BeachLife-backup.exe is a build" in r.messages[0]
+    assert "BeachLife-backup.exe is copy-protected" in r.messages[1]
 
 
-def test_v10_no_longer_recommends_the_patch():
-    assert preflight.V10_MESSAGES == [
-        "This looks like Beach Life v1.0, the original release. "
-        + preflight.NEEDS_ENGLISH_EXE,
-        preflight.NEEDED_VERSION, preflight.OPENBEACH, preflight.NOTHING_CHANGED]
-    assert "patch" not in " ".join(preflight.V10_MESSAGES).lower()
+def test_the_v10_notice_is_the_constraints_text():
+    assert preflight.V10_NOTICE == (
+        "This copy is version 1.0. The launcher updates it to 1.1 with Eidos' "
+        "official patch, downloaded from patches-scrolls.de (internet "
+        "needed), then remasters it.")
+    assert not hasattr(preflight, "V10_MESSAGES"), "v1.0 is no longer refused"
 
 
 def test_a_localised_edition_refusal_names_the_version_not_an_issue(
@@ -710,22 +876,38 @@ def test_a_localised_edition_refusal_names_the_version_not_an_issue(
     r = preflight.check(game)
     assert r.state is preflight.State.UNSUPPORTED_EDITION
     assert r.messages[-2:] == [preflight.LOCALISED_SCRIPTS, preflight.OPENBEACH]
-    assert preflight.NEEDED_VERSION not in r.messages,         "it has the right exe: asking for it again reads as a contradiction"
+    assert preflight.LOCALISED_SCRIPTS == (
+        "Its BeachLife.exe is the build the remaster fits; only the menu "
+        "scripts of this language are not.")
+    assert preflight.SUPPORTED_BUILD not in r.messages,         "it has the right exe: asking for it again reads as a contradiction"
     assert "open an issue" not in " ".join(r.messages)
+    assert "English game only" not in " ".join(r.messages)
 
     other = make_localised(make_game_dir(tmp_path, b"y" * 1000, name="other"),
                            "text_german.ble", language=3)
     r = preflight.check(other)
-    assert r.messages[-2:] == [preflight.NEEDED_VERSION, preflight.OPENBEACH]
+    assert r.messages[-3:] == [
+        "Its BeachLife.exe is not the build the remaster fits either (md5 "
+        f"{hashlib.md5(b'y' * 1000).hexdigest()}, 1,000 bytes).",
+        preflight.SUPPORTED_BUILD, preflight.OPENBEACH]
 
 
-def test_an_unknown_exe_names_the_english_release(tmp_path):
+def test_a_localised_refusal_with_the_wrapped_build_does_not_blame_the_exe(
+        tmp_path, wrapped_v11_exe):
+    """I1: a wrapped exe of the build (accepted) is not "an exe that differs
+    from the supported one"."""
+    game = make_localised(make_game_dir(tmp_path, wrapped_v11_exe.read_bytes()),
+                          "text_polish.ble", language=5)
+    r = preflight.check(game)
+    assert r.state is preflight.State.UNSUPPORTED_EDITION
+    assert r.messages[-2:] == [preflight.LOCALISED_SCRIPTS, preflight.OPENBEACH]
+    assert "differs" not in " ".join(r.messages)
+
+
+def test_an_unknown_exe_names_the_supported_build(tmp_path):
     game = make_game_dir(tmp_path, b"x" * 1000)
     r = preflight.check(game)
-    assert r.messages[-1] == (
-        "Only Beach Life version 1.1, English, is supported: the unprotected "
-        "BeachLife.exe of the later English CD "
-        f"(md5 {preflight.PRISTINE_EXE_MD5}, 1,617,920 bytes).")
+    assert r.messages[-1] == preflight.SUPPORTED_BUILD
 
 
 def test_openbeach_is_suggested_with_its_mods():
@@ -739,6 +921,12 @@ def test_a_us_spring_break_folder_is_named(tmp_path):
     r = preflight.check(game)
     assert r.state is preflight.State.NOT_A_GAME_FOLDER and not r.ok
     assert r.messages == [
-        "This is the US Virtual Resort: Spring Break release (SpringBreak.exe). "
-        + preflight.NEEDS_ENGLISH_EXE,
-        preflight.NEEDED_VERSION, preflight.OPENBEACH, preflight.NOTHING_CHANGED]
+        "This is the US Virtual Resort: Spring Break release (SpringBreak.exe), "
+        "a different program the remaster does not fit.",
+        preflight.SUPPORTED_BUILD, preflight.OPENBEACH, preflight.NOTHING_CHANGED]
+
+
+def test_atoi_reads_only_ascii_digits():
+    """Task 8's minor: a superscript digit is not a digit to C's atoi."""
+    assert preflight._atoi("5") == 5 and preflight._atoi(" -3x") == -3
+    assert preflight._atoi("²") == 0 and preflight._atoi("1²") == 1

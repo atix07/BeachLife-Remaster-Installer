@@ -52,6 +52,7 @@ class Rig:
             data_dir=lambda: self.data,
             screen_size=lambda: self.screen,
             game_running=lambda game_dir: False,
+            live_ini=lambda g: (Path(g) / "BeachLife.ini", None),
             start_game=lambda game_dir, popen=None: popen(
                 [str(game_dir / "BeachLife.exe")], cwd=str(game_dir)))
         monkeypatch.setattr(cli.platforms, "current", lambda: self.platform)
@@ -382,7 +383,7 @@ def test_the_small_screen_warning_comes_before_the_run_and_again_after_it(
     where the run's output has pushed it out of sight: first and last."""
     rig.screen = (1280, 800)
 
-    def run_installing(*args):
+    def run_installing(*args, **kw):
         args[-2]("INSTALLING")                 # the runner's `log`, then `progress`
         return True
     monkeypatch.setattr(runner, "install", run_installing)

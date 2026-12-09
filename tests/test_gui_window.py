@@ -103,7 +103,8 @@ def ready(make, tmp_path, monkeypatch):
     monkeypatch.setattr(gui.launcher_state, "check_run",
                         lambda kind, game_dir, target=None: None)
 
-    def install(game, payload, options, log, progress, on_refused=None):
+    def install(game, payload, options, log, progress, on_refused=None,
+                pick_patch=None, on_updated=None):
         seen["options"] = options
         progress(1, 2, "Step one")
         log("did a thing")

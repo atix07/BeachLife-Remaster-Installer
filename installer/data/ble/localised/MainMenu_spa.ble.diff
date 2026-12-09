@@ -1,0 +1,202 @@
+# beachlife-remaster ble-patch v1
+# file: MainMenu_spa.ble
+# original-lines: 245
+# original-sha256: ca47374bcfcbeb04e34c12d4ff481773d7aab558745ed74ee3f50723470f4480
+# result-sha256: 041dd5673823c21cb93955061dd1ae975eeba2215b12a28cdd97de921e483395
+@ 0 0 e3b0c44298fc
++// FONT TABLE: one GLOBAL array at [0x5BAED8 + idx*4 + 0x2c]. A widget stores
++// the INDEX and resolves it at DRAW time (Variable: 0x004C8A4B, Text:
++// 0x004C840D), so whichever script was parsed last owns the low slots.
++// GUI.pis declares five fonts, so it owns 0-4 for as long as a game is
++// running; anything the front end keeps for itself must live at index 5 or
++// above. That is the only reason slots 3 and 4 are padded to match GUI.pis.
++//
++// WARNING -- the argument comment at the top of GUI.pis is WRONG for
++// Variable(). It documents "TextColour, Font" but the handler at 0x004AC610
++// parses the FIRST int into +0x68, and +0x68 is what indexes the font table.
++// The real order is:
++//
++//     Variable(x1, y1, x2, y2, NAME, Font, TextColour, Flags)
++//
++// Text() really is Font-then-Colour, as its comment says. Getting this
++// backwards silently recolours the text and changes no font at all.
+@ 3 0 e3b0c44298fc
++Font(GuiFont7)
++Font(Photo16)
++Font(FeFont16)
++Font(FeFont16b)
+@ 13 1 3fae45176c94
++DialogItem MainMenu(0, 0, 1920, 1080, None, 0, 0)
+@ 15 1 b3b845e9f724
++    TGA(0, 0, 1920, 1080, mainmenu.tga)
+@ 18 5 c307be8074c7
++		Button(862, 564, 0, 0, UI3_fe_mm_start_s,    None, ShowScenSel, None, MAINMENU_TIPTEXT_START)
++ 	Button(848, 636, 0, 0, UI3_fe_mm_sandbox_s,    None, PlaySandBox, None, EXTRAS_TIPTEXT_SANDBOX)
++	Button(834, 710, 0, 0, UI3_fe_mm_load_s,    None, LoadGameMenu, None, MAINMENU_TIPTEXT_LOAD)
++	Button(820, 784, 0, 0, UI3_fe_mm_extras_s,    None, ExtrasMenu, None, MAINMENU_TIPTEXT_EXTRAS)
++	Button(806, 860, 0, 0, UI3_fe_mm_exit_s,   None, ExitWindows, None, MAINMENU_TIPTEXT_WINDOWS)
+@ 24 1 3d2cad403fac
++    // Version badge, top-right. Flags bit 1 == align mode 1 == RIGHT-aligned
++    // (0x004A0123: edx = box_width - text_width), so the badge hangs off x2 --
++    // widen it by moving x1 LEFT and leave 1915 alone. Font 5 = FeFont16, the
++    // front end's own 1.5x face; ink is 21px so the box has to be taller than
++    // the shipped 15. The string itself lives in text_uk under the key
++    // MAINMENU_VERSION -- see set_version_text.py. The 20px margin is the same
++    // one the corner buttons use (make_fe_buttons.py MARGIN), so the whole
++    // front end shares one inset.
++    Variable(1600, 20, 1900, 51, MAIN_VERSION, 5, 0, 1)
+@ 52 1 de9a7f42626b
++DialogItem ScenarioScreen(0, 0, 1920, 1080, NONE, 0, 0)
+@ 55 1 e4ec72544eaf
++	TGA(0, 0, 1920, 1080, ScenarioScreen.tga)
+@ 58 1 7ad9e22405f3
++    RadioGroup(0, 0, 1920, 1080, GAME_SCENARIO_SELECT, None)
+@ 60 12 30a3148d42b0
++        RadioButton(616, 672, 0, 0, UI3_fe_ss_island1, 0, 0, None, MAINMENU_TIPTEXT_SCENARIO1)
++        RadioButton(739, 573, 0, 0, UI3_fe_ss_island2, 0, 1, None, MAINMENU_TIPTEXT_SCENARIO2)
++        RadioButton(824, 407, 0, 0, UI3_fe_ss_island3, 0, 2, None, MAINMENU_TIPTEXT_SCENARIO3)
++        RadioButton(843, 262, 0, 0, UI3_fe_ss_island4, 0, 3, None, MAINMENU_TIPTEXT_SCENARIO4)
++        RadioButton(399, 69, 0, 0, UI3_fe_ss_island5, 0, 4, None, MAINMENU_TIPTEXT_SCENARIO5)
++        RadioButton(639, 363, 0, 0, UI3_fe_ss_island6, 0, 5, None, MAINMENU_TIPTEXT_SCENARIO6)
++        RadioButton(508, 143, 0, 0, UI3_fe_ss_island7, 0, 6, None, MAINMENU_TIPTEXT_SCENARIO7)
++        RadioButton(698, 175, 0, 0, UI3_fe_ss_island8, 0, 7, None, MAINMENU_TIPTEXT_SCENARIO8)
++        RadioButton(831, 99, 0, 0, UI3_fe_ss_island9, 0, 8, None, MAINMENU_TIPTEXT_SCENARIO9)
++        RadioButton(1056, 432, 0, 0, UI3_fe_ss_island10, 0, 9, None, MAINMENU_TIPTEXT_SCENARIO10)
++        RadioButton(876, 534, 0, 0, UI3_fe_ss_island11, 0, 10, None, MAINMENU_TIPTEXT_SCENARIO11)
++        RadioButton(945, 370, 0, 0, UI3_fe_ss_island12, 0, 11, None, MAINMENU_TIPTEXT_SCENARIO12)
+@ 75 2 337e7681cf30
++    Variable(1240, 460, 1650, 486, SS_CUR_SCENARIO_TITLE, 6, 0, 2)
++
+@ 78 1 7a63fbabf491
++    Variable(1240, 492, 1650, 518, SS_CUR_SCENARIO_STATUS, 5, 0, 2)
+@ 81 1 b07440fdda3d
++    Variable(1240, 530, 1650, 900, SS_CUR_SCENARIO_DESC, 5, 0, 2)
+@ 84 2 fab8125bdeef
++	Button(20, 1000, 0, 0, UI3_fe_ss_back_s, None, ShowMainMenu, None, MAINMENU_TIPTEXT_MAINMENU)
++	Button(1663, 1000, 0, 0, UI3_fe_ss_letsgo_s, None, StartNewGame, None, MAINMENU_TIPTEXT_PLAY)
+@ 87 2 51e94758f8d4
++    // piccy for scenario -- 206x119 sprite, centred in the card's clear area
++    VariableImage(1269, 149, 1615, 349, SCENARIO_PIC_LARGE)
+@ 90 5 499f3f95056c
++    // sprite saying if in sandbox mode or not -- the localised ones are up to 265x60, so a box that size on the English one's centre and top
++    VariableImage(1310, 63, 1575, 123, SANDBOX_TITLE)
+@ 103 1 88771118df71
++DialogItem ExtrasScreen(0, 0, 1920, 1080, NONE, 0, 0)
+@ 106 1 90bb0c6a4663
++    TGA(0, 0, 1920, 1080, extrascreen.tga)
+@ 109 1 354fb4245eaa
++	Button(771, 671, 0, 0, UI3_fe_ex_credits_s,    None, CreditsMenu, None, EXTRAS_TIPTEXT_CREDITS)
+@ 112 1 166be9063174
++	Button(810, 757, 0, 0, UI3_fe_ex_reset_s,    None, ResetProgress, None, EXTRAS_TIPTEXT_RESETCAMPAIGN)
+@ 115 1 15942fc80a9b
++    Button(20, 1000, 0, 0, UI3_fe_ex_back_s, None, ShowMainMenu, None, MAINMENU_TIPTEXT_MAINMENU)
+@ 124 1 68a0a6646cf6
++DialogItem CreditsScreen(0, 0, 1920, 1080, NONE, 0, 0)
+@ 127 1 4d1e3c84df3a
++    TGA(0, 0, 1920, 1080, credits.tga)
+@ 130 1 c07e7c14ed13
++    Button(20, 1000, 0, 0, UI3_fe_ex_back_s, None, ExtrasMenu, None, MAINMENU_TIPTEXT_EXTRAS)
+@ 211 1 608b2bfd2354
++DialogItem LoadingScreen1(0, 0, 1920, 1080, NONE, 0, 0)
+@ 214 1 1d838cd95179
++    TGA(0, 0, 1920, 1080, loading_1.tga)
+@ 217 1 102b7969a90a
++    Variable(1346, 520, 1865, 546, SS_CUR_SCENARIO_TITLE, 6, 0, 2)
+@ 220 1 7a63fbabf491
++    Variable(1346, 552, 1865, 578, SS_CUR_SCENARIO_STATUS, 5, 0, 2)
+@ 223 1 b07440fdda3d
++    Variable(1346, 590, 1865, 940, SS_CUR_SCENARIO_DESC, 5, 0, 2)
+@ 231 1 15158f9d0dbe
++DialogItem LoadingScreen2(0, 0, 1920, 1080, NONE, 0, 0)
+@ 234 1 b83d62796e5d
++    TGA(0, 0, 1920, 1080, loading_2.tga)
+@ 237 1 102b7969a90a
++    Variable(1346, 520, 1865, 546, SS_CUR_SCENARIO_TITLE, 6, 0, 2)
+@ 240 1 7a63fbabf491
++    Variable(1346, 552, 1865, 578, SS_CUR_SCENARIO_STATUS, 5, 0, 2)
+@ 243 1 b07440fdda3d
++    Variable(1346, 590, 1865, 940, SS_CUR_SCENARIO_DESC, 5, 0, 2)
+@ 245 0 e3b0c44298fc
++
++//// BEGIN generated by make_loading_screens.py -- do not edit by hand
++
++////////////////////////////////////////////////////////////////////////////////////
++//
++// Loading screen 3
++//
++
++DialogItem LoadingScreen3(0, 0, 1920, 1080, NONE, 0, 0)
++{
++    // back drop
++    TGA(0, 0, 1920, 1080, loading_3.tga)
++
++    // scenario title
++    Variable(1346, 520, 1865, 546, SS_CUR_SCENARIO_TITLE, 6, 0, 2)
++    
++    // scenario status
++    Variable(1346, 552, 1865, 578, SS_CUR_SCENARIO_STATUS, 5, 0, 2)
++
++    // scenario description
++    Variable(1346, 590, 1865, 940, SS_CUR_SCENARIO_DESC, 5, 0, 2)
++}
++
++////////////////////////////////////////////////////////////////////////////////////
++//
++// Loading screen 4
++//
++
++DialogItem LoadingScreen4(0, 0, 1920, 1080, NONE, 0, 0)
++{
++    // back drop
++    TGA(0, 0, 1920, 1080, loading_4.tga)
++
++    // scenario title
++    Variable(1346, 520, 1865, 546, SS_CUR_SCENARIO_TITLE, 6, 0, 2)
++    
++    // scenario status
++    Variable(1346, 552, 1865, 578, SS_CUR_SCENARIO_STATUS, 5, 0, 2)
++
++    // scenario description
++    Variable(1346, 590, 1865, 940, SS_CUR_SCENARIO_DESC, 5, 0, 2)
++}
++
++////////////////////////////////////////////////////////////////////////////////////
++//
++// Loading screen 5
++//
++
++DialogItem LoadingScreen5(0, 0, 1920, 1080, NONE, 0, 0)
++{
++    // back drop
++    TGA(0, 0, 1920, 1080, loading_5.tga)
++
++    // scenario title
++    Variable(1346, 520, 1865, 546, SS_CUR_SCENARIO_TITLE, 6, 0, 2)
++    
++    // scenario status
++    Variable(1346, 552, 1865, 578, SS_CUR_SCENARIO_STATUS, 5, 0, 2)
++
++    // scenario description
++    Variable(1346, 590, 1865, 940, SS_CUR_SCENARIO_DESC, 5, 0, 2)
++}
++
++////////////////////////////////////////////////////////////////////////////////////
++//
++// Loading screen 6
++//
++
++DialogItem LoadingScreen6(0, 0, 1920, 1080, NONE, 0, 0)
++{
++    // back drop
++    TGA(0, 0, 1920, 1080, loading_6.tga)
++
++    // scenario title
++    Variable(1346, 520, 1865, 546, SS_CUR_SCENARIO_TITLE, 6, 0, 2)
++    
++    // scenario status
++    Variable(1346, 552, 1865, 578, SS_CUR_SCENARIO_STATUS, 5, 0, 2)
++
++    // scenario description
++    Variable(1346, 590, 1865, 940, SS_CUR_SCENARIO_DESC, 5, 0, 2)
++}
++//// END generated by make_loading_screens.py

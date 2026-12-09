@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "pristine_md5": "e1ba27d63a379b83093abc1c67a31bea",
+  "inputs_sha256": "32f547296a76498d3d3e51de7da723d93128a470cedfb1f21e8f805af2a1d49b",
+  "files": {
+    "BeachLifeRemaster-c0k0.blp": "0f1b139e0613e6a4a7f4927660d43815d1f8bb9630e49dfaa13faa737bb6877d",
+    "BeachLifeRemaster-c0k1.blp": "cf21b1ed5c87e79e47a21907a070b35e02ccb9ce4997a56a84e86d324d4501df",
+    "BeachLifeRemaster-c1k0.blp": "865efd65230b5fddb3937edcbfdd2ea8a8533b229790274fbfcc962d9c89d2cc",
+    "BeachLifeRemaster-c1k1.blp": "b71eb8635fbdf0852d64a1bf96656223a54bc65d4c72be16ae4961e75562b859"
+  }
+}

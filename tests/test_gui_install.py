@@ -20,7 +20,7 @@ import pytest
 tk = pytest.importorskip("tkinter")       # no tkinter in the Linux test Python
 
 from installer import gui, gui_art, launcher_state, preflight, runner, steps
-from installer import gui_layout
+from installer import gui_layout, gui_runs, patch_fetch
 from tkinter import messagebox
 from installer import gui_widgets as W
 from installer.launcher_state import Kind, View
@@ -138,9 +138,15 @@ class Runner:
         self.gate = None
         self.then = None
         self.refuse = None
+        self.picks = []          # each run's pick_patch, in order
+        self.languages = []      # each disc install's language
+        self.updated = False     # the run updates a v1.0 copy first
+        self.on_updated = None   # the last install's on_updated
 
     def _go(self, name, args, log, progress, on_refused=None):
         self.calls.append((name, args, threading.current_thread()))
+        if self.updated and self.on_updated is not None:
+            self.on_updated()
         if self.refuse is not None:
             log(self.refuse.reason)
             on_refused(self.refuse)
@@ -155,12 +161,19 @@ class Runner:
             self.then()
         return self.result
 
-    def install(self, game, payload, options, log, progress, on_refused=None):
+    def install(self, game, payload, options, log, progress, on_refused=None,
+                pick_patch=None, on_updated=None):
+        self.picks.append(pick_patch)
+        self.on_updated = on_updated
         return self._go("install", (str(game), options), log, progress,
                         on_refused)
 
     def install_from_disc(self, disc, target, payload, options, log, progress,
-                          on_refused=None):
+                          on_refused=None, language="", pick_patch=None,
+                          on_updated=None):
+        self.picks.append(pick_patch)
+        self.languages.append(language)
+        self.on_updated = on_updated
         return self._go("install_from_disc", (str(disc), str(target), options),
                         log, progress, on_refused)
 
@@ -472,6 +485,45 @@ def test_a_disc_failure_says_what_is_left(make, views, rec, monkeypatch,
     assert win._game() == (TARGET if kept else "")       # noqa: SLF001
 
 
+def test_a_failed_install_after_the_update_says_it_stays(make, views, rec,
+                                                        monkeypatch):
+    """Fix round 1, I-2: a v1.0 copy was updated to 1.1, then a remaster step
+    failed: the rollback keeps the update, so "put back as it was" would be
+    false. The runner says so through on_updated, not the log."""
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    rec.updated = True
+    _fail(win, rec, "install", monkeypatch)
+    _check_failed(win, gui_layout.FAILED_UPDATED)
+    assert "put back as it was" not in failure(win)
+    assert gui_layout.FAILED_UPDATED == (
+        "Install failed. The game was updated to version 1.1, and stays so; "
+        "only the remaster's changes were undone.")
+    # the next failed run, with no update: the usual text again
+    win.named["main"].invoke()
+    assert settle(win)
+    rec.updated = False
+    _fail(win, rec, "install", monkeypatch)
+    _check_failed(win, gui_layout.FAILED["install"])
+
+
+def test_a_disc_install_failed_after_the_update_says_so(make, views, rec,
+                                                        monkeypatch):
+    """The unpacked v1.0 game was updated, then the remaster step failed: the
+    game is installed and at 1.1, not original."""
+    win = make("")
+    win.set_disc(ISO)
+    assert settle(win)
+    rec.updated = True
+    rec.lines = ["did a thing", DISC_KEPT_LINE]
+    _fail(win, rec, "install-disc", monkeypatch)
+    _check_failed(win, gui_layout.FAILED_DISC_UPDATED)
+    assert gui_layout.FAILED_DISC_UPDATED == (
+        "Install failed. The game is installed and updated to version 1.1; "
+        "only the remaster step failed.")
+    assert "original" not in failure(win)
+
+
 @pytest.mark.parametrize("kind, view", [
     ("install", original), ("update", outdated), ("repair", ready),
     ("uninstall", ready), ("apply-reinstall", ready)])
@@ -630,6 +682,147 @@ def test_the_disc_install_goes_to_its_target(make, views, rec, platform):
     assert win._game() == TARGET and win.disc_path is None  # noqa: SLF001
     assert launcher_state.load_settings(platform.data).game_dir == TARGET
     assert text(win, win.dock_title_id) == "Ready to play"
+
+
+# --- the official 1.1 patch, when its download fails; the disc's language --------
+
+EUROPEAN = ["French", "Italian", "German", "Spanish", "Polish"]
+
+
+def euro_ready(target=TARGET, language="French"):
+    return View(Kind.DISC_READY, "Ready to install", "", "install",
+                facts={"disc": "Beach Life, European disc, version 1.0",
+                       "needs_gb": 1.2, "target": str(target),
+                       "languages": list(EUROPEAN), "language": language,
+                       "version": "1.0", "protected": True})
+
+
+def pinned(name, size):
+    return patch_fetch.Pinned(name, size, "0" * 32, ())
+
+
+def test_pick_patch_runs_on_the_ui_thread(make, views, rec, monkeypatch,
+                                          tmp_path):
+    """The runner asks on its worker; the window opens the file dialog on
+    the Tk thread, titled with the download-failed text for that file, and
+    hands the answer back; each call opens its own dialog, titled by the
+    pinned file it asks for."""
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    picked = tmp_path / "blife11pl.zip"
+    asked = []
+
+    def dialog(**kw):
+        asked.append((threading.current_thread(), kw))
+        return "" if len(asked) == 1 else str(picked)
+    monkeypatch.setattr(gui_runs.filedialog, "askopenfilename", dialog)
+    got = []
+    rec.then = lambda: got.extend(
+        [rec.picks[-1](pinned("other.zip", 1234)),
+         rec.picks[-1](pinned("blife11pl.zip", 602568)),
+         threading.current_thread()])
+    win.named["main"].invoke()
+    assert wait(win, lambda: not win.busy and rec.calls)
+    first, second, worker = got
+    assert worker is not threading.main_thread()
+    assert first is None and Path(second) == picked
+    assert [t for t, _ in asked] == [threading.main_thread()] * 2
+    assert [kw["title"] for _, kw in asked] == [
+        patch_fetch.DOWNLOAD_FAILED.format(name="other.zip", size=1234),
+        patch_fetch.DOWNLOAD_FAILED.format(name="blife11pl.zip", size=602568)]
+    assert all(kw["parent"] is win.root for _, kw in asked)
+
+
+@pytest.mark.parametrize("kind, view", [
+    ("install", original), ("update", outdated), ("repair", ready),
+    ("apply-reinstall", ready), ("install-disc", None)])
+def test_every_install_run_passes_pick_patch(make, views, rec, kind, view):
+    if view is not None:
+        views.table[FOUND] = view()
+    win = make(FOUND if view is not None else "")
+    if kind == "install-disc":
+        win.set_disc(ISO)
+        assert settle(win)
+    win.run(kind, steps.Options()) if kind == "apply-reinstall" else win.run(kind)
+    assert wait(win, lambda: not win.busy and rec.calls)
+    assert rec.picks and rec.picks[0] is not None
+    assert rec.picks[0] == win._pick_patch                # noqa: SLF001
+
+
+def test_a_disc_install_passes_the_chosen_language(make, views, rec,
+                                                   monkeypatch):
+    monkeypatch.setattr(gui.launcher_state, "check_disc",
+                        lambda disc, target, payload: euro_ready(target, "Polish"))
+    win = make("")
+    win.set_disc(ISO)
+    assert settle(win)
+    win.named["disc-language"].step(-1)                  # Polish -> Spanish
+    win.named["main"].invoke()
+    assert wait(win, lambda: not win.busy and rec.calls)
+    assert rec.languages == ["Spanish"]
+    assert rec.calls[0][1][2].language == ""     # the INI the unpack writes
+
+
+def test_an_english_disc_passes_no_language(make, views, rec):
+    win = make("")
+    win.set_disc(ISO)
+    assert settle(win)
+    assert "disc-language" not in win.named
+    win.named["main"].invoke()
+    assert wait(win, lambda: not win.busy and rec.calls)
+    assert rec.languages == [""]
+
+
+def folder_tile(win):
+    c = win.canvas
+    return "".join(c.itemcget(i, "text") for i in c.find_withtag("tile-folder")
+                   if c.type(i) == "text")
+
+
+@pytest.mark.parametrize("reason", [
+    patch_fetch.DOWNLOAD_FAILED.format(name="blife11pl.zip", size=602568),
+    patch_fetch.WRONG_PICK.format(file="blife11pl (1).zip",
+                                  name="blife11pl.zip"),
+    runner.NOT_THE_BUILD_AFTER.format(file="BeachLife.exe")])
+def test_a_refused_update_says_why_in_the_folder_tile(make, views, rec,
+                                                      reason):
+    """The runner's refusal is the folder tile's line, whole and in amber
+    (the dock's title has room for its first clause only)."""
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    rec.refuse = runner.Refused("refused", reason)
+    win.named["main"].invoke()
+    assert wait(win, lambda: rec.calls and not win.busy and not win.refreshing)
+    assert win.screen == "home" and win.note is not None
+    assert folder_tile(win).endswith(reason)
+    assert "Beach Life v1.1, original." not in folder_tile(win)
+    c = win.canvas
+    lines = [i for i in c.find_withtag("tile-folder") if c.type(i) == "text"
+             and c.itemcget(i, "text") and c.itemcget(i, "text") in reason]
+    assert lines and all(c.itemcget(i, "fill") == gui_layout.TILE_WARN
+                         for i in lines)
+    tile = win.box(gui_layout.TILES[0])
+    for i in c.find_withtag("tile-folder"):
+        x0, y0, x1, y1 = c.bbox(i)
+        assert tile[0] <= x0 and x1 <= tile[2] and tile[1] <= y0 and y1 <= tile[3]
+    # another folder: the note and its line are gone
+    win.set_folder(TARGET)
+    assert win.note is None
+
+
+def test_a_refusal_after_the_update_says_it_stays(make, views, rec):
+    """The reason in the tile; "updated to 1.1, and stays so" whole on the
+    dock's detail line."""
+    views.table[FOUND] = original()
+    win = make(FOUND)
+    reason = ("This folder's menu scripts have already been changed, and the "
+              "installer has no backup of the original ones, so it cannot "
+              "patch them safely.")
+    rec.refuse = runner.Refused("refused", reason, runner.UPDATED_ONLY)
+    win.named["main"].invoke()
+    assert wait(win, lambda: rec.calls and not win.busy and not win.refreshing)
+    assert folder_tile(win).endswith(reason)
+    assert text(win, win.dock_detail_id) == runner.UPDATED_ONLY
 
 
 # --- uninstall ------------------------------------------------------------------

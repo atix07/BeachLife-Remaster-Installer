@@ -121,8 +121,12 @@ def test_a_folder_that_contains_itself_is_refused(tmp_path):
         d[r + 25] = 2
         d[r + 2:r + 6] = d[_root_extent(d) + 2:_root_extent(d) + 6]
         d[r + 10:r + 14] = d[_root_extent(d) + 10:_root_extent(d) + 14]
-    with pytest.raises(IsoError, match="contains itself"):
-        IsoImage(_patched(tmp_path, edit))
+    with IsoImage(_patched(tmp_path, edit)) as iso:     # the root reads
+        first = next(iter(sorted(FILES)))
+        with pytest.raises(IsoError, match="contains itself"):
+            iso.read(f"{first}/{first}/x")             # a lookup through it does not
+        with pytest.raises(IsoError, match="contains itself"):
+            iso.names()
 
 
 def test_a_directory_past_the_end_of_the_image_is_refused(tmp_path):
@@ -133,11 +137,18 @@ def test_a_directory_past_the_end_of_the_image_is_refused(tmp_path):
         IsoImage(_patched(tmp_path, edit))
 
 
-def test_duplicate_names_are_refused(tmp_path):
+def test_duplicate_names_are_refused_when_looked_up(tmp_path):
+    """Two names that differ only in case: the one asked for in its own case
+    is read; asked for in another case, the image is refused (ambiguous)."""
     p = tmp_path / "dup.iso"
-    p.write_bytes(build_iso({"Data.bin": b"a", "DATA.BIN": b"b"}))
-    with pytest.raises(IsoError, match="twice"):
-        IsoImage(p)
+    p.write_bytes(build_iso({"Data.bin": b"a", "DATA.BIN": b"b", "other.bin": b"o"}))
+    with IsoImage(p) as iso:
+        assert iso.read("Data.bin") == b"a" and iso.read("DATA.BIN") == b"b"
+        assert iso.read("OTHER.BIN") == b"o"
+        with pytest.raises(IsoError, match="twice"):
+            iso.read("data.bin")
+        with pytest.raises(IsoError, match="twice"):
+            iso.names()
 
 
 def _nested(depth):
@@ -154,8 +165,11 @@ def test_folders_nested_64_deep_read(tmp_path):
 def test_folders_nested_deeper_are_refused_not_a_recursion_error(tmp_path):
     p = tmp_path / "deeper.iso"
     p.write_bytes(build_iso(_nested(200)))
-    with pytest.raises(IsoError, match="nested more than 64 deep"):
-        IsoImage(p)
+    with IsoImage(p) as iso:
+        with pytest.raises(IsoError, match="nested more than 64 deep"):
+            iso.read("/".join(["d"] * 200 + ["f.txt"]))
+        with pytest.raises(IsoError, match="nested more than 64 deep"):
+            iso.names()
 
 
 def test_a_directory_claiming_megabytes_is_refused(tmp_path):
@@ -182,3 +196,24 @@ def test_the_real_disc():
         assert {"data1.hdr", "data1.cab", "data2.cab", "beachlife.exe", "miles/mss32.dll"} <= names
         assert iso.size("data2.cab") == 587_697_292
         assert hashlib.md5(iso.read("BeachLife.exe")).hexdigest() == "e1ba27d63a379b83093abc1c67a31bea"
+
+
+def test_a_folder_no_lookup_names_is_never_read(tmp_path):
+    """Only the root and the folders on a looked-up path are read: a folder
+    whose records are damaged, with names differing only in case and
+    nesting past the limit, fails nothing until something walks into it."""
+    from test_disc import joliet_root_folder
+    files = {**FILES, "poisoned/A.txt": b"1", "poisoned/a.TXT": b"2",
+             "poisoned/" + "d/" * 80 + "f.txt": b"deep", "poisoned/z.txt": b"z"}
+    data = bytearray(build_iso(files))
+    (extent, _), _ = joliet_root_folder(data, "poisoned")
+    data[extent * 2048 + 68] = 20               # its first record, damaged
+    p = tmp_path / "poisoned.iso"
+    p.write_bytes(bytes(data))
+    with IsoImage(p) as iso:
+        for name, content in FILES.items():
+            assert iso.read(name) == content
+        with pytest.raises(IsoError, match="poisoned/: damaged directory record"):
+            iso.read("poisoned/z.txt")
+        with pytest.raises(IsoError):
+            iso.names()

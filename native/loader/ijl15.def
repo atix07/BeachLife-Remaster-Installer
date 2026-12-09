@@ -1,0 +1,10 @@
+; The loader as ijl15.dll: the six exports of Intel's JPEG library, by the
+; same names and ordinals, each a tail-jump to ijl15_game.dll (loader.c).
+LIBRARY ijl15
+EXPORTS
+    ijlGetLibVersion = blr_ijlGetLibVersion @1
+    ijlInit = blr_ijlInit @2
+    ijlFree = blr_ijlFree @3
+    ijlRead = blr_ijlRead @4
+    ijlWrite = blr_ijlWrite @5
+    ijlErrorStr = blr_ijlErrorStr @6

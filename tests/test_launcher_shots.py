@@ -24,7 +24,8 @@ def test_the_states_are_the_briefs_in_order(capsys):
     assert shots.STATES == (
         "first-start-nothing", "first-start-found", "disc-chosen",
         "installing", "options-over-ready", "ready", "outdated",
-        "failed-update", "refused-restart-admin")
+        "failed-update", "refused-restart-admin", "disc-languages",
+        "first-start-v10", "options-language")
     assert shots.main(["--list"]) == 0
     assert capsys.readouterr().out.split() == [
         f"{n}-{name}" for n, name in enumerate(shots.STATES, 1)]
@@ -47,11 +48,16 @@ def _real():
                     reason="no pristine exe to build the shots' folders")
 def test_each_state_is_reached_from_the_products_own_text(monkeypatch,
                                                           tmp_path, tk_root):
-    seen, tiles, logs = {}, {}, {}
+    seen, tiles, logs, docks, languages = {}, {}, {}, {}, {}
 
     def grab(self, path):
         w = self.win
         main = w.named.get("main")
+        row = w.named.get("disc-language") or w.named.get("language")
+        if row is not None:
+            languages[path.name] = list(row.values)
+        if w.dock_detail_id is not None:
+            docks[path.name] = w.canvas.itemcget(w.dock_detail_id, "text")
         title = w.dock_title_id if w.screen != "installing" else w.step_id
         seen[path.name] = (w.screen, w.panel, main.label if main else None,
                            w.canvas.itemcget(title, "text"))
@@ -92,7 +98,20 @@ def test_each_state_is_reached_from_the_products_own_text(monkeypatch,
         "8-failed-update.png": ("failed", None, "BACK", "The update failed."),
         "9-refused-restart-admin.png": ("home", None, restart,
                                         "This folder cannot be written to…"),
+        "10-disc-languages.png": ("home", None, "INSTALL", "Ready to install"),
+        "11-first-start-v10.png": ("home", None, "INSTALL REMASTER",
+                                   "Not remastered yet"),
+        "12-options-language.png": ("home", "options", "PLAY",
+                                    "Ready to play"),
     }
+    # the new shots' own words: the European disc's languages, preflight's
+    # v1.0 notice (whole) and the protected line, Options -> Language
+    assert languages["10-disc-languages.png"] == (
+        ["French", "Italian", "German", "Spanish", "Polish"])
+    assert tiles["11-first-start-v10.png"].endswith(preflight.V10_NOTICE)
+    assert docks["11-first-start-v10.png"] == preflight.PROTECTED_ADVISORY
+    assert languages["12-options-language.png"] == (
+        ["French", "Italian", "German", "Spanish", "Polish"])
     assert shots.INSTALLING_AT and plan[shots.INSTALLING_AT - 1] == (
         "Building the 1.25x HUD")
     # preflight's own lines, not the tool's

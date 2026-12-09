@@ -54,7 +54,7 @@ import os
 import struct
 import sys
 
-EXE = "BeachLife-backup.exe"              # always read the PRISTINE image
+EXE = "BeachLife.exe"                     # the original: the loader patches in memory
 OUT_DIR = os.path.join("Data", "Cursors")
 
 DEFAULT_SIZE = 48                         # 1.5x, matching the front-end fonts

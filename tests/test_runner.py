@@ -61,7 +61,7 @@ def test_build_produces_labelled_steps(tmp_path):
     assert len(plan) > 20, "the sequence is ~40 invocations"
     assert all(s.label and callable(s.run) for s in plan)
     labels = " ".join(s.label for s in plan).lower()
-    for expected in ("patch", "cursor", "font", "screens", "sprite",
+    for expected in ("loader", "cursor", "font", "screens", "sprite",
                      "verif", "configuration"):
         assert expected in labels, f"no step mentions {expected}"
 
@@ -88,52 +88,39 @@ def test_options_off_removes_their_steps(tmp_path):
     assert "cursor" not in " ".join(s.label for s in bare).lower()
 
 
-def test_the_patch_command_matches_the_documented_rebuild(tmp_path):
-    """The exe arguments are the shipping command from TODO.md, verbatim."""
+def test_the_patch_files_are_built_with_the_documented_arguments():
+    """No install step patches the exe any more: the patch files are built
+    by tools/build_patch_file.py with steps.patch_kwargs, which carries the
+    shipping command from TODO.md."""
+    kw = steps.patch_kwargs(cursors=True, controls=True)
+    assert kw["zoom_fix"] == 0 and kw["camera_fix"] and kw["photo_mode"]
+    assert kw["controls"] and kw["fast_render"]
+    assert kw["frontend"] == (1920, 1080)
+    assert kw["loading_screens"] == 6
+    assert kw["cursors"] == 48
+    assert kw["credits_font"] == (5, 6, 21)
+    off = steps.patch_kwargs(cursors=False, controls=False)
+    assert off["cursors"] is None and off["controls"] is False
+
+
+def test_no_step_patches_the_exe(tmp_path):
     game = tmp_path / "game"
     game.mkdir()
-    recorded = []
-
-    import installer.runner as runner_mod
-    real = runner_mod.run_tool
-    runner_mod.run_tool = lambda s, argv, *a, **k: recorded.append((s, argv))
-    try:
-        plan = steps.build(game, make_payload(tmp_path), steps.Options())
-        plan[0].run()
-    finally:
-        runner_mod.run_tool = real
-
-    script, argv = recorded[0]
-    assert script == "patch_beachlife.py"
-    for flag in ("--zoom-fix", "--camera-fix", "--photo-mode", "--controls",
-                 "--fast-render"):
-        assert flag in argv
-    assert argv[argv.index("--frontend") + 1] == "1920x1080"
-    assert argv[argv.index("--loading-screens") + 1] == "6"
-    assert argv[argv.index("--cursors") + 1] == "48"
-    assert argv[argv.index("--credits-font") + 1] == "5,6,21"
-    assert argv[argv.index("--src") + 1] == "BeachLife-backup.exe"
+    plan = steps.build(game, make_payload(tmp_path), steps.Options())
+    assert [s.label for s in plan[:2]] == [
+        "Putting the original game executable back",
+        "Installing the remaster loader"]
+    assert not [s for s in plan if s.tool == "patch_beachlife.py"]
 
 
-def test_patch_step_passes_wide_zoom(tmp_path):
+def test_the_patch_files_carry_wide_zoom():
     """Zoom level 2 at 2560x1440 ships on: centred map, sea past the sides.
     It needs the two flags whose code it builds on."""
-    game = tmp_path / "game"
-    game.mkdir()
-    recorded = []
-
-    import installer.runner as runner_mod
-    real = runner_mod.run_tool
-    runner_mod.run_tool = lambda s, argv, *a, **k: recorded.append((s, argv))
-    try:
-        steps.build(game, make_payload(tmp_path), steps.Options())[0].run()
-    finally:
-        runner_mod.run_tool = real
-
-    script, argv = recorded[0]
-    assert script == "patch_beachlife.py"
-    assert "--wide-zoom" in argv
-    assert "--zoom-fix" in argv and "--camera-fix" in argv
+    for c in (False, True):
+        for k in (False, True):
+            kw = steps.patch_kwargs(cursors=c, controls=k)
+            assert kw["wide_zoom"] is True
+            assert kw["zoom_fix"] == 0 and kw["camera_fix"] is True
 
 
 # --- running tools ---------------------------------------------------------
@@ -222,13 +209,61 @@ needs_pristine = pytest.mark.skipif(
 
 @needs_pristine
 def test_install_refuses_an_unrecognised_build(tmp_path):
+    """I3: this folder (an unknown exe, a text without the v1.1 key) reads
+    as v1.0. It once went on to the update and downloaded a patch into the
+    launcher's real data folder; now preflight refuses it, before any
+    download (C1), and the conftest keeps every test off the network and
+    out of the real data folder."""
+    from installer import platforms, preflight
     game = make_installable(tmp_path)
     (game / "BeachLife.exe").write_bytes(b"not the game")
-    logged = []
+    logged, refused = [], []
     ok = runner.install(game, make_payload(tmp_path), steps.Options(),
-                        logged.append, lambda *a: None)
+                        logged.append, lambda *a: None,
+                        on_refused=refused.append)
     assert ok is False
+    assert [r.reason for r in refused] == [preflight.V10_NOT_COVERED]
     assert not backup.exists(game), "nothing should have been written"
+    assert not (platforms.current().data_dir() / "patches").exists()
+
+
+def test_the_tests_launcher_data_is_on_the_basetemp(tmp_path_factory):
+    """I3: the launcher's data folder in a test is a fresh one under the
+    pytest basetemp, never %LOCALAPPDATA% or ~/.local."""
+    from installer import platforms
+    data = platforms.current().data_dir()
+    assert tmp_path_factory.getbasetemp() in data.parents
+    assert not data.exists()
+
+
+def test_no_test_can_reach_the_network(network_attempts):
+    """I3: a name lookup or a connection off the loopback raises, and is
+    recorded: the conftest then fails the test that tried, even when the
+    code under test swallowed the error (emptied here, once checked)."""
+    import socket
+    with pytest.raises(OSError, match="may not reach the network"):
+        socket.getaddrinfo("www.patches-scrolls.de", 443)
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        with pytest.raises(OSError, match="may not reach the network"):
+            s.connect(("93.184.216.34", 443))
+    finally:
+        s.close()
+    assert network_attempts == ["www.patches-scrolls.de", "93.184.216.34"]
+    network_attempts.clear()
+    # the loopback is allowed
+    assert socket.getaddrinfo("127.0.0.1", 80)
+    assert network_attempts == []
+
+
+def test_the_default_opener_cannot_reach_the_site(network_attempts):
+    """The launcher's own opener, as patch_fetch uses it: refused before a
+    byte leaves the machine."""
+    from installer import net
+    with pytest.raises(OSError, match="may not reach the network"):
+        net.default_opener()("https://www.patches-scrolls.de/", timeout=5)
+    assert network_attempts       # the site, or a proxy the system names
+    network_attempts.clear()
 
 
 @needs_pristine
@@ -264,19 +299,67 @@ def test_failure_rolls_back(tmp_path, monkeypatch):
 
 
 @needs_pristine
-def test_success_writes_a_manifest_and_keeps_the_pristine_exe(tmp_path, monkeypatch):
+def test_success_writes_a_manifest_and_makes_no_backup_exe(tmp_path, monkeypatch):
+    """The exe is never written, so a new install keeps no copy of it."""
     game = make_installable(tmp_path)
     monkeypatch.setattr(steps, "build", lambda *a, **k: [])
 
+    told = []
     ok = runner.install(game, make_payload(tmp_path), steps.Options(),
-                        quiet, lambda *a: None)
+                        quiet, lambda *a: None,
+                        on_updated=lambda: told.append(1))
     assert ok is True
-    assert (game / "BeachLife-backup.exe").is_file()
+    assert told == [], "a v1.1 copy is not updated"
+    assert not (game / "BeachLife-backup.exe").exists()
 
     got = manifest.read(game)
     assert got is not None
     assert got.source_md5 == "e1ba27d63a379b83093abc1c67a31bea"
     assert got.options["resolution"] == "1920x1080"
+    assert got.loader == ""                  # no ijl15.dll: these steps put none in
+
+
+@needs_pristine
+def test_the_manifest_records_the_installed_loader(tmp_path, monkeypatch):
+    import hashlib
+    game = make_installable(tmp_path)
+
+    def put_in():
+        (game / "ijl15.dll").write_bytes(b"a loader")
+    monkeypatch.setattr(steps, "build",
+                        lambda *a, **k: [steps.Step("loader", put_in)])
+    assert runner.install(game, make_payload(tmp_path), steps.Options(),
+                          quiet, lambda *a: None) is True
+    assert manifest.read(game).loader == hashlib.sha256(b"a loader").hexdigest()
+
+
+@needs_pristine
+def test_a_reinstall_extends_an_old_backup(tmp_path, monkeypatch):
+    """runner._install calls backup.extend right after the restore: a 1.2
+    to 1.4 backup's index gains the loader's names."""
+    import json
+    game = make_installable(tmp_path)
+    (game / "ijl15.dll").write_bytes(b"library")
+    monkeypatch.setattr(steps, "build", lambda *a, **k: [])
+    payload = make_payload(tmp_path)
+    assert runner.install(game, payload, steps.Options(), quiet, lambda *a: None)
+    index_file = backup.backup_root(game) / backup.INDEX_NAME
+    index = json.loads(index_file.read_text(encoding="utf-8"))
+    for key in ("present", "absent"):
+        index[key] = [r for r in index[key] if not r.startswith(("ijl15", "BeachLifeRemaster"))]
+    index_file.write_text(json.dumps(index), encoding="utf-8")
+    (backup.backup_root(game) / "ijl15.dll").unlink()
+    assert runner.install(game, payload, steps.Options(), quiet, lambda *a: None)
+    index = json.loads(index_file.read_text(encoding="utf-8"))
+    assert "ijl15.dll" in index["present"]
+    assert (backup.backup_root(game) / "ijl15.dll").read_bytes() == b"library"
+
+
+def test_load_tool_is_public(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "loadme_probe.py").write_text("VALUE = 7\n", encoding="utf-8")
+    assert runner.load_tool("loadme_probe.py", scripts).VALUE == 7
 
 
 FAKE_RADAR_ART = '''
@@ -487,17 +570,10 @@ def _plan(tmp_path):
     return steps.build(game, make_payload(tmp_path), steps.Options())
 
 
-def test_patch_argv_has_hud_scale(tmp_path):
-    recorded = []
-    import installer.runner as runner_mod
-    real = runner_mod.run_tool
-    runner_mod.run_tool = lambda s, argv, *a, **k: recorded.append((s, argv))
-    try:
-        _plan(tmp_path)[0].run()
-    finally:
-        runner_mod.run_tool = real
-    assert recorded[0][0] == "patch_beachlife.py"
-    assert "--hud-scale" in recorded[0][1]
+def test_the_patch_files_carry_the_hud_scale():
+    for c in (False, True):
+        for k in (False, True):
+            assert steps.patch_kwargs(cursors=c, controls=k)["hud_scale"] is True
 
 
 def test_plan_builds_both_tiers_after_the_script_patches(tmp_path):
@@ -676,7 +752,7 @@ def test_cli_passes_the_new_options(tmp_path, monkeypatch):
     from installer import cli
     seen = {}
     monkeypatch.setattr(cli.runner, "install",
-                        lambda game, payload, options, log, progress:
+                        lambda game, payload, options, log, progress, **k:
                         seen.setdefault("o", options) and True)
     (tmp_path / "payload").mkdir()
     cli.main(["--game-dir", str(tmp_path), "--payload-dir", str(tmp_path / "payload"),
@@ -898,11 +974,11 @@ def test_a_disc_install_keeps_the_folders_it_filled(tmp_path, monkeypatch):
                         lambda p: Path(p) / "disc" / "english.json")
     monkeypatch.setattr(disc, "open_source", lambda p: Source())
     monkeypatch.setattr(disc, "load_manifest", lambda f: {})
-    monkeypatch.setattr(disc, "recognise", lambda s, k: type(
-        "R", (), {"ok": True, "messages": []})())
+    monkeypatch.setattr(disc, "recognise", lambda s, k: disc.DiscReport(
+        True, [], layout=disc.UK, languages=["English"], files={"English": k}))
     monkeypatch.setattr(steps, "build", lambda *a: [])
 
-    def unpack(source, target, known, log, progress):
+    def unpack(source, target, report, language, log, progress):
         target.mkdir(parents=True)
         (target / "BeachLife.exe").write_bytes(b"MZ")
     monkeypatch.setattr(disc, "unpack", unpack)

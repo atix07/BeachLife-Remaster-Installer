@@ -1,0 +1,13 @@
+{
+  "about": "Eidos' official Beach Life 1.1 patch the launcher updates a v1.0 copy with: its name, size, md5, the sources it downloads from (tried in order), and the v1.0 BeachLife.exe it updates (the patch's own checksum of it, in hex, and its size), by which preflight knows a copy it takes. The patch itself is never shipped, hosted or committed. Measured 2026-12-09 with tools/probe_patch_sources.py: patches-scrolls.de's two-step download serves it; the Wayback Machine's captures of the download link hold only the old HTML page, so they are not listed. Only blife11pl.zip: Eidos' European and UK patches (eubeachlifep1.zip, ukbeachlifep1.zip) write another 1.1 build of the game, which the remaster does not fit, so they are not listed.",
+  "patches": {
+    "blife11pl.zip": {
+      "size": 602568,
+      "md5": "454898ed6b245a6defcd3b8b269f0abb",
+      "sources": [
+        {"kind": "scrolls", "url": "https://www.patches-scrolls.de/download.php?g=Beach%2BLife&f=blife11pl.zip"}
+      ],
+      "old_exe": {"checksum": "6f557e88", "size": 2211279}
+    }
+  }
+}

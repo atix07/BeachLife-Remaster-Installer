@@ -7,6 +7,7 @@ administrator, and the command line.
 reads or writes the real settings file. Skipped where Tk cannot open a
 display.
 """
+import contextlib
 import sys
 import threading
 import time
@@ -575,6 +576,213 @@ def test_change_folder_moves_the_disc_target(make, views, monkeypatch):
     assert win.disc_target == r"E:\Games\Beach Life"
 
 
+EUROPEAN = ["French", "Italian", "German", "Spanish", "Polish"]
+EURO_TITLE = "Beach Life, European disc, version 1.0"
+
+
+def euro_ready(target=TARGET, language="French"):
+    return View(Kind.DISC_READY, "Ready to install", DISC_DETAIL, "install",
+                facts={"disc": EURO_TITLE, "needs_gb": 1.2,
+                       "target": str(target), "languages": list(EUROPEAN),
+                       "language": language, "version": "1.0",
+                       "protected": True})
+
+
+def choose_disc(win, monkeypatch):
+    monkeypatch.setattr(filedialog, "askopenfilename", lambda **k: ISO)
+    win.named["disc-choose"].invoke()
+    assert settle(win)
+
+
+def cycler_value(win, name):
+    w = win.named[name]
+    return win.canvas.itemcget(w.value_id, "text")
+
+
+def test_disc_view_offers_its_languages(make, views, monkeypatch):
+    views.disc_view = euro_ready(language="German")
+    win = make("")
+    choose_disc(win, monkeypatch)
+    row = win.named["disc-language"]
+    assert isinstance(row, W.Cycler) and row.values == EUROPEAN
+    assert win.canvas.itemcget(row.text_id, "text") == "Language"
+    # the language the disc check took with no choice
+    assert win.disc_language_var.get() == "German"
+    assert cycler_value(win, "disc-language") == "German"
+    row.step(+1)
+    assert win.disc_language_var.get() == "Spanish"
+    # inside the tile, under "Install to", above the drive link and buttons
+    c, tile = win.canvas, win.box(gui_layout.TILES[1])
+    assert tile[0] <= row.box[0] and row.box[2] <= tile[2]
+    install_to = [i for i in c.find_withtag("tile-disc") if c.type(i) == "text"
+                  and c.itemcget(i, "text") == "Install to: "]
+    assert c.bbox(install_to[0])[3] <= c.bbox(row.text_id)[1]
+    assert row.box[3] <= win.named["disc-drive"].box[1]
+    # a redraw keeps the choice (Options opened and closed over the tiles)
+    win.show_panel("options")
+    win.close_panel()
+    assert cycler_value(win, "disc-language") == "Spanish"
+    # another disc: its own preselection
+    views.disc_view = euro_ready(language="Polish")
+    choose_disc(win, monkeypatch)
+    assert win.disc_language_var.get() == "Polish"
+
+
+def test_a_one_language_disc_has_no_language_row(make, views, monkeypatch):
+    win = make("")
+    choose_disc(win, monkeypatch)            # the English disc
+    assert "disc-language" not in win.named
+    english = euro_ready(language="English")
+    english.facts["languages"] = ["English"]
+    views.disc_view = english
+    choose_disc(win, monkeypatch)
+    assert "disc-language" not in win.named
+
+
+REAL_CHECK_DISC = launcher_state.check_disc
+
+
+def _ui_language(monkeypatch, locale):
+    """The system's display language, as `disc.system_language` reads it:
+    Windows' UI language id, elsewhere the locale."""
+    if sys.platform == "win32":
+        import ctypes
+        langid = {"pl_PL": 0x0415, "en_US": 0x0409}[locale]
+        monkeypatch.setattr(ctypes.windll.kernel32, "GetUserDefaultUILanguage",
+                            lambda: langid)
+    else:
+        for key in ("LC_ALL", "LC_MESSAGES"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("LANG", f"{locale}.UTF-8")
+
+
+@pytest.mark.parametrize("locale, expected", [("pl_PL", "Polish"),
+                                              ("en_US", "French")])
+def test_the_windows_language_is_preselected(make, views, monkeypatch,
+                                             tmp_path, locale, expected):
+    """The real check_disc (only the image is stood in): Polish Windows
+    preselects Polish; English Windows, a language the disc lacks, the
+    disc's first in the game's order."""
+    from installer import disc
+    _ui_language(monkeypatch, locale)
+    known = tmp_path / "english.json"
+    known.write_text("{}")
+    report = disc.DiscReport(True, [EURO_TITLE], layout=disc.EURO,
+                             version="1.0", languages=list(EUROPEAN),
+                             protected=True,
+                             files={n: None for n in EUROPEAN})
+    monkeypatch.setattr(disc, "manifest_path", lambda payload: known)
+    monkeypatch.setattr(disc, "load_manifest", lambda path: None)
+    monkeypatch.setattr(disc, "open_source",
+                        lambda path: contextlib.nullcontext())
+    monkeypatch.setattr(disc, "recognise", lambda source, known: report)
+    monkeypatch.setattr(disc, "space_needed", lambda files: 1_200_000_000)
+    monkeypatch.setattr(gui.launcher_state, "check_disc", REAL_CHECK_DISC)
+    win = make("")
+    choose_disc(win, monkeypatch)
+    assert win.disc_view.kind is Kind.DISC_READY
+    assert win.disc_language_var.get() == expected
+    assert cycler_value(win, "disc-language") == expected
+
+
+@pytest.mark.parametrize("protected", [True, False])
+def test_a_v10_disc_says_it_is_updated_before_install(make, views, monkeypatch,
+                                                      tmp_path, protected):
+    """Pre-review Fix A: before INSTALL, the dock's detail says the v1.0 disc
+    is updated with Eidos' official 1.1 patch (internet needed) and, when it
+    is, that it is copy-protected; whole, beside INSTALL, from the real
+    check_disc."""
+    from installer import disc
+    _ui_language(monkeypatch, "en_US")
+    known = tmp_path / "english.json"
+    known.write_text("{}")
+    report = disc.DiscReport(True, [EURO_TITLE], layout=disc.EURO,
+                             version="1.0", languages=list(EUROPEAN),
+                             protected=protected,
+                             files={n: None for n in EUROPEAN})
+    monkeypatch.setattr(disc, "manifest_path", lambda payload: known)
+    monkeypatch.setattr(disc, "load_manifest", lambda path: None)
+    monkeypatch.setattr(disc, "open_source",
+                        lambda path: contextlib.nullcontext())
+    monkeypatch.setattr(disc, "recognise", lambda source, known: report)
+    monkeypatch.setattr(disc, "space_needed", lambda files: 1_200_000_000)
+    monkeypatch.setattr(gui.launcher_state, "check_disc", REAL_CHECK_DISC)
+    win = make("")
+    choose_disc(win, monkeypatch)
+    expected = launcher_state.DISC_V10 + (
+        " " + launcher_state.DISC_PROTECTED if protected else "")
+    assert dock(win) == ("Ready to install", expected)
+    assert main(win) == ("INSTALL", True)
+    x0, _, x1, _ = win.canvas.bbox(win.dock_detail_id)
+    assert x1 < win.named["main"].box[0]
+
+
+def v10(game=FOUND, protected=True):
+    notices = [preflight.V10_NOTICE] + (
+        [preflight.PROTECTED_ADVISORY] if protected else [])
+    report = preflight.Report(state=preflight.State.FRESH, game_dir=game,
+                              messages=[preflight.V10_STATE] + notices,
+                              advisories=list(notices), needs_update=True,
+                              protected=protected)
+    return View(Kind.ORIGINAL, "Not remastered yet",
+                preflight.PROTECTED_ADVISORY if protected else "",
+                "install-remaster", report=report)
+
+
+V10_LONG = (r"C:\Users\Ünïcødé Spíeler\Documents\Games and Other Things\Deep "
+            r"Red Games Collection\Virtual Resort Spring Break\Beach Life")
+
+
+@pytest.mark.parametrize("game", [FOUND, V10_LONG])
+def test_a_v10_copy_shows_the_notice_whole(make, views, game):
+    """The notice (internet needed) is the folder tile's line, whole, under
+    one line of path; the protected line is the dock's detail, whole."""
+    views[game] = v10(game)
+    win = make(game)
+    text = tile_text(win, "folder")
+    assert text.endswith(preflight.V10_NOTICE)
+    assert preflight.V10_STATE not in text       # the notice says it
+    assert "✓ Found it: " in text
+    _inside(win, win.canvas.find_withtag("tile-folder"),
+            win.box(gui_layout.TILES[0]))
+    assert dock(win) == ("Not remastered yet", preflight.PROTECTED_ADVISORY)
+    assert main(win) == ("INSTALL REMASTER", True)
+
+
+def test_an_unwritable_v10_folder_says_why_in_the_tile(make, views, monkeypatch,
+                                                       tmp_path):
+    """Fix round 1, I-1: a v1.0 copy under Program Files, the launcher not
+    elevated (the likeliest v1.0 setup). preflight's real report refuses it;
+    the tile shows the refusal with its advice, not the notice (that is for
+    a copy the launcher can install)."""
+    game = tmp_path / "Program Files (x86)" / "Beach Life"
+    game.mkdir(parents=True)
+    from conftest import accept_v10_exe
+    exe = b"MZ" + b"1" * 100
+    (game / "BeachLife.exe").write_bytes(exe)
+    accept_v10_exe(monkeypatch, exe)
+    monkeypatch.setattr(preflight, "writable", lambda folder: False)
+    report = preflight._v10(game, preflight.EDITIONS[5])
+    assert report.needs_update and not report.ok
+    assert report.state is preflight.State.NOT_WRITABLE
+    views[str(game)] = View(Kind.REFUSED, report.reason, "", "restart-elevated",
+                            report=report)
+    win = make(game)
+    text = tile_text(win, "folder")
+    assert text.endswith("Use Restart as administrator, or move the game out "
+                         "of Program Files.")
+    assert report.reason in text
+    assert preflight.V10_NOTICE not in text
+    assert main(win) == ("RESTART AS ADMINISTRATOR", True)
+
+
+def test_an_unprotected_v10_copy_shows_its_folder_in_the_dock(make, views):
+    views[FOUND] = v10(protected=False)
+    win = make(FOUND)
+    assert tile_text(win, "folder").endswith(preflight.V10_NOTICE)
+    assert dock(win)[1].endswith("Beach Life")
+
+
 def test_a_refused_disc_says_why_and_greys_install(make, views, monkeypatch):
     views.disc_view = View(Kind.REFUSED, "This is not the Beach Life disc.",
                            "", "choose-folder")
@@ -1004,9 +1212,13 @@ def real_linux(tmp_path, platform, views, monkeypatch):
     game = tmp_path / "game"
     game.mkdir()
     (game / "BeachLife.exe").write_bytes(b"MZ")
+    (game / "ijl15.dll").write_bytes(b"loader")          # a loader install
+    (game / "ijl15_game.dll").write_bytes(b"jpeg")
+    (game / "BeachLifeRemaster.blp").write_bytes(b"patch")
     manifest.write(game, manifest.Manifest(
         version=steps.REMASTER_VERSION, installed_at="now", source_md5="x",
         edition="English",
+        loader=__import__("hashlib").sha256(b"loader").hexdigest(),
         options={"target": "wine", "resolution": "1920x1080"}))
     platform.NAME = "linux"
     platform.screen = (1920, 1080)

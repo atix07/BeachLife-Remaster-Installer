@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from installer import wine
+from installer import net, wine
 from installer.wine import Pinned, Wine, WineError
 
 FAKE = str(Path(__file__).with_name("fakewine.py"))
@@ -614,13 +614,13 @@ def test_the_ca_fallback_picks_the_first_existing_bundle(tmp_path, monkeypatch):
     second.write_text("x")
     first_real = tmp_path / "c.crt"
     first_real.write_text("x")
-    monkeypatch.setattr(wine, "CA_BUNDLES",
+    monkeypatch.setattr(net, "CA_BUNDLES",
                         (str(first), str(first_real), str(second)))
     _frozen_linux(monkeypatch, str(tmp_path / "missing.pem"))
     seen = {}
     monkeypatch.setattr(ssl, "create_default_context",
                         lambda cafile=None: seen.setdefault("cafile", cafile) or "ctx")
-    wine._default_opener()
+    net.default_opener()
     assert seen["cafile"] == str(first_real)
 
 
@@ -628,15 +628,15 @@ def test_a_working_default_ca_path_is_left_alone(tmp_path, monkeypatch):
     import ssl
     good = tmp_path / "good.pem"
     good.write_text("x")
-    monkeypatch.setattr(wine, "CA_BUNDLES", (str(good),))
+    monkeypatch.setattr(net, "CA_BUNDLES", (str(good),))
     _frozen_linux(monkeypatch, str(good))
     monkeypatch.setattr(ssl, "create_default_context",
                         lambda cafile=None: pytest.fail("no context needed"))
-    assert wine._default_opener() is wine.urllib.request.urlopen
+    assert net._ssl_context() is None
 
 
 def test_no_ca_bundle_is_a_clear_error(tmp_path, monkeypatch):
-    monkeypatch.setattr(wine, "CA_BUNDLES", (str(tmp_path / "none.crt"),))
+    monkeypatch.setattr(net, "CA_BUNDLES", (str(tmp_path / "none.crt"),))
     _frozen_linux(monkeypatch, str(tmp_path / "missing.pem"))
     with pytest.raises(WineError, match="No CA certificates found"):
         wine.download(tmp_path / "data", _pin(), lambda m: None)

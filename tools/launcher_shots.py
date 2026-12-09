@@ -13,6 +13,13 @@ plan's labels, and the failed update from the real `runner.install` with
 one step made to fail. Shot 9 is the real unwritable folder: the folder
 under "Program Files (x86)" with the write probe (`preflight.writable`)
 denied.
+Shots 10 to 12 are the every-copy states: a European disc of five languages
+(the stand-in recognition reports the real disc's title, languages and
+protection; the language is preselected by this PC's display language), a
+v1.0 copy (the real preflight on a Polish folder whose exe is no v1.1
+build, a SecuROM-wrapped stand-in made the pinned old exe of the official
+patch, and whose text has no version-badge key), and
+Options over a remaster made in five languages, set to Polish.
 
 The window shows the paths a player would see (FOUND, GAME) in place of the
 temp folders; nothing reads or writes a real game folder, the Start menu or
@@ -24,6 +31,7 @@ The keyboard focus is cleared before each grab, as the mockups show none.
 
 `--only NAME` (repeatable) grabs only those states; `--list` names them.
 """
+import hashlib
 import argparse
 import dataclasses
 import random
@@ -48,16 +56,21 @@ from installer import (cli, disc, editions, gui, launcher_state,  # noqa: E402
 FOUND = r"C:\Program Files (x86)\Eidos Interactive\Beach Life"
 GAME = r"C:\Games\Beach Life"
 ISO = r"D:\Downloads\Beachlife.iso"
+EURO_ISO = r"D:\Downloads\Beachlife_PL.iso"
 VERSION = steps.REMASTER_VERSION
 PRISTINE = ROOT.parent / "BeachLife-backup.exe"
 
 STATES = ("first-start-nothing", "first-start-found", "disc-chosen",
           "installing", "options-over-ready", "ready", "outdated",
-          "failed-update", "refused-restart-admin")
+          "failed-update", "refused-restart-admin", "disc-languages",
+          "first-start-v10", "options-language")
 # The busy shot: this step of the real plan, about a minute left (mockup 3).
-INSTALLING_AT = 40
+INSTALLING_AT = 41
 # The failed shot: the real plan, failing at this step.
-FAIL_AT = 13
+FAIL_AT = 14
+# The European disc (shot 10) and the remaster made in its languages (12).
+EUROPEAN = ["French", "Italian", "German", "Spanish", "Polish"]
+EURO_TITLE = "Beach Life, European disc, version 1.0"
 
 
 # --- stand-ins, undone after each shot ---------------------------------------
@@ -114,6 +127,56 @@ def make_game(root, display):
     return game
 
 
+def wrapped_exe(size=4096):
+    """A stand-in exe that is no v1.1 build and has SecuROM's sections
+    (`protection.SECUROM_SECTIONS`), as a European v1.0 exe has: the header
+    of a PE with .text, .cms_t and .cms_d, zero-padded."""
+    names = (".text", ".cms_t", ".cms_d")
+    pe = 0x80
+    head = bytearray(pe)
+    head[0:2] = b"MZ"
+    head[0x3C:0x40] = pe.to_bytes(4, "little")
+    head += b"PE\0\0"
+    head += (0x14C).to_bytes(2, "little") + len(names).to_bytes(2, "little")
+    head += bytes(12) + (0xE0).to_bytes(2, "little") + (0x102).to_bytes(2, "little")
+    head += bytes(0xE0)
+    for name in names:
+        head += name.encode("latin-1").ljust(40, b"\0")
+    return bytes(head) + bytes(size - len(head))
+
+
+def make_v10(root, display):
+    """A v1.0 copy as preflight sees one: `make_game`'s folder set to Polish
+    (an English v1.0 is refused: no official patch the launcher uses takes
+    it), with an exe that is no v1.1 build (wrapped, so the copy is
+    protected too) and a text file without v1.1's version-badge key. The
+    exe is a stand-in, so `accept_stand_in_v10` makes it the pinned one."""
+    game = make_game(root, display)
+    (game / preflight.EXE_NAME).write_bytes(wrapped_exe())
+    (game / "Data" / "text_uk.ble").unlink()
+    (game / "Data" / editions.by_name("Polish").text).write_bytes(b"text")
+    with open(game / "BeachLife.ini", "ab") as ini:
+        ini.write(b"[Language]\r\nLanguage=5\r\n")
+    return game
+
+
+def accept_stand_in_v10(p):
+    """The pinned Polish patch's old exe made the stand-in `wrapped_exe()`
+    (its patch checksum and size), so the real preflight takes `make_v10`'s
+    folder as the v1.0 copy that patch updates."""
+    from installer import patch_fetch, v11patch
+    exe = wrapped_exe()
+    real = patch_fetch.load_pinned
+
+    def load(path=None):
+        pinned = dict(real(path))
+        pinned[preflight.PATCH_PL] = dataclasses.replace(
+            pinned[preflight.PATCH_PL],
+            old_exe=(v11patch.checksum(exe), len(exe)))
+        return pinned
+    p.set(patch_fetch, "load_pinned", load)
+
+
 def remaster(game, payload, version=VERSION):
     """The real runner's install with the plan emptied: the backup, the
     pristine copy and the manifest a remastered folder has."""
@@ -126,10 +189,24 @@ def remaster(game, payload, version=VERSION):
             raise RuntimeError(f"could not prepare {game}")
     finally:
         p.undo()
-    if version != VERSION:
-        made = manifest.read(game)
-        made.version = version
-        manifest.write(game, made)
+    # the emptied plan puts no loader in: stand in the files the record names
+    (game / "ijl15.dll").write_bytes(b"loader")
+    (game / "ijl15_game.dll").write_bytes(b"jpeg")
+    (game / "BeachLifeRemaster.blp").write_bytes(b"patch")
+    made = manifest.read(game)
+    made.loader = hashlib.sha256(b"loader").hexdigest()
+    made.version = version
+    manifest.write(game, made)
+    return made
+
+
+def in_languages(game, languages, edition):
+    """The folder's manifest as an install of `languages` writes it,
+    `edition` the current one (Options -> Language offers them)."""
+    made = manifest.read(game)
+    made.languages, made.edition = list(languages), edition
+    made.options = {**made.options, "language": edition}
+    manifest.write(game, made)
 
 
 def real_plan(game, payload):
@@ -155,7 +232,8 @@ class BusyRunner:
         self.labels = labels
         self.go, self.gate = threading.Event(), threading.Event()
 
-    def install(self, game, payload, options, log, progress, on_refused=None):
+    def install(self, game, payload, options, log, progress, on_refused=None,
+                pick_patch=None, on_updated=None):
         self.go.wait(60)
         for i, label in enumerate(self.labels[:INSTALLING_AT], 1):
             log(f"[{i}/{len(self.labels)}] {label}")
@@ -176,7 +254,8 @@ def failing_install(game, display, labels):
         return [steps.Step(label, fail if i == FAIL_AT else (lambda: None))
                 for i, label in enumerate(labels, 1)]
 
-    def install(_game, payload, options, log, progress, on_refused=None):
+    def install(_game, payload, options, log, progress, on_refused=None,
+                pick_patch=None, on_updated=None):
         p = Patches()
         p.set(steps, "build", plan)
         p.set(runner, "_clear_radar_cache", lambda *a: None)
@@ -252,16 +331,22 @@ def take(name, out_path, scale, master):
     work = Path(tempfile.mkdtemp(prefix="blr-shots-"))
     data = work / "data"
     payload = cli.default_payload_dir()
-    display = {"first-start-nothing": None, "disc-chosen": None}.get(
-        name, FOUND)
-    if name in ("options-over-ready", "ready", "outdated", "failed-update"):
+    display = {"first-start-nothing": None, "disc-chosen": None,
+               "disc-languages": None}.get(name, FOUND)
+    if name in ("options-over-ready", "ready", "outdated", "failed-update",
+                "options-language"):
         display = GAME
     busy = None
     shot = Shot(master)
     try:
-        game = make_game(work / "games", display) if display else None
-        if name in ("options-over-ready", "ready"):
+        build = make_v10 if name == "first-start-v10" else make_game
+        if name == "first-start-v10":
+            accept_stand_in_v10(p)
+        game = build(work / "games", display) if display else None
+        if name in ("options-over-ready", "ready", "options-language"):
             remaster(game, payload)
+        if name == "options-language":
+            in_languages(game, EUROPEAN, "Polish")
         elif name in ("outdated", "failed-update"):
             remaster(game, payload, version="1.1")
         if name == "refused-restart-admin":
@@ -275,8 +360,21 @@ def take(name, out_path, scale, master):
         # the disc: the real check against the payload's manifest; only
         # the image itself is stood in
         p.set(launcher_state.disc, "open_source", lambda path: _Disc())
-        p.set(launcher_state.disc, "recognise",
-              lambda source, known: disc.DiscReport(True, [known.title]))
+        if name == "disc-languages":
+            p.set(launcher_state.disc, "recognise",
+                  lambda source, known: disc.DiscReport(
+                      True, [EURO_TITLE, "Its languages: "
+                             + ", ".join(EUROPEAN) + ".",
+                             preflight.V10_NOTICE,
+                             preflight.PROTECTED_ADVISORY],
+                      layout=disc.EURO, version="1.0",
+                      languages=list(EUROPEAN), protected=True,
+                      files={n: known for n in EUROPEAN}))
+        else:
+            p.set(launcher_state.disc, "recognise",
+                  lambda source, known: disc.DiscReport(
+                      True, [known.title], layout=disc.UK, version="1.1",
+                      languages=["English"], files={"English": known}))
         p.set(gui, "_is_dir", lambda path: bool(path))
         p.set(gui, "_scale_for", lambda root, area: scale)
         if name == "installing":
@@ -292,8 +390,8 @@ def take(name, out_path, scale, master):
               lambda kind, g, target=None: real_check(kind, game,
                                                       target=target))
         win = shot.open()
-        if name == "disc-chosen":
-            win.set_disc(ISO)
+        if name in ("disc-chosen", "disc-languages"):
+            win.set_disc(EURO_ISO if name == "disc-languages" else ISO)
             shot.pump(lambda: not win.refreshing)
         elif name == "installing":
             win.named["main"].invoke()
@@ -306,7 +404,7 @@ def take(name, out_path, scale, master):
         elif name == "failed-update":
             win.named["main"].invoke()
             shot.pump(lambda: win.screen == "failed")
-        elif name == "options-over-ready":
+        elif name in ("options-over-ready", "options-language"):
             win.show_panel("options")
         size = shot.grab(out_path)
     finally:

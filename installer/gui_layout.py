@@ -89,6 +89,9 @@ CHOOSE_OTHER_FOLDER = "Choose another folder…"
 CHOOSE_DISC = "Choose disc image…"
 OTHER_DISC = "Other image…"
 CHANGE_TARGET = "Change folder…"
+# A disc of more than one language (the European disc): the tile's Cycler,
+# and Options' row for a remaster of more than one.
+DISC_LANGUAGE = LANGUAGE_LABEL = "Language"
 # "…or the disc drive": a link above the right tile's buttons, for a drive
 # or a folder holding the disc's files (disc.open_source takes either).
 USE_DRIVE = "Use a disc drive or folder…"
@@ -173,6 +176,13 @@ DISC_KEPT = ("The game itself is installed and original; only the remaster "
              "step failed.")
 FAILED_DISC_KEPT = ("Install failed. The game is installed and original; "
                     "only the remaster step failed.")
+# A run that updated a v1.0 copy to 1.1 first (runner.install's on_updated):
+# the update stays after the rollback (runner.UPDATED_KEPT), so neither "put
+# back as it was" nor "original" would be true.
+FAILED_UPDATED = ("Install failed. The game was updated to version 1.1, and "
+                  "stays so; only the remaster's changes were undone.")
+FAILED_DISC_UPDATED = ("Install failed. The game is installed and updated to "
+                       "version 1.1; only the remaster step failed.")
 UNINSTALL_ASK = ("This removes the remaster and puts the game back exactly as "
                  "it was. The original game stays installed.\n\nContinue?")
 # The backdrop while busy: one of the six loading screens, a new one (never
@@ -194,6 +204,9 @@ FAILED_BAR_Y, FAILED_BAR_H = 572, 12
 
 OPTIONS_NOTE = ("The menus are always 1920x1080. Some changes rebuild the "
                 "game files (about a minute).")
+# Base px the note (two lines, or why Apply could not run) keeps under the
+# Options rows; with more rows than fit above it, the rows close up.
+OPTIONS_NOTE_ROOM = 36
 CONTROLS_LABEL = "Modern controls (WASD, Q/E, 1/2/3)"
 CURSORS_LABEL = "48 px colour cursors"
 MULTICORE_LABEL = "Use multiple CPU cores (faster)"

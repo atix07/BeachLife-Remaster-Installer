@@ -49,3 +49,25 @@ def have_euro_disc() -> bool:
     """A European (multi-language, SecuROM) v1.0 disc image, for the refusal
     tests. Optional: the remaster never installs from it."""
     return EURO_DISC_IMAGE.is_file()
+
+
+# The official 1.1 patch's fixtures, the owner's files and never the repo's:
+# a European v1.0 install (Polish, its exe the wrapped v1.0), the three
+# official patch zips, and every file's size and md5 after the official
+# Polish patch ran on that install. Tests only read them.
+V10_DIR = Path(os.environ.get("BEACHLIFE_V10_DIR",
+                              r"E:\BeachLife-dllspike\pl11-official"))
+PATCH_ZIPS = Path(os.environ.get("BEACHLIFE_PATCH_ZIPS",
+                                 r"E:\BeachLife-dllspike\patch"))
+V10_AFTER_JSON = Path(os.environ.get("BEACHLIFE_V10_AFTER_JSON",
+                                     r"E:\BeachLife-dllspike\pl11-after.json"))
+
+
+def have_v10() -> bool:
+    """The European v1.0 install and its after-the-patch list."""
+    return (V10_DIR / "BeachLife.exe").is_file() and V10_AFTER_JSON.is_file()
+
+
+def have_patch(name) -> bool:
+    """The official patch zip `name` (e.g. "blife11pl.zip")."""
+    return (PATCH_ZIPS / name).is_file()

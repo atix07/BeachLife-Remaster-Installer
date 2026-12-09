@@ -1,0 +1,10 @@
+; The player's own JPEG library, renamed ijl15_game.dll: the import library
+; the loader links against (lib /DEF). NONAME: imported by ordinal.
+LIBRARY ijl15_game
+EXPORTS
+    ijlGetLibVersion @1 NONAME
+    ijlInit @2 NONAME
+    ijlFree @3 NONAME
+    ijlRead @4 NONAME
+    ijlWrite @5 NONAME
+    ijlErrorStr @6 NONAME

@@ -13,7 +13,6 @@ import subprocess
 import sys
 import time
 import tarfile
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -215,36 +214,17 @@ def _sweep_old_builds(root, keep):
             _clean(p)
 
 
-# Where Linux distributions keep their CA bundle. A frozen build's OpenSSL may
-# look in the build machine's place, which another distribution does not have.
-CA_BUNDLES = ("/etc/ssl/certs/ca-certificates.crt",
-              "/etc/pki/tls/certs/ca-bundle.crt",
-              "/etc/ssl/ca-bundle.pem",
-              "/etc/ssl/cert.pem")
-
-
-def _default_opener():
-    """urlopen, unless a frozen Linux build cannot find its CA file: then it
-    checks against the first system bundle that exists."""
-    if not (getattr(sys, "frozen", False) and sys.platform.startswith("linux")):
-        return urllib.request.urlopen
-    import ssl
-    if os.path.isfile(ssl.get_default_verify_paths().cafile or ""):
-        return urllib.request.urlopen
-    for bundle in CA_BUNDLES:
-        if os.path.isfile(bundle):
-            context = ssl.create_default_context(cafile=bundle)
-            return lambda url, timeout=None: urllib.request.urlopen(
-                url, timeout=timeout, context=context)
-    raise WineError("No CA certificates found on this system to check "
-                    "the download with.")
-
-
 def download(data_dir, pinned, log, progress=None, opener=None):
     """Fetch, verify and unpack the pinned Wine. `progress(phase, done,
-    total)`: phase "download" counts bytes, "unpack" counts archive members."""
+    total)`: phase "download" counts bytes, "unpack" counts archive members.
+    The default opener is `net.default_opener()`: it names the launcher
+    (`net.USER_AGENT`) and falls back to a system CA bundle when needed."""
     if opener is None:
-        opener = _default_opener()
+        from installer import net
+        try:
+            opener = net.default_opener()
+        except net.NoCertificates as exc:
+            raise WineError(str(exc))
     root = Path(data_dir) / "wine"
     downloads = root / "downloads"
     partial_dir = root / ".partial"

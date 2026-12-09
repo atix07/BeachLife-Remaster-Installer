@@ -246,7 +246,7 @@ def build_cabinet(groups, flags_override=None):
 
 def build_disc(tmp_path, files, dirs=("Data/Temp",), loose=("BeachLife.exe",), *,
                comp_group="UK Comp", uncomp_group="UK Uncomp", extra_groups=(),
-               header_files=None):
+               header_files=None, beside=None):
     """A synthetic Beach Life disc image and its manifest, in `tmp_path`.
 
     `files` maps an install path to its bytes. The `loose` ones lie on the
@@ -260,6 +260,8 @@ def build_disc(tmp_path, files, dirs=("Data/Temp",), loose=("BeachLife.exe",), *
     `[(group, {path: bytes})]` (the `Ess_<Language>` INIs). `header_files`
     makes the header record other bytes (size, md5) for a path than the disc
     holds, as the European disc does for its SecuROM-wrapped loose exe.
+    `beside` puts more files on the disc that the header does not name
+    (`{disc path: bytes}`), as a real image has beside its cabinets.
     """
     tmp_path = Path(tmp_path)
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -278,6 +280,7 @@ def build_disc(tmp_path, files, dirs=("Data/Temp",), loose=("BeachLife.exe",), *
                                     + extra)
     on_disc = {"data1.hdr": header, "data1.cab": volumes[1]}
     on_disc.update((p, d) for p, d in files.items() if p in loose)
+    on_disc.update(beside or {})
     iso = tmp_path / "disc.iso"
     iso.write_bytes(build_iso(on_disc))
 

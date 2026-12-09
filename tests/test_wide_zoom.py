@@ -713,11 +713,36 @@ def shipping_full(tmp_path_factory, shipping):
 
 
 @needs_game
-def test_live_game_is_the_wide_build(shipping_full):
+def test_live_game_is_the_wide_build(shipping_full, pristine):
     """The game folder runs the documented shipping build, --wide-zoom and
-    --hud-scale and --fast-render included (the TODO.md rebuild command)."""
-    live = (GAME_ROOT / "BeachLife.exe").read_bytes()
-    assert hashlib.md5(live).hexdigest() == hashlib.md5(shipping_full).hexdigest()
+    --hud-scale and --fast-render included (the TODO.md rebuild command),
+    through the runtime loader: its BeachLife.exe is the original, and its
+    patch file, applied by the model (installer/blp.py) to the pristine exe,
+    gives the rebuild's image -- the sea table from the folder's own maps
+    included. Two stretches are the loader's by design: the four import
+    slots (resolved in memory) and .fastr's copy of the pristine import
+    directory (zero in the patch file)."""
+    from paths import ROOT
+    sys.path.insert(0, str(ROOT / "tools"))
+    import build_patch_file as bpf
+    from installer import blp
+
+    assert (GAME_ROOT / "BeachLife.exe").read_bytes() == pristine
+    pf = blp.load((GAME_ROOT / "BeachLifeRemaster.blp").read_bytes())
+    raw, block_va, block = bpf.layout(shipping_full)
+    mem = blp.Memory.from_exe(pristine)
+    got_block = blp.apply(pf, mem, block_va)
+
+    lo, hi = bpf.COPIED_DIR
+    assert got_block == block[:lo] + bytes(hi - lo) + block[hi:]
+    got = bytearray(b"".join(mem.read(lo, hi - lo) for lo, hi in (
+        (bpf.RAW_LO, 0x004F3000), (0x004F3000, 0x004FC000), (0x004FC000, bpf.RAW_HI))))
+    want = bytearray(raw)
+    a = bpf.SLOTS_VA - bpf.RAW_LO
+    b = a + 4 * bpf.N_SLOTS
+    assert got[a:b] == bytes(b - a)
+    got[a:b] = want[a:b]
+    assert got == want
 
 
 @needs_game

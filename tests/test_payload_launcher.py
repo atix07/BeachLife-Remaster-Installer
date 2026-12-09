@@ -95,4 +95,25 @@ def test_a_build_puts_wine_json_in_the_payload(tmp_path, monkeypatch):
     assert pinned.folder.startswith("wine-11.0")
     # the stand-in fonts travel in the same build
     assert (out / "fonts" / "Fonts" / "arial.ttf").is_file()
+    # and so does the pinned list of the official 1.1 patches
+    # (`patch_fetch.default_pinned_path`): without it every v1.0 copy fails
+    from installer import patch_fetch
+    shipped = out / "patches.json"
+    source = ROOT / "installer" / "data" / "patches.json"
+    assert shipped.read_bytes() == source.read_bytes()
+    assert patch_fetch.load_pinned(shipped) == patch_fetch.load_pinned(source)
+
+
+def test_the_frozen_launcher_reads_patches_json_from_the_payload(tmp_path,
+                                                                 monkeypatch):
+    """Frozen, `patch_fetch` looks in `<_MEIPASS>/payload/patches.json`, the
+    place the build above copies it to."""
+    from installer import patch_fetch
+    (tmp_path / "payload").mkdir()
+    (tmp_path / "payload" / "patches.json").write_bytes(
+        (ROOT / "installer" / "data" / "patches.json").read_bytes())
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    assert patch_fetch.default_pinned_path() == tmp_path / "payload" / "patches.json"
+    assert set(patch_fetch.load_pinned()) == {"blife11pl.zip"}
 

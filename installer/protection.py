@@ -2,9 +2,11 @@
 
 The retail European and Polish discs install a SecuROM-wrapped BeachLife.exe:
 its section table adds `.cms_t` and `.cms_d`, and most of its code is
-encrypted. The official 1.1 patch keeps the wrapper. The remaster patches the
-code of the unwrapped English v1.1 exe (md5 e1ba27d6...), so a wrapped exe can
-never be patched, and is named as such rather than as an unknown build.
+encrypted. The official 1.1 patch keeps the wrapper. A wrapped exe of the
+v1.1 build the remaster fits (`exebuild`: the one Eidos' Polish patch makes)
+is accepted (the loader patches it in memory, never on disk; untested in
+game); any other wrapped exe is named as such, and refused as a build the
+remaster does not fit.
 
 Only the header is read; nothing here raises for a file that is not a PE.
 """

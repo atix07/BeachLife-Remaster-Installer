@@ -87,8 +87,10 @@ def _process_images():
 
 def game_running(game_dir, processes=None) -> bool:
     """True when a process runs this folder's BeachLife.exe. All path
-    arithmetic is ntpath, so it means the same on any system."""
-    want = ntpath.normcase(ntpath.normpath(ntpath.join(str(game_dir), "BeachLife.exe")))
+    arithmetic is ntpath, so it means the same on any system. A relative
+    folder (`--game-dir ..`) is made absolute first: process images are
+    full paths."""
+    want = ntpath.normcase(ntpath.abspath(ntpath.join(str(game_dir), "BeachLife.exe")))
     for image in (processes or _process_images)():
         if ntpath.normcase(ntpath.normpath(image)) == want:
             return True

@@ -56,16 +56,16 @@ def renderer_step(plan):
 
 
 @pytest.mark.parametrize("multicore", [True, False])
-def test_plan_patches_with_fast_render(tmp_path, multicore, monkeypatch):
-    import installer.runner as runner_mod
-    recorded = []
-    monkeypatch.setattr(runner_mod, "run_tool",
-                        lambda s, argv, *a, **k: recorded.append((s, argv)))
+def test_plan_installs_the_fast_render_stub_either_way(tmp_path, multicore):
+    """The loader goes in whatever the option says, and every patch file
+    carries the --fast-render stub (built with fast_render on)."""
     _, _, plan = plan_for(tmp_path, multicore=multicore)
-    plan[0].run()
-    script, argv = recorded[0]
-    assert script == "patch_beachlife.py"
-    assert "--fast-render" in argv
+    assert [s.label for s in plan[:2]] == [
+        "Putting the original game executable back",
+        "Installing the remaster loader"]
+    for c in (False, True):
+        for k in (False, True):
+            assert steps.patch_kwargs(cursors=c, controls=k)["fast_render"] is True
 
 
 def test_the_step_alone_copies_the_dll_and_keeps_an_existing_ini(tmp_path):
@@ -266,7 +266,7 @@ def test_cli_no_multicore():
 def test_cli_maps_the_flag_to_options(tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(cli.runner, "install",
-                        lambda g, p, o, log, prog: seen.setdefault("o", o) and True)
+                        lambda g, p, o, log, prog, **k: seen.setdefault("o", o) and True)
     payload = tmp_path / "p"
     payload.mkdir()
     cli.main(["--game-dir", str(tmp_path), "--payload-dir", str(payload),
@@ -321,36 +321,25 @@ def test_payload_refuses_a_stale_dll(tmp_path, monkeypatch):
     assert exc.value.code not in (0, None)
 
 
-def fake_exe(path, sections):
-    """A PE header with just enough in it to list `sections` by name."""
-    import struct
-    e_lfanew, opt_size = 0x80, 0xE0
-    head = bytearray(e_lfanew + 4 + 20 + opt_size + 40 * len(sections))
-    head[:2] = b"MZ"
-    struct.pack_into("<I", head, 0x3C, e_lfanew)
-    head[e_lfanew:e_lfanew + 4] = b"PE\0\0"
-    struct.pack_into("<HHIIIHH", head, e_lfanew + 4, 0x14C, len(sections),
-                     0, 0, 0, opt_size, 0x102)
-    table = e_lfanew + 4 + 20 + opt_size
-    for i, name in enumerate(sections):
-        at = table + 40 * i
-        head[at:at + 8] = name.encode().ljust(8, b"\0")
-    Path(path).write_bytes(bytes(head))
+def _record(game, multicore):
+    from installer import manifest
+    manifest.write(game, manifest.Manifest(
+        version="1.4", installed_at="now", source_md5="x",
+        options={"multicore": multicore}))
 
 
-STOCK = [".text", ".rdata", ".data", ".rsrc"]
-
-
-@pytest.mark.parametrize("sections, dll, want", [
-    (STOCK, False, True),                              # stock game
-    (STOCK + [".wzoom", ".hudsc"], False, True),       # a v1.2 install
-    (STOCK + [".wzoom", ".hudsc", ".fastr"], True, True),   # installed, on
-    (STOCK + [".wzoom", ".hudsc", ".fastr"], False, False),  # installed, off
+@pytest.mark.parametrize("dll, record, want", [
+    (True, False, True),      # the DLL beside the exe wins over the record
+    (False, False, False),    # a record saying off
+    (False, True, True),      # a record saying on
+    (False, None, True),      # no record: ticked
 ])
-def test_multicore_preselection(tmp_path, sections, dll, want):
-    fake_exe(tmp_path / "BeachLife.exe", sections)
+def test_multicore_preselection(tmp_path, dll, record, want):
+    (tmp_path / "BeachLife.exe").write_bytes(b"MZ")
     if dll:
         (tmp_path / DLL).write_bytes(b"dll")
+    if record is not None:
+        _record(tmp_path, record)
     assert steps.read_multicore(tmp_path) is want
 
 

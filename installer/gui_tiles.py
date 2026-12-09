@@ -7,12 +7,13 @@ import os
 from pathlib import Path
 from tkinter import filedialog
 
-from installer import cli, gui_art, launcher_state, platforms
+from installer import cli, gui_art, launcher_state, platforms, preflight
 from installer import gui_widgets as W
 from installer.launcher_state import Kind
 from installer.gui_layout import (CHANGE_TARGET, CHIP_GAP, CHIP_H, CHIP_MARK,
     CHIP_PAD_L, CHIP_PAD_R, CHIP_SUB, CHIP_TITLE, CHIP_X, CHIP_Y, CHOOSE_DISC,
-    CHOOSE_FOLDER, CHOOSE_OTHER_FOLDER, DISC_COPY, DISC_TITLE, FOLDER_TITLE,
+    CHOOSE_FOLDER, CHOOSE_OTHER_FOLDER, DISC_COPY, DISC_LANGUAGE, DISC_TITLE,
+    FOLDER_TITLE,
     FOUND_IT, LIKELY_DIRS, NOT_FOUND, NO_EXE, OTHER_DISC, SIZE, TILES,
     TILE_BODY_Y, TILE_BUTTON_GAP, TILE_BUTTON_H, TILE_ICON, TILE_ICON_X,
     TILE_LINE, TILE_LINK_H, TILE_OK, TILE_PAD_X, TILE_PAD_Y, TILE_RADIUS,
@@ -148,9 +149,7 @@ class TilesMixin:
         if v.kind is Kind.ORIGINAL:
             start = self._line(0, 0, left, FOUND_IT, self.body_bold, TILE_OK,
                                tag, bold=True)
-        # preflight's line for this state (its refusal when it refused, not
-        # the first message: that is "original and unmodified" even then)
-        message = (v.report.reason if v.report is not None else "") or v.title
+        message, fill = self._folder_message(v)
         widths = [width - self.px(start - left), width]
         path = _fit_lines(self.body_font, game, widths) if game else []
         if len(path) > 1:
@@ -164,7 +163,8 @@ class TilesMixin:
             if line:
                 self._line(0, k, start if k == 0 else left, line,
                            self.body_font, TILE_TEXT, tag)
-        used = len(path) + self._paragraph(0, len(path), message, tag)
+        used = len(path) + self._paragraph(0, len(path), message, tag,
+                                           fill=fill)
         # preflight's warnings (low disk space, Program Files, a localised
         # edition), in amber, while there is room; all of them are in
         # Details too.
@@ -173,8 +173,26 @@ class TilesMixin:
         for advice in (v.report.advisories if v.report is not None else []):
             if used >= room:
                 break
-            used += self._paragraph(0, used, advice, tag, fill=TILE_WARN)
+            if advice != message:
+                used += self._paragraph(0, used, advice, tag, fill=TILE_WARN)
         self._tile_button(0, CHOOSE_OTHER_FOLDER, self.browse, "folder-choose")
+
+    def _folder_message(self, v):
+        """(the folder tile's line, its colour). A run refused on this
+        folder (`note`: the runner's reason, such as the official patch's
+        download failing) in amber, whole: the dock's title has room for its
+        first clause only. Else, for a v1.0 copy the launcher can install,
+        the notice (internet is needed; it says the copy is v1.0, so it
+        stands for the state's line). Else preflight's line for the state
+        (its refusal when it refused, not the first message: that is
+        "original and unmodified" even then; a v1.0 copy in a folder that
+        cannot be written keeps its refusal and the advice, fix round 1)."""
+        if self.note is not None and self.source == "folder":
+            return self.note.title, TILE_WARN
+        r = v.report
+        if r is not None and r.ok and r.needs_update:
+            return preflight.V10_NOTICE, TILE_TEXT
+        return (r.reason if r is not None else "") or v.title, TILE_TEXT
 
     def _disc_tile(self):
         tag, (left, _, width, _) = "tile-disc", self._tile_inner(1)
@@ -211,6 +229,15 @@ class TilesMixin:
             x = self._line(1, 1, x, _fit(self.body_bold, "", target, room),
                            self.body_bold, TILE_TEXT, tag, bold=True)
             self._line(1, 1, x, needs, self.body_font, TILE_TEXT, tag)
+            languages = facts.get("languages") or []
+            if len(languages) > 1:
+                # the language group the unpack takes (a European disc)
+                _, y0, _, _ = self._tile_inner(1)
+                y = y0 + TILE_BODY_Y + TILE_LINE * 2.5 + 4
+                self._add("disc-language", W.Cycler(
+                    self.canvas, self.px(left), self.px(y), DISC_LANGUAGE,
+                    self.disc_language_var, languages,
+                    size=self.px(SIZE["tile_body"]), width=width))
             right = self._tile_button(1, CHANGE_TARGET, self.browse_target,
                                       "disc-target")
             self._tile_button(1, OTHER_DISC, self.browse_disc, "disc-choose",

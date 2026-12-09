@@ -28,6 +28,13 @@ class Manifest:
     dat_appended: bool = False
     files: list = field(default_factory=list)
     edition: str = "English"
+    # The sha256 of the ijl15.dll the install put in (the runtime loader).
+    # Empty in a manifest written before the loader (1.2 to 1.4), whose
+    # installs patched BeachLife.exe on disk instead.
+    loader: str = ""
+    # Every language the install remastered (edition names); `edition` is the
+    # one the game was set to. Empty in a manifest written before languages.
+    languages: list[str] = field(default_factory=list)
 
 
 def path_for(game_dir) -> Path:
